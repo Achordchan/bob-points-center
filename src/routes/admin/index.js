@@ -57,7 +57,8 @@ import {
 } from '../../services/groupCardNotifyService.js';
 import { getClientIp, purgeExpiredAuditLogs, safeAppendAuditLog } from '../../services/auditLogService.js';
 import { getAttendanceRewardDailySummary, getAttendanceRewardDayDetail, reconcileAttendanceRewards } from '../../services/attendanceRewardService.js';
-import { publishMallRealtimeEvent } from '../../services/mallRealtimeService.js';
+import { allowMallRealtimeUser, kickMallRealtimeUser, publishMallRealtimeEvent } from '../../services/mallRealtimeService.js';
+import { banUser, buildUserBannedBody, unbanUser, UserBanError } from '../../services/userBanService.js';
 import { syncAllDingtalkUsers } from '../../services/dingtalkUserSyncService.js';
 import { invalidateMallProductsCache } from '../../services/mallProductsCache.js';
 import {
@@ -1152,6 +1153,7 @@ export function adminRouter() {
       const user = await db.get(
         `SELECT u.userid, u.name, u.is_admin, u.created_at, COALESCE(a.balance, 0) AS balance, a.updated_at,
                 COALESCE(u.source, 'dingtalk') AS source, COALESCE(u.phone, '') AS phone,
+                u.banned_at, u.ban_reason, u.banned_by, u.banned_by_name,
                 r.id AS role_id, r.name AS role_name, r.permissions AS role_permissions, r.is_enabled AS role_enabled
          FROM users u
          LEFT JOIN accounts a ON a.userid = u.userid
@@ -1506,6 +1508,10 @@ export function adminRouter() {
       }
       const changed = await runInTransaction(db, async (tx) => {
         await lockAdminAccountProtection(tx);
+        if (isAdminFlag) {
+          const target = await tx.get('SELECT banned_at FROM users WHERE userid = ? LIMIT 1', [userid]);
+          if (Number(target?.banned_at || 0) > 0) return 'banned';
+        }
         const r = await tx.run('UPDATE users SET is_admin = ? WHERE userid = ?', [isAdminFlag ? 1 : 0, userid]);
         if (!r?.changes) return false;
         if (isAdminFlag) {
@@ -1523,6 +1529,7 @@ export function adminRouter() {
         }
         return true;
       });
+      if (changed === 'banned') return res.status(400).json({ error: '该用户已被封禁，请先解封再设为管理员' });
       if (!changed) return res.status(400).json({ error: 'user not found' });
       return res.json({ ok: true });
     } catch (err) {
@@ -1616,8 +1623,10 @@ export function adminRouter() {
       req.auditLogPayload = { userid, roleId };
       const error = await runInTransaction(db, async (tx) => {
         await lockAdminAccountProtection(tx);
-        const user = await tx.get("SELECT userid, COALESCE(source, 'dingtalk') AS source FROM users WHERE userid = ? LIMIT 1", [userid]);
+        const user = await tx.get("SELECT userid, COALESCE(source, 'dingtalk') AS source, banned_at FROM users WHERE userid = ? LIMIT 1", [userid]);
         if (!user) return 'user not found';
+        // 封禁中的用户不能授予后台角色（封禁只管前台身份，授角色会让人同时“被封禁”又能进后台）；先解封。
+        if (roleId && Number(user.banned_at || 0) > 0) return '该用户已被封禁，请先解封再分配后台角色';
         // 外部活动账号登录不了后台，挂角色只会让批次清理静默跳过它；取消角色（roleId 为空）仍允许。
         if (roleId && user.source === 'external') return '外部活动账号不能分配后台角色';
         if (roleId) {
@@ -1854,6 +1863,10 @@ export function adminRouter() {
         where.push("COALESCE(u.source, 'dingtalk') = ?");
         params.push(sourceFilter);
       }
+      // 状态筛选：只看封禁中 / 只看正常。
+      const statusFilter = String(req.query.status || '').trim().toLowerCase();
+      if (statusFilter === 'banned') where.push('u.banned_at IS NOT NULL');
+      if (statusFilter === 'active') where.push('u.banned_at IS NULL');
 
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
       const totalRow = await db.get(`SELECT COUNT(1) AS c FROM users u ${whereSql}`, params);
@@ -1862,6 +1875,7 @@ export function adminRouter() {
       const rows = await db.all(
         `SELECT u.userid, u.name, u.is_admin, u.created_at, COALESCE(u.source, 'dingtalk') AS source,
                 u.phone, COALESCE(a.balance, 0) AS balance, a.updated_at,
+                u.banned_at, u.ban_reason, u.banned_by, u.banned_by_name,
                 ea.batch_id, ea.last_login_at, ea.status AS external_status,
                 r.id AS role_id, r.name AS role_name, r.is_enabled AS role_enabled
          FROM users u
@@ -1947,6 +1961,42 @@ export function adminRouter() {
       publishMallRealtimeFullRefresh('reset_all');
       return res.json({ ok: true, protected_admins: fixedAdminIds.length, counts: result.counts || {}, targets: targets.length });
     } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
+  // 封禁：立即生效。前台接口返回 403 user_banned，在线的 SSE 连接先收到 banned 事件再被服务端断开。
+  router.post('/users/ban', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    const cfg = req.app?.locals?.cfg;
+    const userid = String(req.body?.userid ?? '').trim();
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const row = await banUser(db, cfg, {
+        userid,
+        reason: req.body?.reason,
+        operator: { userid: req.adminSession?.userid || '', name: req.adminSession?.name || '' },
+      });
+      req.auditLogPayload = { userid, reason: row?.ban_reason || '' };
+      const kicked = kickMallRealtimeUser(userid, { payload: buildUserBannedBody(row) });
+      return res.json({ ok: true, data: { ...row, disconnected: kicked } });
+    } catch (err) {
+      if (err instanceof UserBanError) return res.status(err.status).json({ error: err.code, message: err.message });
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
+  router.post('/users/unban', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    const userid = String(req.body?.userid ?? '').trim();
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await unbanUser(db, { userid });
+      allowMallRealtimeUser(userid);
+      req.auditLogPayload = { userid };
+      return res.json({ ok: true, data });
+    } catch (err) {
+      if (err instanceof UserBanError) return res.status(err.status).json({ error: err.code, message: err.message });
       return res.status(500).json({ error: String(err?.message || err) });
     }
   });

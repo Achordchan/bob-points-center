@@ -40,6 +40,21 @@ function isExternalUser(user) {
   return user?.source === 'external';
 }
 
+function isBannedUser(user) {
+  return Number(user?.banned_at || 0) > 0;
+}
+
+// 封禁只管前台身份；管理员（含超管）必须先撤销后台角色，后端同样会拒绝。
+function isAdminUser(user) {
+  return Number(user?.is_fixed_admin) === 1 || Number(user?.is_admin) === 1 || Boolean(user?.role);
+}
+
+function banStatusTag(user) {
+  if (!isBannedUser(user)) return <Tag color="green">正常</Tag>;
+  const tag = <Tag color="red">已封禁</Tag>;
+  return user?.ban_reason ? <Tooltip title={`原因：${user.ban_reason}`}>{tag}</Tooltip> : tag;
+}
+
 function externalStatusTag(status) {
   return status === 'disabled' ? <Tag color="red">已禁用</Tag> : <Tag color="green">正常</Tag>;
 }
@@ -80,6 +95,7 @@ export default function Users({ me }) {
   const [keyword, setKeyword] = useState('');
   // 来源筛选：区分钉钉员工与对外活动外部账号（外部账号可整批清理）。
   const [source, setSource] = useState('');
+  const [status, setStatus] = useState('');
   const [selected, setSelected] = useState([]);
   const [selectedUsers, setSelectedUsers] = useState({});
   const [detail, setDetail] = useState(null);
@@ -95,11 +111,14 @@ export default function Users({ me }) {
   const [resetLoading, setResetLoading] = useState(false);
   const [passwordTarget, setPasswordTarget] = useState(null);
   const [passwordLoading, setPasswordLoading] = useState(false);
+  const [banTarget, setBanTarget] = useState(null);
+  const [banLoading, setBanLoading] = useState(false);
   const [roles, setRoles] = useState([]);
   const [form] = Form.useForm();
   const [notifyForm] = Form.useForm();
   const [resetForm] = Form.useForm();
   const [passwordForm] = Form.useForm();
+  const [banForm] = Form.useForm();
 
   const normalizeKeyword = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const canGrant = hasPermission(me, 'users:grant');
@@ -112,7 +131,7 @@ export default function Users({ me }) {
   const load = async (nextPage = page, nextKeyword = keyword, nextPageSize = pageSize) => {
     setLoading(true);
     try {
-      const data = await api(`/admin/users?${qs({ page: nextPage, pageSize: nextPageSize, keyword: normalizeKeyword(nextKeyword), source })}`);
+      const data = await api(`/admin/users?${qs({ page: nextPage, pageSize: nextPageSize, keyword: normalizeKeyword(nextKeyword), source, status })}`);
       const nextRows = data.data || [];
       setRows(nextRows);
       setSelectedUsers((prev) => {
@@ -135,7 +154,7 @@ export default function Users({ me }) {
       load(1, keyword).catch((e) => message.error(e.message));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [keyword, source]);
+  }, [keyword, source, status]);
 
   useEffect(() => {
     if (!canAssignRole) return;
@@ -210,12 +229,12 @@ export default function Users({ me }) {
   const selectAllMatchedUsers = async () => {
     setLoading(true);
     try {
-      const first = await api(`/admin/users?${qs({ page: 1, pageSize: 100, keyword: normalizeKeyword(keyword), source })}`);
+      const first = await api(`/admin/users?${qs({ page: 1, pageSize: 100, keyword: normalizeKeyword(keyword), source, status })}`);
       const totalCount = Number(first.total || 0);
       const allRows = [...(first.data || [])];
       const pages = Math.ceil(totalCount / 100);
       for (let current = 2; current <= pages; current += 1) {
-        const data = await api(`/admin/users?${qs({ page: current, pageSize: 100, keyword: normalizeKeyword(keyword), source })}`);
+        const data = await api(`/admin/users?${qs({ page: current, pageSize: 100, keyword: normalizeKeyword(keyword), source, status })}`);
         allRows.push(...(data.data || []));
       }
       const keys = [...new Set(allRows.map((row) => String(row.userid || '')).filter(Boolean))];
@@ -392,6 +411,58 @@ export default function Users({ me }) {
     });
   };
 
+  const openBan = (user) => {
+    setBanTarget(user);
+    banForm.resetFields();
+  };
+
+  const submitBan = async (values) => {
+    const userid = banTarget?.userid ? String(banTarget.userid) : '';
+    if (!userid) return message.warning('缺少用户 ID');
+    setBanLoading(true);
+    try {
+      const data = await api('/admin/users/ban', { method: 'POST', body: { userid, reason: values.reason || '' } });
+      const kicked = Number(data?.data?.disconnected || 0);
+      message.success(kicked ? `已封禁，并断开其 ${kicked} 个在线连接` : '已封禁，该用户的下一次请求起即被拒绝');
+      setBanTarget(null);
+      await load(page, keyword, pageSize);
+      if (detail?.user?.userid === userid) await openDetail(userid);
+    } catch (err) {
+      message.error(err.message || '封禁失败');
+    } finally {
+      setBanLoading(false);
+    }
+  };
+
+  const confirmUnban = (user) => {
+    const userid = String(user?.userid || '');
+    if (!userid) return;
+    modal.confirm({
+      title: `确认解封「${user?.name || userid}」？`,
+      content: '解封后该用户刷新页面即可恢复正常使用。',
+      okText: '确认解封',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await api('/admin/users/unban', { method: 'POST', body: { userid } });
+          message.success('已解封');
+          await load(page, keyword, pageSize);
+          if (detail?.user?.userid === userid) await openDetail(userid);
+        } catch (err) {
+          message.error(err.message || '解封失败');
+          throw err;
+        }
+      },
+    });
+  };
+
+  const banButton = (user, props = {}) => {
+    if (!canEdit) return null;
+    if (isBannedUser(user)) return <Button {...props} onClick={() => confirmUnban(user)}>解封</Button>;
+    if (isAdminUser(user)) return <Tooltip title="管理员需先撤销后台角色才能封禁"><Button {...props} danger disabled>封禁</Button></Tooltip>;
+    return <Button {...props} danger onClick={() => openBan(user)}>封禁</Button>;
+  };
+
   const deleteUsers = (userids) => {
     if (!userids.length) return;
     setDeleteTarget(userids);
@@ -424,11 +495,12 @@ export default function Users({ me }) {
         : <Tag>钉钉</Tag>),
     },
     { title: '余额', dataIndex: 'balance', render: amountText, sorter: (a, b) => Number(a.balance) - Number(b.balance) },
-    { title: '身份', render: (_, r) => r.is_fixed_admin ? <Tag color="gold">超级管理员</Tag> : (r.role?.name ? <Tag color="blue">{r.role.name}</Tag> : <Tag>普通用户</Tag>) },
+    { title: '状态', dataIndex: 'banned_at', width: 90, render: (_, r) => banStatusTag(r) },
+    { title: '身份', width: 130, render: (_, r) => r.is_fixed_admin ? <Tag color="gold">超级管理员</Tag> : (r.role?.name ? <Tag color="blue">{r.role.name}</Tag> : <Tag>普通用户</Tag>) },
     { title: '更新时间', dataIndex: 'updated_at', render: formatTs },
-    { title: '操作', fixed: 'right', render: (_, r) => <Space>{canGrant && <Button onClick={() => { setOp({ type: 'grant', userid: r.userid }); form.resetFields(); }}>发币</Button>}{canDeduct && <Button onClick={() => { setOp({ type: 'deduct', userid: r.userid }); form.resetFields(); }}>减币</Button>}{canNotify && (isExternalUser(r)
+    { title: '操作', fixed: 'right', width: 330, render: (_, r) => <Space>{canGrant && <Button onClick={() => { setOp({ type: 'grant', userid: r.userid }); form.resetFields(); }}>发币</Button>}{canDeduct && <Button onClick={() => { setOp({ type: 'deduct', userid: r.userid }); form.resetFields(); }}>减币</Button>}{canNotify && (isExternalUser(r)
       ? <Tooltip title="外部账号无钉钉，无法发送"><Button disabled>发消息</Button></Tooltip>
-      : <Button onClick={() => openNotify(r)}>发消息</Button>)}</Space> },
+      : <Button onClick={() => openNotify(r)}>发消息</Button>)}{banButton(r)}</Space> },
   ];
 
   return (
@@ -441,6 +513,14 @@ export default function Users({ me }) {
           value={source || undefined}
           onChange={(value) => setSource(value || '')}
           options={[{ value: 'dingtalk', label: '钉钉员工' }, { value: 'external', label: '外部活动账号' }]}
+        />
+        <Select
+          allowClear
+          placeholder="状态"
+          style={{ minWidth: 110 }}
+          value={status || undefined}
+          onChange={(value) => setStatus(value || '')}
+          options={[{ value: 'active', label: '正常' }, { value: 'banned', label: '已封禁' }]}
         />
         {canEdit && <Button onClick={() => api('/admin/users/sync', { method: 'POST', body: {} }).then(() => { message.success('通讯录同步完成'); load(1, keyword); })}>同步通讯录</Button>}
         {selected.length > 0 && <Tag color="blue">已选 {selected.length} 人</Tag>}
@@ -470,11 +550,20 @@ export default function Users({ me }) {
           },
           showTotal: (n) => `共 ${n} 人`,
         }}
-        scroll={{ x: 980 }}
+        scroll={{ x: 1280 }}
       />
       <Drawer title="用户账户详情" open={Boolean(detail)} onClose={() => setDetail(null)} width={860}>
         {detail && <Tabs key={detail.user?.userid} items={[
           { key: 'info', label: '账户信息', children: <Space direction="vertical" style={{ width: '100%' }}>
+            {isBannedUser(detail.user) && <Alert
+              type="error"
+              showIcon
+              message="该账号已被封禁，前台所有访问（含实时连接）均被拒绝"
+              description={<Space direction="vertical" size={2}>
+                <span>封禁原因：{detail.user?.ban_reason || '未填写'}</span>
+                <span>封禁时间：{formatTs(detail.user?.banned_at)}{detail.user?.banned_by_name || detail.user?.banned_by ? `　操作人：${detail.user?.banned_by_name || detail.user?.banned_by}` : ''}</span>
+              </Space>}
+            />}
             <Descriptions bordered column={2} items={[
               { key: 'name', label: '姓名', children: detail.user?.name || '-' },
               { key: 'userid', label: 'Userid', children: detail.user?.userid || '-' },
@@ -482,9 +571,11 @@ export default function Users({ me }) {
               ...(isExternalUser(detail.user) ? [{ key: 'phone', label: '手机号', children: detail.user?.phone || '-' }] : []),
               { key: 'balance', label: '余额', children: amountText(detail.account?.balance) },
               { key: 'admin', label: '后台角色', children: detail.user?.is_fixed_admin ? <Tag color="gold">超级管理员</Tag> : (detail.user?.role?.name ? <Tag color="blue">{detail.user.role.name}</Tag> : '普通用户') },
+              { key: 'ban', label: '账号状态', children: banStatusTag(detail.user) },
             ]} />
             <Space wrap>
               {canAssignRole && (!isExternalUser(detail.user) || detail.user?.role) && !detail.user?.is_fixed_admin && <Button onClick={() => setRoleTarget(detail.user)}>修改后台角色</Button>}
+              {banButton(detail.user)}
               {canDelete && !detail.user?.is_fixed_admin && <Button danger onClick={() => openResetUser(detail.user)}>危险区：清空该用户业务数据</Button>}
             </Space>
           </Space> },
@@ -513,6 +604,30 @@ export default function Users({ me }) {
           <Form.Item label="金额" name="amount" rules={[{ required: true, message: '请输入金额' }]}><InputNumber min={1} precision={0} style={{ width: '100%' }} /></Form.Item>
           <Form.Item label="原因" name="reason" rules={op?.type === 'deduct' ? [{ required: true, message: '请输入减币原因' }] : []}><Input placeholder={op?.type === 'grant' ? '后台发币' : '请输入减币原因'} /></Form.Item>
           {op?.type === 'grant' && <Form.Item label="批次 / 备注 ID" name="refId"><Input placeholder="用于账本追溯，可选" /></Form.Item>}
+        </Form>
+      </Modal>
+      <Modal
+        title={`封禁用户${banTarget ? `「${banTarget.name || banTarget.userid}」` : ''}`}
+        open={Boolean(banTarget)}
+        onCancel={() => setBanTarget(null)}
+        onOk={() => banForm.submit()}
+        confirmLoading={banLoading}
+        okText="确认封禁"
+        okButtonProps={{ danger: true }}
+        cancelText="取消"
+        forceRender
+      >
+        <Alert
+          type="warning"
+          showIcon
+          message="封禁立即生效"
+          description="该用户正在打开的页面会立刻弹出封禁提示并停止访问（含实时连接），之后的请求和重新登录都会被拒绝。余额与订单数据保留不变，解封后可恢复使用。"
+          style={{ marginBottom: 16 }}
+        />
+        <Form form={banForm} layout="vertical" onFinish={submitBan}>
+          <Form.Item label="封禁原因（会展示给该用户）" name="reason">
+            <Input.TextArea rows={3} maxLength={200} showCount placeholder="例如：违规刷单，暂停使用" />
+          </Form.Item>
         </Form>
       </Modal>
       <Modal

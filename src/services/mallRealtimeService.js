@@ -13,6 +13,21 @@ function maxClientsPerIp() {
 }
 let nextClientId = 1;
 const realtimeClients = new Map();
+// 本进程内刚被封禁的用户：堵住“鉴权已通过、尚未登记连接”这一瞬间封禁导致的漏网连接。
+// 只需覆盖鉴权查库到登记之间的几毫秒，所以 30 秒后自动失效；之后一律以鉴权查库为准
+// （全量恢复把人恢复成未封禁时也不会被这里误拦）。
+const KICK_GUARD_MS = 30_000;
+const kickedUsers = new Map();
+
+function activeKick(userid) {
+  const entry = kickedUsers.get(userid);
+  if (!entry) return null;
+  if (Date.now() - entry.at > KICK_GUARD_MS) {
+    kickedUsers.delete(userid);
+    return null;
+  }
+  return entry;
+}
 
 function buildEventChunk(event, payload) {
   const body = JSON.stringify(payload || {});
@@ -70,9 +85,15 @@ export function registerMallRealtimeClient({ req, res, scope = 'mall', userid = 
     return false;
   }
 
-  const clientId = nextClientId += 1;
   const normalizedScope = scope === 'screen' ? 'screen' : 'mall';
   const normalizedUserid = userid ? String(userid) : '';
+  const kick = normalizedScope === 'mall' && normalizedUserid ? activeKick(normalizedUserid) : null;
+  if (kick) {
+    res.status(403).json(kick.body);
+    return false;
+  }
+
+  const clientId = nextClientId += 1;
 
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -143,4 +164,41 @@ export function publishMallRealtimeEvent(event, payload = {}) {
       removeClient(client.id);
     }
   }
+}
+
+/**
+ * 把某个用户的全部手机端实时连接踢下线：先推一条事件（默认 banned）让前端立即锁屏、停止重连，
+ * 再由服务端主动结束响应。随后片刻内新的 SSE 连接直接 403，之后由鉴权查库拒绝。
+ * 返回被断开的连接数。
+ */
+export function kickMallRealtimeUser(userid, { event = 'banned', payload = {} } = {}) {
+  const uid = String(userid || '').trim();
+  if (!uid) return 0;
+  const body = { error: 'user_banned', ...payload };
+  kickedUsers.set(uid, { at: Date.now(), body });
+  const chunk = buildEventChunk(event, body);
+  let closed = 0;
+  for (const client of [...realtimeClients.values()]) {
+    if (client.scope !== 'mall' || client.userid !== uid) continue;
+    try {
+      writeChunk(client, chunk);
+    } catch {
+      // 写失败也照样断开
+    }
+    removeClient(client.id);
+    try {
+      client.res.end();
+    } catch {
+      // 连接可能已经断了
+    }
+    closed += 1;
+  }
+  return closed;
+}
+
+/** 解封后放行该用户重新建立实时连接。 */
+export function allowMallRealtimeUser(userid) {
+  const uid = String(userid || '').trim();
+  if (!uid) return;
+  kickedUsers.delete(uid);
 }

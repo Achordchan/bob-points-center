@@ -14,6 +14,7 @@ import { cookieOptions, refreshSessionGlobalVersion, webOAuthSigningSecret, webS
 import { getExternalLoginSettings, getSiteVisibilitySettings } from '../services/systemSettings.js';
 import { parseCookies } from '../services/adminSession.js';
 import { requireWebSession } from '../middleware/requireWebSession.js';
+import { assertUserNotBanned, UserBanError, USER_BANNED_MESSAGE } from '../services/userBanService.js';
 import { requireSiteEnabled } from '../middleware/requireSiteEnabled.js';
 import { clientIpKey, createRateLimiter } from '../middleware/rateLimit.js';
 import {
@@ -52,7 +53,7 @@ function sendOAuthError(res, message, status = 400) {
   const text = String(message || '钉钉登录失败').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[char]));
-  return res.status(status).type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录失败</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f7fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#17233d"><main style="width:min(420px,calc(100% - 40px));box-sizing:border-box;padding:28px;border:1px solid #e5e7eb;border-radius:16px;background:#fff"><h1 style="margin:0 0 12px;font-size:22px">钉钉登录未完成</h1><p style="margin:0 0 22px;line-height:1.7;color:#64748b">${text}</p><a href="/mall" style="display:block;padding:12px 16px;border-radius:10px;background:#1677ff;color:#fff;text-align:center;text-decoration:none;font-weight:700">重新登录</a></main></body></html>`);
+  return res.status(status).type('html').send(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录失败</title></head><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#f5f7fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#17233d"><main style="width:min(420px,calc(100% - 40px));box-sizing:border-box;padding:28px;border:1px solid #e5e7eb;border-radius:16px;background:#fff"><h1 style="margin:0 0 12px;font-size:22px">钉钉登录未完成</h1><p style="margin:0 0 22px;line-height:1.7;color:#64748b;white-space:pre-line">${text}</p><a href="/mall" style="display:block;padding:12px 16px;border-radius:10px;background:#1677ff;color:#fff;text-align:center;text-decoration:none;font-weight:700">重新登录</a></main></body></html>`);
 }
 
 async function establishWebSession(req, res, userid) {
@@ -77,6 +78,8 @@ async function establishWebSession(req, res, userid) {
   const finalUserid = String(profile.userid);
   const finalName = profile?.name ? String(profile.name) : '';
   const finalAvatar = profile?.avatar ? String(profile.avatar) : '';
+  // 封禁用户不再签发新会话（抛 UserBanError，由调用方转成 403 user_banned）。
+  await assertUserNotBanned(db, finalUserid);
   await ensureAccount(db, { userid: finalUserid, name: finalName, createUser: true });
 
   await refreshSessionGlobalVersion(db, cfg, { force: true, throwOnError: true });
@@ -101,6 +104,7 @@ const EXTERNAL_AUTH_STATUS = {
   invalid_credentials: 401,
   register_disabled: 403,
   account_disabled: 403,
+  user_banned: 403,
   account_locked: 429,
   register_failed: 500,
 };
@@ -112,6 +116,14 @@ const EXTERNAL_AUTH_STATUS = {
 async function establishExternalWebSession(req, res, { userid, name }) {
   const cfg = req.app?.locals?.cfg;
   const db = req.app?.locals?.db;
+  try {
+    await assertUserNotBanned(db, userid);
+  } catch (err) {
+    if (!(err instanceof UserBanError)) throw err;
+    const banned = new ExternalAuthError('user_banned', USER_BANNED_MESSAGE);
+    banned.reason = err.body?.reason || '';
+    throw banned;
+  }
   await refreshSessionGlobalVersion(db, cfg, { force: true, throwOnError: true });
   const ttlSeconds = 86400 * 7;
   const token = createWebSessionToken(
@@ -136,6 +148,7 @@ async function handleExternalAuth(req, res, run) {
       // 手机号属于钉钉在册员工：前端据此提示并引导到钉钉登录。
       if (err.code === 'phone_is_dingtalk_user') body.action = 'dingtalk_login';
       if (err.retry_after) body.retry_after = Number(err.retry_after);
+      if (err.code === 'user_banned') body.reason = String(err.reason || '');
       return res.status(EXTERNAL_AUTH_STATUS[err.code] || 400).json(body);
     }
     return res.status(500).json({ error: 'server_error', message: '服务异常，请稍后重试' });
@@ -253,6 +266,10 @@ export function webRouter() {
       ]);
       return res.redirect(302, normalizeMallReturnTo(payload.returnTo));
     } catch (err) {
+      if (err instanceof UserBanError) {
+        const reason = err.body?.reason ? `\n封禁原因：${err.body.reason}` : '';
+        return sendOAuthError(res, `${USER_BANNED_MESSAGE}${reason}`, 403);
+      }
       return sendOAuthError(res, String(err?.message || err), 502);
     }
   });
@@ -268,6 +285,7 @@ export function webRouter() {
       const userid = await getUserIdByAuthCode(cfg, code);
       return res.json(await establishWebSession(req, res, userid));
     } catch (err) {
+      if (err instanceof UserBanError) return res.status(403).json(err.body);
       return res.status(500).json({ error: String(err?.message || err) });
     }
   });

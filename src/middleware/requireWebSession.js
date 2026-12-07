@@ -1,5 +1,6 @@
 import { parseCookies } from '../services/adminSession.js';
-import { isWebSessionValidLive, verifyWebSessionToken } from '../services/webSession.js';
+import { getWebSessionLiveState, verifyWebSessionToken } from '../services/webSession.js';
+import { buildUserBannedBody } from '../services/userBanService.js';
 import { webSessionSigningSecret } from '../utils/sessionCrypto.js';
 
 export function requireWebSession() {
@@ -14,9 +15,14 @@ export function requireWebSession() {
     let payload;
     try {
       payload = verifyWebSessionToken(secret, token);
-      if (!payload || !(await isWebSessionValidLive(payload, db, cfg))) {
-        return res.status(401).json({ error: 'unauthorized' });
+      if (!payload) return res.status(401).json({ error: 'unauthorized' });
+      const live = await getWebSessionLiveState(payload, db, cfg);
+      if (live.state === 'banned') {
+        // 403 而非 401：前端看到 user_banned 就锁屏停止访问，不会当成登录过期去重新登录。
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(403).json(buildUserBannedBody(live.ban));
       }
+      if (live.state !== 'ok') return res.status(401).json({ error: 'unauthorized' });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
     }

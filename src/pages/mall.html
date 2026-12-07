@@ -16,6 +16,24 @@
         <div class="siteGateMessage" id="siteGateMessage">系统维护中，请稍后再试。</div>
       </div>
     </section>
+    <section class="bannedGate hidden" id="bannedGate" role="alertdialog" aria-modal="true" aria-labelledby="bannedGateTitle" aria-describedby="bannedGateMessage">
+      <div class="bannedGateCard">
+        <div class="bannedGateSeal" aria-hidden="true">
+          <svg viewBox="0 0 48 48" width="34" height="34" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round"><circle cx="24" cy="24" r="17"/><path d="M12 36 36 12"/></svg>
+        </div>
+        <div class="bannedGateEyebrow">账号状态</div>
+        <h1 class="bannedGateTitle" id="bannedGateTitle">账号已被封禁</h1>
+        <p class="bannedGateMessage" id="bannedGateMessage">你的账号已被封禁，暂时无法使用 BOB币中心。如有疑问请联系管理员。</p>
+        <div class="bannedGateReason hidden" id="bannedGateReasonWrap">
+          <div class="bannedGateReasonLabel">封禁原因</div>
+          <div class="bannedGateReasonText" id="bannedGateReason"></div>
+        </div>
+        <div class="bannedGateFoot">
+          <span id="bannedGateTime"></span>
+          <span>本页已停止访问</span>
+        </div>
+      </div>
+    </section>
     <section class="announcementGate hidden" id="announcementGate" role="dialog" aria-modal="true" aria-labelledby="announcementGateTitle" aria-describedby="announcementGateContent">
       <div class="announcementGateCard">
         <div class="announcementGateHeader">
