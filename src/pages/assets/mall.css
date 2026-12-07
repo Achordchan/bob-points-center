@@ -43,6 +43,14 @@
   --mx-violet: var(--brass-d);
 }
 
+/* 钉钉 / 微信会按 App 内「字体大小」放大网页：iOS 微信直接往 body 上写内联 text-size-adjust，
+   所以这里要 !important；安卓微信另由 mall.js 通过 WeixinJSBridge 关掉 */
+html,
+body {
+  -webkit-text-size-adjust: 100% !important;
+  text-size-adjust: 100% !important;
+}
+
 html { background: var(--bg); }
 
 body {
@@ -52,7 +60,6 @@ body {
   font-family: var(--sans);
   font-size: 16px;
   touch-action: manipulation;
-  -webkit-text-size-adjust: 100%;
   overscroll-behavior-y: none;
   padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 20px);
 }
@@ -2982,11 +2989,6 @@ body.modalOpenFixed {
   z-index: 140;
 }
 
-/* Keep notice always visible above every modal/overlay. */
-#orderNoticeModal {
-  z-index: 300;
-  pointer-events: none;
-}
 
 .successCard {
   width: min(320px, 86vw);
@@ -3025,72 +3027,64 @@ body.modalOpenFixed {
   letter-spacing: 1px;
 }
 
+/* ----- 轻提示：顶部胶囊，盖在所有弹窗之上，不遮罩、不拦点击 ----- */
+.toastHost {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 300;
+  display: flex;
+  justify-content: center;
+  padding: calc(env(safe-area-inset-top) + 12px) 16px 0;
+  pointer-events: none;
+}
+.toastHost.hidden { display: none; }
+
 .noticeCard {
-  width: min(360px, 90vw);
-  padding: clamp(16px, 3.6vw, 22px) clamp(14px, 3.4vw, 18px);
-  border-radius: 22px;
-  background: rgba(255, 253, 248, 0.95);
-  border: 1px solid rgba(140, 100, 24, 0.25);
-  box-shadow: 0 18px 60px rgba(58, 42, 18, 0.18);
-  display: grid;
-  gap: clamp(8px, 2.4vw, 10px);
-  justify-items: center;
-  animation: successPop 420ms ease both;
-}
-
-.noticeCard.noticeInfo {
-  border-color: rgba(140, 100, 24, 0.25);
-}
-
-.noticeCard.noticeSuccess {
-  border-color: rgba(46, 107, 62, 0.25);
-}
-
-.noticeCard.noticeError {
-  border-color: rgba(220, 38, 38, 0.25);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(420px, 100%);
+  padding: 10px 16px 10px 10px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: #FBF0D2;
+  box-shadow: 0 10px 30px rgba(40, 28, 8, .28), 0 1px 2px rgba(40, 28, 8, .2);
+  animation: toastIn .28s cubic-bezier(.2, .9, .3, 1) both;
 }
 
 .noticeIcon {
-  width: clamp(52px, 11vw, 64px);
-  height: clamp(52px, 11vw, 64px);
+  flex: none;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
-  background: rgba(140, 100, 24, 0.12);
-  color: #8C6418;
   display: grid;
   place-items: center;
-  font-weight: 900;
-  font-size: clamp(22px, 4.8vw, 26px);
-  animation: successPulse 700ms ease both;
+  background: var(--coin-face);
+  color: #5A3E0C;
+  box-shadow: inset 0 0 0 1.5px #A87A24;
 }
-
-.noticeCard.noticeInfo .noticeIcon {
-  background: rgba(140, 100, 24, 0.12);
-  color: #8C6418;
-}
-
-.noticeCard.noticeSuccess .noticeIcon {
-  background: rgba(46, 107, 62, 0.14);
-  color: #059669;
-}
-
-.noticeCard.noticeError .noticeIcon {
-  background: rgba(220, 38, 38, 0.14);
-  color: #dc2626;
-}
+.noticeIcon svg { display: block; }
+.noticeCard.noticeSuccess .noticeIcon { background: #4E9A63; color: #fff; box-shadow: none; }
+.noticeCard.noticeError .noticeIcon { background: #C4513E; color: #fff; box-shadow: none; }
 
 .noticeText {
-  font-weight: 900;
-  font-size: clamp(15px, 3.8vw, 17px);
-  color: #5A3E0C;
-  letter-spacing: 0.3px;
-  text-align: center;
-  line-height: 1.35;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: .2px;
   word-break: break-word;
 }
 
-.noticeCard.noticeInfo .noticeText { color: #5A3E0C; }
-.noticeCard.noticeSuccess .noticeText { color: #1F5A33; }
-.noticeCard.noticeError .noticeText { color: #7f1d1d; }
+@keyframes toastIn {
+  from { transform: translateY(-14px); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .noticeCard { animation: none; }
+}
 
 @keyframes successPop {
   0% { transform: scale(0.92); opacity: 0; }
@@ -4462,8 +4456,7 @@ textarea::placeholder { color: #A3927A; }
 .qrWrap { border: 0; background: var(--card-2); border-radius: 18px; }
 .qrActions { flex-wrap: wrap; }
 .qrActions button { flex: 1 1 40%; }
-.successCard,
-.noticeCard { border-radius: 22px; background: var(--card); box-shadow: 0 24px 60px rgba(40, 28, 8, .25); }
+.successCard { border-radius: 22px; background: var(--card); box-shadow: 0 24px 60px rgba(40, 28, 8, .25); }
 .successCheck { background: var(--coin-face); color: #5A3E0C; box-shadow: inset 0 0 0 2px #A87A24; }
 
 /* ----- 商城 ----- */
@@ -4884,3 +4877,177 @@ body.userBanned > :not(.bannedGate):not(script) { visibility: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .bannedGate, .bannedGateCard { animation: none; }
 }
+
+/* =====================================================================
+   商城显示修复：封面完整显示、公益达标标识、专题页底部、公告折叠
+   ===================================================================== */
+
+/* ----- 封面图：完整显示（contain），四周用同一张图的模糊版铺满 ----- */
+.productImg,
+.charityProjectCardMedia img.coverImg,
+.charityHeroMediaWrap img.coverImg { object-fit: contain; }
+.productImgBackdrop,
+.charityProjectCardMedia img.coverBackdrop,
+.charityHeroMediaWrap img.coverBackdrop {
+  position: absolute;
+  inset: -12%;
+  width: 124%;
+  height: 124%;
+  object-fit: cover;
+  filter: blur(18px) saturate(1.1);
+  opacity: .55;
+  pointer-events: none;
+}
+.productImgBackdrop.hidden,
+.charityHeroMediaWrap img.hidden { display: none; }
+.productSoldOut .productImgBackdrop,
+.productLimitReached .productImgBackdrop { filter: blur(18px) grayscale(1); opacity: .35; }
+
+.charityHeroMediaWrap {
+  position: relative;
+  min-height: 0;
+  aspect-ratio: 16 / 10;
+  background: var(--card-2);
+  border: 0;
+}
+.charityHeroMediaWrap img.coverImg {
+  position: absolute;
+  inset: 0;
+}
+
+/* ----- 公益达标：封面角标 + 进度条变绿 ----- */
+.charityGoalSeal {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px 4px 7px;
+  border-radius: 999px;
+  background: var(--credit);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: .5px;
+  box-shadow: 0 4px 12px rgba(31, 90, 51, .28);
+}
+.charityGoalSeal.hidden { display: none; }
+.charityGoalSeal svg { flex: none; }
+.charityHeroMediaWrap .charityGoalSeal { top: 10px; left: 10px; font-size: 13px; padding: 5px 12px 5px 9px; }
+
+.charityProjectCard.charityGoalReached { border-color: rgba(46, 107, 62, .32); }
+
+.charityCardProgress {
+  margin-top: 10px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(58, 42, 18, .08);
+  overflow: hidden;
+}
+.charityCardProgress i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--brass), var(--brass-l));
+}
+.charityGoalReached .charityCardProgress i,
+.charityGoalReached .charityProgressValue { background: linear-gradient(90deg, #2E6B3E, #5FA873); }
+
+.charityProjectChipMeta {
+  margin-top: 6px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  line-height: 1.4;
+}
+.charityCardAmount { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.charityCardAmount b { font: 400 17px/1 var(--serif); color: var(--ink); }
+.charityCardStatus { color: var(--ink-2); }
+.charityGoalReached .charityCardStatus { color: var(--credit); font-weight: 600; }
+.charityGoalReached .charityCardAmount b { color: var(--credit); }
+.charityCardDonors { margin-top: 2px; display: block; }
+
+/* 专题页数据：标签在上、数值在下，窄屏不再拆成两行 */
+.charityMetaItem { flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 4px; border-color: var(--line); background: var(--card); }
+.charityMetaItem span { font-size: 12px; color: var(--ink-2); }
+.charityMetaItem strong { font-size: 16px; font-weight: 600; text-align: left; color: var(--ink); }
+
+.charityGoalBanner {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(46, 107, 62, .09);
+  color: #1F5A33;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.charityGoalBanner::before {
+  content: "";
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--credit) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12.5l4.5 4.5L19 7.5'/%3E%3C/svg%3E") center / 12px no-repeat;
+}
+.charityGoalBanner.hidden { display: none; }
+
+/* ----- 公益专题页：手机上做成贴底的整张面板，高度按可见视口算 -----
+   原来盒子是 88vh 高、底部直角，下面露出一截页面，看起来像被截断；
+   钉钉 / 微信里 100vh 比可见区域高，用 dvh 兜住。 */
+.charityDetailBox { max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px); overflow: hidden; }
+.charityDetailScroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 8px;
+}
+@media (max-width: 640px) {
+  #charityDetailModal { align-items: flex-end; padding: 0; }
+  .charityDetailBox {
+    max-width: none;
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
+    padding-bottom: 0;
+    border-radius: 22px 22px 0 0;
+  }
+  .charityDetailScroll { padding-right: 0; padding-bottom: calc(24px + env(safe-area-inset-bottom)); }
+}
+
+/* ----- 公告中心：长公告默认收起，点「展开全文」看全部 ----- */
+.moreAnnouncementBody.isClamped {
+  max-height: calc(13px * 1.55 * 5);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 60%, transparent);
+  mask-image: linear-gradient(180deg, #000 60%, transparent);
+}
+.moreItemToggle {
+  margin-top: 6px;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--brass-d);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  box-shadow: none;
+  min-height: 0;
+  height: auto;
+  width: auto;
+}
+.moreItemToggle svg { transition: transform .2s; }
+.moreItemToggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.moreItemToggle.hidden { display: none; }
+
+/* 助力按钮外圈的旧光环会被容器裁掉半截，去掉 */
+#btnCharityContribute { box-shadow: none; }

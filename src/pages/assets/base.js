@@ -68,6 +68,22 @@
       .replaceAll("'", '&#39;');
   }
 
+  // 安卓微信会按「我-设置-字体大小」放大网页，CSS 的 text-size-adjust 管不到，
+  // 只能通过 WeixinJSBridge 把网页字号固定为标准档，并在用户改字号时再固定一次。
+  function lockWeixinFontSize() {
+    const bridge = window.WeixinJSBridge;
+    if (!bridge || typeof bridge.invoke !== 'function') return;
+    bridge.invoke('setFontSizeCallback', { fontSize: 0 });
+    if (typeof bridge.on === 'function') {
+      bridge.on('menu:setfont', () => bridge.invoke('setFontSizeCallback', { fontSize: 0 }));
+    }
+  }
+  const userAgent = typeof navigator === 'object' && navigator ? String(navigator.userAgent || '') : '';
+  if (/MicroMessenger/i.test(userAgent) && typeof document === 'object' && document) {
+    if (window.WeixinJSBridge) lockWeixinFontSize();
+    else document.addEventListener('WeixinJSBridgeReady', lockWeixinFontSize, false);
+  }
+
   window.BOB = {
     pretty,
     fetchJson,

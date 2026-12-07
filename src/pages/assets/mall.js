@@ -1455,7 +1455,6 @@
     const m = document.getElementById('orderNoticeModal');
     if (!m) return;
     m.classList.toggle('hidden', !visible);
-    updateModalScrollLock();
   }
 
   function setTransferModalVisible(visible) {
@@ -1478,26 +1477,38 @@
     list.classList.toggle('hidden', !visible);
   }
 
+  const NOTICE_ICONS = {
+    success: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>',
+    error: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M7 7l10 10M17 7L7 17" /></svg>',
+    info: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M12 11v6" /><path d="M12 7.2v.1" /></svg>',
+  };
+
+  // 轻提示：顶部胶囊，不遮罩、不锁滚动；错误和长文案停留更久
   function showNotice(text, type = 'info') {
     const box = document.getElementById('orderNoticeText');
     const card = document.getElementById('orderNoticeCard');
     const icon = document.querySelector('#orderNoticeCard .noticeIcon');
     const noticeType = type === 'success' || type === 'error' ? type : 'info';
-    const iconText = noticeType === 'success' ? '✓' : (noticeType === 'error' ? '×' : '!');
-    if (box) box.textContent = String(text || '').trim() || '提示';
-    if (icon) icon.textContent = iconText;
+    const message = String(text || '').trim() || '提示';
+    if (box) box.textContent = message;
+    if (icon) icon.innerHTML = NOTICE_ICONS[noticeType];
     if (card) {
       card.classList.remove('noticeInfo', 'noticeSuccess', 'noticeError');
       card.classList.add(noticeType === 'success' ? 'noticeSuccess' : (noticeType === 'error' ? 'noticeError' : 'noticeInfo'));
+      // 连续提示时重新播放入场动画
+      card.style.animation = 'none';
+      void card.offsetWidth;
+      card.style.animation = '';
     }
     if (state.noticeTimer) {
       clearTimeout(state.noticeTimer);
       state.noticeTimer = null;
     }
     setOrderNoticeVisible(true);
+    const duration = (noticeType === 'error' ? 2600 : 1800) + Math.min(1600, Math.max(0, message.length - 14) * 60);
     state.noticeTimer = setTimeout(() => {
       setOrderNoticeVisible(false);
-    }, 1000);
+    }, duration);
   }
 
   /**
@@ -2271,6 +2282,16 @@
     )).join('');
   }
 
+  const CHARITY_SEAL_ICON = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>';
+
+  // 达标后的角标文案：执行完成优先，其次执行中，最后是已达标
+  function getCharityGoalBadge(row) {
+    if (!row?.goal_reached) return '';
+    if (row?.execution_status === 'completed') return '已完成';
+    if (row?.execution_status === 'in_progress') return '已达标 · 执行中';
+    return '已达标';
+  }
+
   function renderCharityProjects(rows) {
     const rail = document.getElementById('charityProjectRail');
     const btnMore = document.getElementById('btnCharityLoadMore');
@@ -2288,10 +2309,17 @@
       const target = Number(row?.target_bob_amount || 0);
       const summary = row?.summary ? stripHtml(row.summary) : '';
       const imageUrl = row?.cover_image_url ? String(row.cover_image_url) : '';
-      const statusText = row?.status === 'paused' ? '暂停助力' : (row?.goal_reached ? '已达标' : '进行中');
+      const reached = !!row?.goal_reached;
+      const statusText = row?.status === 'paused' ? '暂停助力' : (reached ? '已达标' : '进行中');
+      const percent = target > 0 ? Math.max(0, Math.min(100, Math.round((total / target) * 100))) : 0;
+      const badge = getCharityGoalBadge(row);
+      const altText = escapeHtml(String(row?.project_name || '公益项目'));
       return (
-        `<div class="charityProjectCard" data-charity-project="${escapeHtml(String(row?.project_id || ''))}">` +
-        `<div class="charityProjectCardMedia">${imageUrl ? `<div class="imgFallback"></div><img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(String(row?.project_name || '公益项目'))}" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />` : '<div class="imgFallback">公益项目</div>'}` +
+        `<div class="charityProjectCard${reached ? ' charityGoalReached' : ''}" data-charity-project="${escapeHtml(String(row?.project_id || ''))}">` +
+        `<div class="charityProjectCardMedia">${imageUrl
+          ? `<div class="imgFallback"></div><img class="coverBackdrop" src="${escapeHtml(imageUrl)}" alt="" aria-hidden="true" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" /><img class="coverImg" src="${escapeHtml(imageUrl)}" alt="${altText}" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />`
+          : '<div class="imgFallback">公益项目</div>'}` +
+        (badge ? `<div class="charityGoalSeal">${CHARITY_SEAL_ICON}<span>${escapeHtml(badge)}</span></div>` : '') +
         `<button class="charityProjectDetailHint" type="button" aria-label="查看公益项目详情" data-charity-detail="${escapeHtml(String(row?.project_id || ''))}">` +
         `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6" /></svg>` +
         `</button>` +
@@ -2299,7 +2327,9 @@
         `<div class="charityProjectCardBody">` +
         `<div class="charityProjectChipTitle">${escapeHtml(String(row?.project_name || row?.project_id || '公益项目'))}</div>` +
         `<div class="charityProjectCardSummary">${escapeHtml(summary || '点击查看项目详情、规则与助力榜单')}</div>` +
-        `<div class="charityProjectChipMeta">累计 ${total} / ${target} BOB 币<br>人数 ${Number(row?.donor_count || 0)} · ${escapeHtml(statusText)}</div>` +
+        `<div class="charityCardProgress" aria-hidden="true"><i style="width:${percent}%"></i></div>` +
+        `<div class="charityProjectChipMeta"><span class="charityCardAmount"><b>${total}</b> / ${target} BOB 币</span></div>` +
+        `<div class="charityProjectChipMeta charityCardDonors">${Number(row?.donor_count || 0)} 人助力 · <span class="charityCardStatus">${escapeHtml(statusText)}</span></div>` +
         `</div>` +
         `</div>`
       );
@@ -2312,7 +2342,20 @@
     const imageUrl = row?.cover_image_url ? String(row.cover_image_url) : '';
     const image = document.getElementById('charityHeroImage');
     if (image) image.src = imageUrl;
+    const backdrop = document.getElementById('charityHeroBackdrop');
+    if (backdrop) backdrop.src = imageUrl;
     setHidden('charityHeroMediaWrap', !imageUrl);
+    const badge = getCharityGoalBadge(row);
+    setHidden('charityHeroSeal', !badge);
+    setText('charityHeroSealText', badge || '');
+    const reached = !!row?.goal_reached;
+    document.getElementById('charityDetail')?.classList.toggle('charityGoalReached', reached);
+    setHidden('charityGoalBanner', !reached);
+    setText('charityGoalBanner', reached
+      ? (row?.execution_status === 'completed'
+        ? `项目已完成，感谢 ${Number(row?.donor_count || 0)} 位同事的助力`
+        : `目标已达成，感谢 ${Number(row?.donor_count || 0)} 位同事的助力`)
+      : '');
     setText('charityHeroTitle', row?.project_name ? String(row.project_name) : '-');
     setRichHtml('charityHeroSummary', row?.summary ? String(row.summary) : '', '-');
     setText('charityTargetAmount', `${Number(row?.target_bob_amount || 0)} BOB 币`);
@@ -2320,7 +2363,8 @@
     setText('charityDonorCount', `${Number(row?.donor_count || 0)} 人`);
     setText('charityContributionCount', `${Number(row?.contribution_count || 0)} 次`);
     setRichHtml('charityRulesText', row?.rules_text ? String(row.rules_text) : '', '暂无规则');
-    setText('charityProgressText', `当前进度 ${Number(row?.progress_percent || 0)}%`);
+    const overAmount = Number(row?.total_bob_amount || 0) - Number(row?.target_bob_amount || 0);
+    setText('charityProgressText', `当前进度 ${Number(row?.progress_percent || 0)}%${reached && overAmount > 0 ? ` · 超出目标 ${overAmount} BOB 币` : ''}`);
     const progress = document.getElementById('charityProgressValue');
     if (progress) progress.style.width = `${Math.max(0, Math.min(100, Number(row?.progress_percent || 0)))}%`;
     const statusRow = document.getElementById('charityStatusRow');
@@ -3240,6 +3284,7 @@
     setHidden('morePanelStats', state.activeMoreTab !== 'stats');
     setHidden('morePanelVersion', state.activeMoreTab !== 'version');
     setHidden('morePanelFeedback', state.activeMoreTab !== 'feedback');
+    if (state.activeMoreTab === 'announcements') syncAnnouncementClamp();
   }
 
   function switchMoreTab(name) {
@@ -3624,8 +3669,10 @@
 
         const imageUrl = p?.image_url ? String(p.image_url) : '';
         // 渐变兜底垫底，图片盖在上面；加载失败时隐藏图片露出兜底，避免出现浏览器裂图图标
+        // 图片完整显示（contain），四周空白用同一张图的模糊放大版铺满，横图竖图都不裁切
         const imgHtml = `<div class="productImgFallback"></div>` + (imageUrl
-          ? `<img class="productImg" src="${escapeHtml(imageUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />`
+          ? `<img class="productImgBackdrop" src="${escapeHtml(imageUrl)}" alt="" aria-hidden="true" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />` +
+            `<img class="productImg" src="${escapeHtml(imageUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />`
           : '');
 
         const soldOut = stockNum !== null && Number.isFinite(stockNum) && stockNum <= 0;
@@ -4135,11 +4182,50 @@
             <span class="moreAnnouncementTag ${escapeHtml(level)}">${escapeHtml(humanizeAnnouncementLevel(level))}</span>
             ${escapeHtml(title)}
           </div>
-          <div class="moreItemText">${escapeHtml(content)}</div>
+          <div class="moreItemText moreAnnouncementBody isClamped">${escapeHtml(content)}</div>
+          <button class="moreItemToggle hidden" type="button" aria-expanded="false">${ANNOUNCEMENT_TOGGLE_LABEL.collapsed}</button>
           <div class="moreItemMeta">${escapeHtml(timeText || '')}</div>
         </div>`;
       })
       .join('');
+    bindAnnouncementClamp(box);
+    syncAnnouncementClamp();
+  }
+
+  const ANNOUNCEMENT_TOGGLE_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>';
+  const ANNOUNCEMENT_TOGGLE_LABEL = {
+    collapsed: `展开全文${ANNOUNCEMENT_TOGGLE_ICON}`,
+    expanded: `收起${ANNOUNCEMENT_TOGGLE_ICON}`,
+  };
+
+  // 公告超过 5 行就收起；面板隐藏时量不到高度，等它显示（尺寸变化）后再量
+  function syncAnnouncementClamp() {
+    document.querySelectorAll('#moreAnnouncements .moreAnnouncementBody').forEach((body) => {
+      const toggle = body.parentElement?.querySelector('.moreItemToggle');
+      if (!toggle || toggle.getAttribute('aria-expanded') === 'true') return;
+      body.classList.add('isClamped');
+      if (!body.clientHeight) return;
+      const overflow = body.scrollHeight > body.clientHeight + 2;
+      body.classList.toggle('isClamped', overflow);
+      toggle.classList.toggle('hidden', !overflow);
+    });
+  }
+
+  function bindAnnouncementClamp(box) {
+    if (box.dataset.clampBound) return;
+    box.dataset.clampBound = '1';
+    box.addEventListener('click', (e) => {
+      const toggle = e.target.closest('.moreItemToggle');
+      if (!toggle || !box.contains(toggle)) return;
+      const body = toggle.parentElement?.querySelector('.moreAnnouncementBody');
+      const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+      toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      toggle.innerHTML = expanded ? ANNOUNCEMENT_TOGGLE_LABEL.expanded : ANNOUNCEMENT_TOGGLE_LABEL.collapsed;
+      body?.classList.toggle('isClamped', !expanded);
+    });
+    if (typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => syncAnnouncementClamp()).observe(box);
+    }
   }
 
   function renderMoreStats(data) {
