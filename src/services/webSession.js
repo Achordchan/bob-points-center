@@ -60,19 +60,31 @@ export function verifyWebSessionToken(secret, token) {
   return payload;
 }
 
-export async function isWebSessionValidLive(payload, db, cfg) {
-  if (!payload?.userid || !(await isSessionVersionValidLive(payload, db, cfg))) return false;
-  if (!db) return false;
+/**
+ * 会话实时状态：'ok' | 'invalid' | 'banned'。封禁单独区分，前台据此弹出封禁提示并停止访问，
+ * 而不是当成登录过期去重新登录。banned 时附带 ban（banned_at / ban_reason）。
+ */
+export async function getWebSessionLiveState(payload, db, cfg) {
+  if (!payload?.userid || !(await isSessionVersionValidLive(payload, db, cfg))) return { state: 'invalid' };
+  if (!db) return { state: 'invalid' };
   // 来源以持久化记录为准，已有钉钉 userid 也可能以 ext_ 开头；旧 Cookie 无需补字段。
-  // 不缓存账号状态：用户被清理后不能凭旧 Cookie 进入 ensureAccount 重建记录。
+  // 不缓存账号状态：用户被清理或封禁后不能凭旧 Cookie 继续访问或进入 ensureAccount 重建记录。
   const user = await db.get(
-    `SELECT u.source, a.status AS external_status FROM users u
+    `SELECT u.source, u.banned_at, u.ban_reason, a.status AS external_status FROM users u
        LEFT JOIN external_accounts a ON a.userid = u.userid
       WHERE u.userid = ? LIMIT 1`,
     [String(payload.userid)],
   );
-  return Boolean(user && (user.source === 'dingtalk'
-    || (user.source === 'external' && user.external_status === 'active')));
+  if (!user) return { state: 'invalid' };
+  if (Number(user.banned_at || 0) > 0) {
+    return { state: 'banned', ban: { banned_at: Number(user.banned_at), ban_reason: user.ban_reason || '' } };
+  }
+  const ok = user.source === 'dingtalk' || (user.source === 'external' && user.external_status === 'active');
+  return { state: ok ? 'ok' : 'invalid' };
+}
+
+export async function isWebSessionValidLive(payload, db, cfg) {
+  return (await getWebSessionLiveState(payload, db, cfg)).state === 'ok';
 }
 
 function cookieSecureFlag(options) {

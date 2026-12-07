@@ -2414,11 +2414,14 @@ export function registerAdminBackupRoutes(router) {
                 // eslint-disable-next-line no-await-in-loop
                 await execOrThrow(
                   tx,
-                  `INSERT INTO users(userid, name, is_admin, source, phone, created_at)
-                   VALUES($1,$2,$3,$4,$5,$6)
+                  `INSERT INTO users(userid, name, is_admin, source, phone, created_at,
+                                     banned_at, ban_reason, banned_by, banned_by_name)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
                    ON CONFLICT(userid) DO UPDATE SET
                      name=excluded.name, is_admin=excluded.is_admin,
-                     source=excluded.source, phone=excluded.phone`,
+                     source=excluded.source, phone=excluded.phone,
+                     banned_at=excluded.banned_at, ban_reason=excluded.ban_reason,
+                     banned_by=excluded.banned_by, banned_by_name=excluded.banned_by_name`,
                   [
                     row.userid,
                     row.name ?? null,
@@ -2427,6 +2430,11 @@ export function registerAdminBackupRoutes(router) {
                     String(row.source || '') === 'external' ? 'external' : 'dingtalk',
                     row.phone ? String(row.phone) : null,
                     row.created_at ?? nowTs(),
+                    // 旧备份没有封禁列：按未封禁恢复。
+                    Number(row.banned_at || 0) > 0 ? Number(row.banned_at) : null,
+                    Number(row.banned_at || 0) > 0 ? (row.ban_reason ?? null) : null,
+                    Number(row.banned_at || 0) > 0 ? (row.banned_by ?? null) : null,
+                    Number(row.banned_at || 0) > 0 ? (row.banned_by_name ?? null) : null,
                   ],
                   `users[${i}]`,
                 );

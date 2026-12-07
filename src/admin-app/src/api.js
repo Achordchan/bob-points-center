@@ -38,6 +38,9 @@ const errorTextMap = {
   invalid_announcement_content_hash: '公告内容校验值无效，请重新载入后重试',
   invalid_announcement_edit_version: '公告编辑版本无效，请重新载入后重试',
   'payload mismatch': '核销内容不匹配',
+  cannot_ban_admin: '该用户是后台管理员，请先撤销其后台角色再封禁',
+  cannot_ban_self: '不能封禁自己',
+  'user not found': '用户不存在',
 };
 
 function getAdminLoginUrl() {

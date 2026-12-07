@@ -7,7 +7,8 @@ import { requireSiteEnabled } from '../middleware/requireSiteEnabled.js';
 import { requireAnnouncementAccess } from '../middleware/requireAnnouncementAccess.js';
 import { verifyBobToken } from '../services/bobTokenService.js';
 import { parseCookies } from '../services/adminSession.js';
-import { isWebSessionValidLive, verifyWebSessionToken } from '../services/webSession.js';
+import { getWebSessionLiveState, verifyWebSessionToken } from '../services/webSession.js';
+import { buildUserBannedBody } from '../services/userBanService.js';
 import { webSessionSigningSecret } from '../utils/sessionCrypto.js';
 import { toBool } from '../services/notifyOpsService.js';
 import { redeemConfirmWithNotify } from '../services/bobOpsService.js';
@@ -98,7 +99,11 @@ export function redeemRouter() {
       const token = cookies.bob_web_session;
       const secret = webSessionSigningSecret(cfg);
       const payload = verifyWebSessionToken(secret, token);
-      if (payload?.userid && (await isWebSessionValidLive(payload, db, cfg))) req.webSession = payload;
+      if (!payload?.userid) return;
+      const live = await getWebSessionLiveState(payload, db, cfg);
+      if (live.state === 'ok') req.webSession = payload;
+      // 封禁用户带着会话 Cookie 来查：不退回到 bob_token 分支，直接按封禁拒绝。
+      else if (live.state === 'banned') req.webSessionBan = live.ban;
     } catch {
       // optional
     }
@@ -109,6 +114,7 @@ export function redeemRouter() {
     const pageSize = req.query.page_size ? Number(req.query.page_size) : 20;
     try {
       await attachOptionalWebSession(req);
+      if (req.webSessionBan) return res.status(403).json(buildUserBannedBody(req.webSessionBan));
       if (req.webSession?.userid) {
         let allowed = false;
         await requireAnnouncementAccess()(req, res, () => { allowed = true; });

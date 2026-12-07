@@ -926,8 +926,10 @@ test('全量备份与恢复包含外部账号凭据', () => {
   assert.ok(fullTables, '未找到 FULL_TABLES');
   assert.match(fullTables[0], /'external_accounts'/);
   // users 恢复必须带上 source/phone，否则恢复出来的外部账号会被当成钉钉员工
-  const usersRestore = backupRoutesSource.match(/INSERT INTO users\(userid, name, is_admin, source, phone, created_at\)/);
+  const usersRestore = backupRoutesSource.match(/INSERT INTO users\(userid, name, is_admin, source, phone, created_at[,)]/);
   assert.ok(usersRestore, 'users 恢复缺少 source/phone');
+  // 封禁状态随全量备份恢复，否则恢复后被封禁的人会自动解封
+  assert.match(backupRoutesSource, /banned_at, ban_reason, banned_by, banned_by_name\)/);
   assert.match(backupRoutesSource, /INSERT INTO external_accounts\(/);
   // 覆盖导入要先删 external_accounts 再删 users（外键）
   const deleteOrder = backupRoutesSource.match(/const deleteOrder = \[[\s\S]*?\];/);

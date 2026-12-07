@@ -138,6 +138,10 @@
     if (code === 'register_disabled') return { message: String(data.message || '本次活动的自助注册未开放。'), warn: true };
     if (code === 'rate_limited') return { message: String(data.message || '操作过于频繁，请稍后再试。'), warn: true };
     if (code === 'site_disabled') return { message: '活动暂未开放，请稍后再试。', warn: true };
+    if (code === 'user_banned') {
+      var reason = data.reason ? '（原因：' + String(data.reason) + '）' : '';
+      return { message: '该账号已被封禁，无法登录' + reason + '。如有疑问请联系管理员。', warn: true };
+    }
     if (data.message) return { message: String(data.message) };
     if (code === 'invalid_credentials') return { message: '手机号或密码错误。' };
     if (result && result.status >= 500) return { message: '服务异常，请稍后重试。' };

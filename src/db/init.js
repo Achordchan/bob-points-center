@@ -788,6 +788,11 @@ export async function initDb(input) {
   });
   await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'dingtalk'");
   await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT");
+  // 封禁：banned_at 非空即封禁中（前台会话与 SSE 立即失效，见 userBanService）。
+  await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS banned_at BIGINT");
+  await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS ban_reason TEXT");
+  await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS banned_by TEXT");
+  await db.exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS banned_by_name TEXT");
   // 手机号唯一：外部账号一人一号；钉钉侧不上报手机号，历史数据保持 NULL。
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique ON users(phone) WHERE phone IS NOT NULL AND phone <> ''");
   await db.exec("CREATE INDEX IF NOT EXISTS idx_users_source_created ON users(source, created_at DESC)");

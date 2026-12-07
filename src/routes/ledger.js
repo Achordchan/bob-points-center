@@ -7,7 +7,8 @@ import { requireWebSession } from '../middleware/requireWebSession.js';
 import { requireSiteEnabled } from '../middleware/requireSiteEnabled.js';
 import { requireAnnouncementAccess } from '../middleware/requireAnnouncementAccess.js';
 import { parseCookies } from '../services/adminSession.js';
-import { isWebSessionValidLive, verifyWebSessionToken } from '../services/webSession.js';
+import { getWebSessionLiveState, verifyWebSessionToken } from '../services/webSession.js';
+import { buildUserBannedBody } from '../services/userBanService.js';
 import { webSessionSigningSecret } from '../utils/sessionCrypto.js';
 import { getUserName, sendOrQueueNotify, toBool } from '../services/notifyOpsService.js';
 import {
@@ -40,7 +41,11 @@ export function ledgerRouter() {
       const token = cookies.bob_web_session;
       const secret = webSessionSigningSecret(cfg);
       const payload = verifyWebSessionToken(secret, token);
-      if (payload?.userid && (await isWebSessionValidLive(payload, db, cfg))) req.webSession = payload;
+      if (!payload?.userid) return;
+      const live = await getWebSessionLiveState(payload, db, cfg);
+      if (live.state === 'ok') req.webSession = payload;
+      // 封禁用户带着会话 Cookie 来查：不退回到 bob_token 分支，直接按封禁拒绝。
+      else if (live.state === 'banned') req.webSessionBan = live.ban;
     } catch {
       // optional
     }
@@ -56,6 +61,10 @@ export function ledgerRouter() {
   // 前台仅查自己；内部 API 用 bob_token 指定 userid。禁止匿名/伪造查询主体。
   async function resolveQueryUserid(req, res) {
     await attachOptionalWebSession(req);
+    if (req.webSessionBan) {
+      res.status(403).json(buildUserBannedBody(req.webSessionBan));
+      return null;
+    }
     const db = req.app.locals.db;
     const sessionUser = req.webSession?.userid ? String(req.webSession.userid).trim() : '';
     if (sessionUser) {

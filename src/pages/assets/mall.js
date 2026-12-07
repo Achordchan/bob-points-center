@@ -98,6 +98,7 @@
     realtimeRetryTimer: null,
     realtimeRetryDelay: 0,
     realtimeAuthLost: false,
+    userBanned: false,
     realtimeProbing: false,
     realtimeProbeSeq: 0,
     announcementPending: [],
@@ -1100,9 +1101,44 @@
     }
   }
 
+  function formatBanTime(sec) {
+    const n = Number(sec || 0);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    const d = new Date(n * 1000);
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  // 后台封禁：关掉实时连接并不再重连，所有定时刷新的请求也已在 BOB.fetchJson 层被拦下；
+  // 页面只留一张无法关闭的封禁提示，刷新后会再次显示（服务端对该会话一律返回 user_banned）。
+  function enterBannedLockdown(detail) {
+    if (state.userBanned) return;
+    state.userBanned = true;
+    state.realtimeAuthLost = true;
+    state.realtimeProbeSeq += 1;
+    state.realtimeProbing = false;
+    closeMallRealtime();
+    clearAnnouncementNextTimer();
+    document.querySelectorAll('.modal').forEach((el) => el.classList.add('hidden'));
+    document.getElementById('announcementGate')?.classList.add('hidden');
+    const reason = detail?.reason ? String(detail.reason).trim() : '';
+    const message = detail?.message ? String(detail.message).trim() : '';
+    if (message) setText('bannedGateMessage', message);
+    setText('bannedGateReason', reason);
+    document.getElementById('bannedGateReasonWrap')?.classList.toggle('hidden', !reason);
+    const at = formatBanTime(detail?.banned_at);
+    setText('bannedGateTime', at ? `封禁时间 ${at}` : '');
+    document.body.classList.add('userBanned');
+    document.getElementById('bannedGate')?.classList.remove('hidden');
+    updateModalScrollLock();
+  }
+
+  window.addEventListener('bob:user-banned', (evt) => enterBannedLockdown(evt?.detail || {}));
+
   function updateModalScrollLock() {
     const announcementGate = document.getElementById('announcementGate');
     const hasVisibleModal = (!announcementGate?.classList.contains('hidden'))
+      || state.userBanned
       || Array.from(document.querySelectorAll('.modal')).some((el) => !el.classList.contains('hidden'));
     document.body.classList.toggle('modalOpen', hasVisibleModal);
     document.documentElement.classList.toggle('modalOpen', hasVisibleModal);
@@ -1646,6 +1682,7 @@
   }
 
   async function refreshAnnouncementAccessState({ force = false } = {}) {
+    if (state.userBanned) return false;
     if (state.announcementRefreshInFlight) {
       const inFlight = state.announcementRefreshInFlight;
       if (!force) return inFlight;
@@ -1654,6 +1691,7 @@
     }
     const request = (async () => {
       const resp = await safeFetchJson('/mall/access-state', { skipAnnouncementGate: true });
+      if (state.userBanned) return false;
       if (!resp?.data?.ok) {
         state.announcementPending = [];
         state.announcementCurrent = null;
@@ -1960,6 +1998,7 @@
     // 探测期间被 revive / 强制重连取代：结果作废，状态交给更新的那一轮
     if (seq !== state.realtimeProbeSeq) return;
     state.realtimeProbing = false;
+    if (state.userBanned || me?.data?.error === 'user_banned') return;
     if (state.eventsSource) return;
     if (me?.status === 401) {
       state.realtimeAuthLost = true;
@@ -1972,7 +2011,7 @@
   }
 
   function scheduleMallRealtimeRetry() {
-    if (state.realtimeRetryTimer || state.realtimeAuthLost) return;
+    if (state.realtimeRetryTimer || state.realtimeAuthLost || state.userBanned) return;
     // 后台时不排定时器，回到前台由 reviveMallRealtime 立即重连
     if (document.hidden) return;
     const delay = state.realtimeRetryDelay
@@ -1993,6 +2032,7 @@
   }
 
   function reviveMallRealtime() {
+    if (state.userBanned) return;
     clearRealtimeRetry();
     invalidateMallRealtimeProbe();
     state.realtimeAuthLost = false;
@@ -2000,6 +2040,7 @@
   }
 
   function ensureMallRealtime(forceReconnect = false) {
+    if (state.userBanned) return null;
     if (typeof window.EventSource === 'undefined') {
       setRealtimeNotice('当前环境不支持实时更新，请手动刷新');
       return null;
@@ -2036,6 +2077,18 @@
       // CONNECTING：网络层断开，浏览器会按服务端下发的 retry 间隔自动重连
       setRealtimeNotice('实时连接正在重试...');
     };
+
+    // 服务端封禁后先推 banned 再断开：立刻锁屏，不等浏览器自动重连撞上 403。
+    source.addEventListener('banned', (evt) => {
+      if (state.eventsSource !== source) return;
+      let payload = {};
+      try {
+        payload = evt?.data ? JSON.parse(evt.data) : {};
+      } catch (_) {
+        payload = {};
+      }
+      window.BOB.markUserBanned(payload);
+    });
 
     ['snapshot', 'ping', 'balance_changed', 'order_updated', 'products_changed', 'charity_changed', 'opening_changed', 'market_changed', 'red_packet_changed', 'auction_changed', 'more_changed', 'announcement_access_changed']
       .forEach((eventName) => {
@@ -5306,6 +5359,7 @@
       return;
     }
     const session = await safeFetchJson('/web/me');
+    if (state.userBanned || session?.data?.error === 'user_banned') return;
     const hasSession = session?.status === 200 && Boolean(session?.data?.userid);
     const inDingtalk = /DingTalk/i.test(window.navigator.userAgent || '')
       && typeof window.dd !== 'undefined'
@@ -5357,6 +5411,7 @@
             ? { data: state.oauthSession }
             : await fetchJson(`/web/auth?code=${encodeURIComponent(info.code)}`);
           state.oauthSession = null;
+          if (state.userBanned) return;
           const userid = auth.data?.userid;
           const name = auth.data?.name;
           if (!userid) {
