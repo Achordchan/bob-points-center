@@ -58,7 +58,7 @@ import {
 import { getClientIp, purgeExpiredAuditLogs, safeAppendAuditLog } from '../../services/auditLogService.js';
 import { getAttendanceRewardDailySummary, getAttendanceRewardDayDetail, reconcileAttendanceRewards } from '../../services/attendanceRewardService.js';
 import { allowMallRealtimeUser, kickMallRealtimeUser, publishMallRealtimeEvent } from '../../services/mallRealtimeService.js';
-import { banUser, buildUserBannedBody, unbanUser, UserBanError } from '../../services/userBanService.js';
+import { banUser, buildUserBannedBody, runUserBanTransition, unbanUser, UserBanError } from '../../services/userBanService.js';
 import { syncAllDingtalkUsers } from '../../services/dingtalkUserSyncService.js';
 import { invalidateMallProductsCache } from '../../services/mallProductsCache.js';
 import {
@@ -1972,13 +1972,16 @@ export function adminRouter() {
     const userid = String(req.body?.userid ?? '').trim();
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const row = await banUser(db, cfg, {
-        userid,
-        reason: req.body?.reason,
-        operator: { userid: req.adminSession?.userid || '', name: req.adminSession?.name || '' },
+      // 写库与踢连接作为一个整体排队，和同一用户的解封串行。
+      const { row, kicked } = await runUserBanTransition(userid, async () => {
+        const banned = await banUser(db, cfg, {
+          userid,
+          reason: req.body?.reason,
+          operator: { userid: req.adminSession?.userid || '', name: req.adminSession?.name || '' },
+        });
+        return { row: banned, kicked: kickMallRealtimeUser(userid, { payload: buildUserBannedBody(banned) }) };
       });
       req.auditLogPayload = { userid, reason: row?.ban_reason || '' };
-      const kicked = kickMallRealtimeUser(userid, { payload: buildUserBannedBody(row) });
       return res.json({ ok: true, data: { ...row, disconnected: kicked } });
     } catch (err) {
       if (err instanceof UserBanError) return res.status(err.status).json({ error: err.code, message: err.message });
@@ -1991,8 +1994,11 @@ export function adminRouter() {
     const userid = String(req.body?.userid ?? '').trim();
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const data = await unbanUser(db, { userid });
-      allowMallRealtimeUser(userid);
+      const data = await runUserBanTransition(userid, async () => {
+        const result = await unbanUser(db, { userid });
+        allowMallRealtimeUser(userid);
+        return result;
+      });
       req.auditLogPayload = { userid };
       return res.json({ ok: true, data });
     } catch (err) {

@@ -20,6 +20,7 @@ import {
   assertUserNotBanned,
   banUser,
   normalizeBanReason,
+  runUserBanTransition,
   unbanUser,
   UserBanError,
   USER_BANNED_ERROR,
@@ -169,6 +170,7 @@ function createBanDb({ users = {}, roles = {} } = {}) {
       const uid = params[0];
       const user = state.users[uid];
       if (sql.includes('has_role')) {
+        assert.doesNotMatch(sql, /is_enabled/, '停用的后台角色同样不能被封禁（角色随时可能被重新启用）');
         return user ? { is_admin: user.is_admin || 0, has_role: Boolean(roles[uid]) } : null;
       }
       if (sql.includes('FROM users WHERE userid')) return user ? { userid: uid, ...user } : null;
@@ -314,4 +316,29 @@ test('真实 HTTP：在线的 SSE 长连接收到 banned 事件后被服务端�
   const retry = await fetch(`${base}/mall/events`, { headers: { Cookie: cookieFor('live') } });
   assert.equal(retry.status, 403, '过了防漏窗口后由鉴权查库拒绝');
   assert.equal((await retry.json()).error, 'user_banned');
+});
+
+test('同一用户的封禁/解封连同实时副作用按到达顺序串行，不会出现“库里已解封、页面却被锁屏”', async () => {
+  const events = [];
+  let releaseBan;
+  const banGate = new Promise((resolve) => { releaseBan = resolve; });
+  const ban = runUserBanTransition('race_user', async () => {
+    events.push('ban:db');
+    await banGate; // 封禁已写库，踢连接之前被挂起
+    events.push('ban:kick');
+  });
+  const unban = runUserBanTransition('race_user', async () => {
+    events.push('unban:db');
+    events.push('unban:allow');
+  });
+  const other = runUserBanTransition('someone_else', async () => { events.push('other'); });
+  await other;
+  assert.deepEqual(events, ['ban:db', 'other'], '解封必须等封禁的副作用做完；别的用户不受影响');
+  releaseBan();
+  await Promise.all([ban, unban]);
+  assert.deepEqual(events, ['ban:db', 'other', 'ban:kick', 'unban:db', 'unban:allow']);
+
+  // 前一个失败不阻塞后一个
+  await assert.rejects(runUserBanTransition('race_user', async () => { throw new Error('boom'); }));
+  assert.equal(await runUserBanTransition('race_user', async () => 'ok'), 'ok');
 });

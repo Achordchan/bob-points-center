@@ -61,16 +61,31 @@ export async function assertUserNotBanned(db, userid) {
   }
 }
 
+// 同一用户的封禁/解封在本进程内排队：库里的状态与实时连接上的副作用（推送 banned 并断开 / 放行重连）
+// 必须按同一顺序发生，否则“封禁已提交 → 解封提交并放行 → 封禁才去踢人”会让已解封的人被锁屏。
+// 生产是单进程（bob.service），实时连接也只在本进程内，所以进程内排队即可覆盖。
+const userTransitionQueues = new Map();
+
+export async function runUserBanTransition(userid, fn) {
+  const uid = String(userid ?? '').trim();
+  const prev = userTransitionQueues.get(uid) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  userTransitionQueues.set(uid, tail);
+  try {
+    return await run;
+  } finally {
+    if (userTransitionQueues.get(uid) === tail) userTransitionQueues.delete(uid);
+  }
+}
+
 async function isAdminIdentity(tx, cfg, userid) {
   const fixed = (Array.isArray(cfg?.adminUserids) ? cfg.adminUserids : []).map((id) => String(id || '').trim());
   if (fixed.includes(userid)) return true;
   const row = await tx.get(
     `SELECT COALESCE(u.is_admin, 0) AS is_admin,
-            EXISTS (
-              SELECT 1 FROM admin_user_roles ur
-              JOIN admin_roles r ON r.id = ur.role_id
-              WHERE ur.userid = u.userid AND r.is_enabled = 1
-            ) AS has_role
+            -- 角色停用也算：停用的角色随时可能被重新启用，那时被封禁的人就同时拥有后台权限。
+            EXISTS (SELECT 1 FROM admin_user_roles ur WHERE ur.userid = u.userid) AS has_role
        FROM users u WHERE u.userid = ? LIMIT 1`,
     [userid],
   );
