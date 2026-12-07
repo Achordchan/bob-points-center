@@ -175,7 +175,13 @@ export function kickMallRealtimeUser(userid, { event = 'banned', payload = {} } 
   const uid = String(userid || '').trim();
   if (!uid) return 0;
   const body = { error: 'user_banned', ...payload };
-  kickedUsers.set(uid, { at: Date.now(), body });
+  const now = Date.now();
+  // 顺手清掉过期的防漏记录：被封的人之后的 SSE 请求在鉴权处就被拒，不会再走到 activeKick，
+  // 只靠那里清理的话记录会一直留着。这里每次封禁都清，表里最多只剩最近 30 秒内封禁的人。
+  for (const [kickedUid, entry] of kickedUsers) {
+    if (now - entry.at > KICK_GUARD_MS) kickedUsers.delete(kickedUid);
+  }
+  kickedUsers.set(uid, { at: now, body });
   const chunk = buildEventChunk(event, body);
   let closed = 0;
   for (const client of [...realtimeClients.values()]) {
@@ -194,6 +200,11 @@ export function kickMallRealtimeUser(userid, { event = 'banned', payload = {} } 
     closed += 1;
   }
   return closed;
+}
+
+/** 测试用：当前仍在防漏窗口内的用户数。 */
+export function getKickGuardSize() {
+  return kickedUsers.size;
 }
 
 /** 解封后放行该用户重新建立实时连接。 */

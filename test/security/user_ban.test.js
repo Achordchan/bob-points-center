@@ -12,6 +12,7 @@ import { ledgerRouter } from '../../src/routes/ledger.js';
 import { matchPathPermission } from '../../src/services/adminPermissionService.js';
 import {
   allowMallRealtimeUser,
+  getKickGuardSize,
   getMallRealtimeStats,
   kickMallRealtimeUser,
   registerMallRealtimeClient,
@@ -341,4 +342,18 @@ test('同一用户的封禁/解封连同实时副作用按到达顺序串行，�
   // 前一个失败不阻塞后一个
   await assert.rejects(runUserBanTransition('race_user', async () => { throw new Error('boom'); }));
   assert.equal(await runUserBanTransition('race_user', async () => 'ok'), 'ok');
+});
+
+test('防漏记录过期后会在下一次封禁时被清掉，不随封禁人数无限增长', (t) => {
+  const realNow = Date.now;
+  t.after(() => { Date.now = realNow; });
+  let now = realNow();
+  Date.now = () => now;
+  for (let i = 0; i < 5; i += 1) kickMallRealtimeUser(`old_${i}`);
+  const withOld = getKickGuardSize();
+  assert.ok(withOld >= 5);
+  now += 31_000;
+  kickMallRealtimeUser('fresh');
+  assert.equal(getKickGuardSize(), 1, '只剩最近 30 秒内封禁的人');
+  allowMallRealtimeUser('fresh');
 });
