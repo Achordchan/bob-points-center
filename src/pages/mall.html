@@ -220,7 +220,9 @@
             <div class="charityDetail" id="charityDetail">
               <div class="charityHero">
                 <div class="charityHeroMediaWrap hidden" id="charityHeroMediaWrap">
-                  <img id="charityHeroImage" alt="公益项目封面" />
+                  <img class="coverBackdrop" id="charityHeroBackdrop" alt="" aria-hidden="true" />
+                  <img class="coverImg" id="charityHeroImage" alt="公益项目封面" />
+                  <div class="charityGoalSeal hidden" id="charityHeroSeal"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span id="charityHeroSealText">已达标</span></div>
                 </div>
                 <div class="charityHeroBody">
                   <div class="charityHeroTitle" id="charityHeroTitle">-</div>
@@ -233,6 +235,7 @@
                   </div>
                   <div class="charityProgressBar"><div class="charityProgressValue" id="charityProgressValue"></div></div>
                   <div class="charityProgressText" id="charityProgressText">-</div>
+                  <div class="charityGoalBanner hidden" id="charityGoalBanner"></div>
                   <div class="charityStatusRow" id="charityStatusRow"></div>
                   <div class="charityDonateBox">
                     <div class="charityDonateTitle">选择助力金额</div>
@@ -503,9 +506,9 @@
       </div>
     </div>
 
-    <div class="modal hidden" id="orderNoticeModal">
-      <div class="noticeCard" id="orderNoticeCard">
-        <div class="noticeIcon" aria-hidden="true">!</div>
+    <div class="toastHost hidden" id="orderNoticeModal" role="status" aria-live="polite">
+      <div class="noticeCard noticeInfo" id="orderNoticeCard">
+        <div class="noticeIcon" aria-hidden="true"></div>
         <div class="noticeText" id="orderNoticeText">提示</div>
       </div>
     </div>
