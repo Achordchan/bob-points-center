@@ -62,3 +62,14 @@ test('门禁查询失败时 fail-closed 503', async () => {
   assert.equal(res.body.error, 'announcement_access_unavailable');
   assert.equal(nextCalled, false);
 });
+
+test('公告状态校验失败时不借用公告弹窗，改走独立的网络状态条', () => {
+  const mallScriptPath = fileURLToPath(new URL('../../src/pages/assets/mall.js', import.meta.url));
+  const source = readFileSync(mallScriptPath, 'utf8');
+  assert.doesNotMatch(source, /暂时无法加载公告/);
+  const start = source.indexOf('async function refreshAnnouncementAccessState');
+  const failBranch = source.slice(start, source.indexOf('state.announcementAccessStale = false;', start));
+  assert.doesNotMatch(failBranch, /announcementGate|announcementPending\s*=/);
+  assert.match(failBranch, /setNetIssue\('access'/);
+  assert.match(failBranch, /scheduleAnnouncementRetry\(\)/);
+});
