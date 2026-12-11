@@ -108,6 +108,11 @@
     announcementSubmitting: false,
     announcementReadyResolver: null,
     announcementGateBound: false,
+    announcementAccessStale: false,
+    announcementRetryTimer: null,
+    announcementRetryDelay: 0,
+    netIssues: {},
+    realtimeTroubleTimer: null,
   };
 
   function normalizeCartItems(items) {
@@ -1072,7 +1077,59 @@
 
   function setRealtimeNotice(text) {
     state.streamNotice = text ? String(text) : '';
+    if (!state.streamNotice) setRealtimeTrouble(false);
     renderUserHint();
+  }
+
+  // 网络 / 服务状态条：只说明连接状况，和公告弹窗完全分开。
+  // 各来源（浏览器在线状态、公告状态校验、实时通道）各自上报，状态条显示其中最严重的一项。
+  const NET_STATUS_TEXT = {
+    offline: '网络已断开，恢复后会自动重连',
+    server: '服务暂时不可用，正在自动重试…',
+    unstable: '网络不稳定，正在重新连接…',
+  };
+
+  function setNetIssue(source, kind) {
+    if (kind) state.netIssues[source] = kind;
+    else delete state.netIssues[source];
+    renderNetStatus();
+  }
+
+  function renderNetStatus() {
+    const bar = document.getElementById('netStatus');
+    if (!bar) return;
+    const kinds = Object.values(state.netIssues);
+    let kind = '';
+    if (!state.userBanned && kinds.length) {
+      if (navigator.onLine === false || kinds.includes('offline')) kind = 'offline';
+      else if (kinds.includes('server')) kind = 'server';
+      else kind = 'unstable';
+    }
+    if (kind) {
+      bar.dataset.kind = kind;
+      setText('netStatusText', NET_STATUS_TEXT[kind]);
+    }
+    bar.classList.toggle('isShown', Boolean(kind));
+    bar.setAttribute('aria-hidden', kind ? 'false' : 'true');
+  }
+
+  // 实时通道断线后浏览器常在一两秒内自动连回，稍等再亮状态条，避免一闪而过。
+  // kind：'unstable' 网络层断开；'server' 服务端能连上但拒绝了实时连接（限流、满载等）
+  function setRealtimeTrouble(on, kind = 'unstable') {
+    if (state.realtimeTroubleTimer) clearTimeout(state.realtimeTroubleTimer);
+    state.realtimeTroubleTimer = null;
+    if (!on) {
+      if (state.netIssues.realtime) setNetIssue('realtime', null);
+      return;
+    }
+    if (state.netIssues.realtime) {
+      setNetIssue('realtime', kind);
+      return;
+    }
+    state.realtimeTroubleTimer = setTimeout(() => {
+      state.realtimeTroubleTimer = null;
+      setNetIssue('realtime', kind);
+    }, 1500);
   }
 
   function clearRealtimeTasks() {
@@ -1119,6 +1176,9 @@
     state.realtimeProbing = false;
     closeMallRealtime();
     clearAnnouncementNextTimer();
+    clearAnnouncementRetry();
+    state.netIssues = {};
+    renderNetStatus();
     document.querySelectorAll('.modal').forEach((el) => el.classList.add('hidden'));
     document.getElementById('announcementGate')?.classList.add('hidden');
     const reason = detail?.reason ? String(detail.reason).trim() : '';
@@ -1134,6 +1194,14 @@
   }
 
   window.addEventListener('bob:user-banned', (evt) => enterBannedLockdown(evt?.detail || {}));
+
+  // 浏览器在线状态：页面一加载就监听，公告弹窗挡着时状态条也照常工作
+  window.addEventListener('offline', () => setNetIssue('browser', 'offline'));
+  window.addEventListener('online', () => {
+    setNetIssue('browser', null);
+    recheckAnnouncementIfStale();
+  });
+  if (navigator.onLine === false) setNetIssue('browser', 'offline');
 
   function updateModalScrollLock() {
     const announcementGate = document.getElementById('announcementGate');
@@ -1570,6 +1638,31 @@
     state.announcementNextTimer = null;
   }
 
+  function clearAnnouncementRetry() {
+    if (state.announcementRetryTimer) clearTimeout(state.announcementRetryTimer);
+    state.announcementRetryTimer = null;
+  }
+
+  // 公告状态校验失败后按退避间隔自动重查；页面在后台时不排，回到前台会立即重查
+  function scheduleAnnouncementRetry() {
+    if (state.announcementRetryTimer || state.userBanned || document.hidden) return;
+    const delay = state.announcementRetryDelay
+      ? Math.min(60_000, state.announcementRetryDelay * 2)
+      : 3000;
+    state.announcementRetryDelay = delay;
+    state.announcementRetryTimer = setTimeout(() => {
+      state.announcementRetryTimer = null;
+      refreshAnnouncementAccessState();
+    }, delay);
+  }
+
+  // 网络恢复、实时通道重连成功后调用：上次校验没成功就补查一次
+  function recheckAnnouncementIfStale() {
+    if (!state.announcementAccessStale || state.userBanned) return;
+    clearAnnouncementRetry();
+    refreshAnnouncementAccessState();
+  }
+
   function scheduleAnnouncementNextCheck(nextCheckAt, serverTime) {
     clearAnnouncementNextTimer();
     const next = Number(nextCheckAt || 0);
@@ -1650,7 +1743,12 @@
           setAnnouncementGateError('公告内容已更新，请阅读最新版本后重新确认。');
           return;
         }
-        setAnnouncementGateError(resp?.data?.message || '提交失败，请稍后重试。');
+        if (isNetworkError(resp)) {
+          setAnnouncementGateError('网络异常，提交没有成功，请恢复网络后重试。');
+        } else {
+          const serverMessage = typeof resp?.data?.message === 'string' ? resp.data.message : '';
+          setAnnouncementGateError(serverMessage || '提交失败，请稍后重试。');
+        }
         return;
       }
       state.announcementPending = Array.isArray(resp.data.pending) ? resp.data.pending : [];
@@ -1665,9 +1763,10 @@
     }
   }
 
+  // 有待读公告时等用户读完再继续；校验失败（结果未知）时不拦，业务接口由服务端门禁兜底
   async function waitForAnnouncementAccess() {
     const ready = await refreshAnnouncementAccessState();
-    if (ready) return true;
+    if (ready !== false) return true;
     return await new Promise((resolve) => {
       state.announcementReadyResolver = resolve;
     });
@@ -1704,23 +1803,23 @@
       const resp = await safeFetchJson('/mall/access-state', { skipAnnouncementGate: true });
       if (state.userBanned) return false;
       if (!resp?.data?.ok) {
-        state.announcementPending = [];
-        state.announcementCurrent = null;
-        const gate = document.getElementById('announcementGate');
-        if (gate) gate.classList.remove('hidden');
-        setText('announcementGateProgress', '访问状态校验');
-        setText('announcementGateTitle', '暂时无法加载公告');
-        setText('announcementGateRevision', '');
-        setText('announcementGateMeta', '请检查网络后重试');
-        setText('announcementGateContent', '系统暂时无法确认您是否已阅读最新规则。为保护访问安全，业务功能暂不可用。');
-        document.getElementById('announcementGateConsent')?.classList.add('hidden');
-        document.getElementById('announcementGateDismiss')?.classList.add('hidden');
-        const confirm = document.getElementById('announcementGateConfirm');
-        if (confirm) { confirm.classList.remove('hidden'); confirm.disabled = false; confirm.textContent = '重新加载'; }
-        setAnnouncementGateError(resp?.data?.message || '访问状态校验失败');
-        updateModalScrollLock();
-        return false;
+        // 校验失败不碰公告弹窗：已在显示的真公告原样保留，没有就不弹。
+        // 未确认用户的业务请求会被服务端 403 拦下，前端收到后再来这里拉公告。
+        if (isUnauthorized(resp)) {
+          window.setTimeout(() => reauthIfNeeded(), 0);
+          return null;
+        }
+        state.announcementAccessStale = true;
+        let issue = 'server';
+        if (isNetworkError(resp)) issue = navigator.onLine === false ? 'offline' : 'unstable';
+        setNetIssue('access', issue);
+        scheduleAnnouncementRetry();
+        return null;
       }
+      state.announcementAccessStale = false;
+      state.announcementRetryDelay = 0;
+      clearAnnouncementRetry();
+      setNetIssue('access', null);
       state.announcementPending = Array.isArray(resp.data.pending) ? resp.data.pending : [];
       scheduleAnnouncementNextCheck(resp.data.next_check_at, resp.data.server_time);
       renderAnnouncementGate();
@@ -2015,9 +2114,10 @@
       state.realtimeAuthLost = true;
       clearRealtimeRetry();
       setRealtimeNotice('登录已失效，请重新进入页面');
+      setRealtimeTrouble(false);
       return;
     }
-    setRealtimeNotice('实时连接正在重试...');
+    setRealtimeTrouble(true, isNetworkError(me) ? 'unstable' : 'server');
     scheduleMallRealtimeRetry();
   }
 
@@ -2069,7 +2169,8 @@
     // 会话探测中、退避等待中或会话已失效时不抢跑，交给探测结果、定时器或下一次 revive
     if (state.realtimeProbing || state.realtimeRetryTimer || state.realtimeAuthLost) return null;
 
-    setRealtimeNotice(state.hasSeenRealtimeSnapshot ? '实时连接恢复中...' : '实时同步中...');
+    if (state.hasSeenRealtimeSnapshot) setRealtimeTrouble(true);
+    else setRealtimeNotice('实时同步中...');
     const source = new window.EventSource('/mall/events');
     state.eventsSource = source;
     state.realtimeLastActivityAt = Date.now();
@@ -2078,6 +2179,7 @@
       if (state.eventsSource !== source) return;
       markMallRealtimeActivity();
       setRealtimeNotice('');
+      recheckAnnouncementIfStale();
     };
     source.onerror = () => {
       if (state.eventsSource !== source) return;
@@ -2086,7 +2188,7 @@
         return;
       }
       // CONNECTING：网络层断开，浏览器会按服务端下发的 retry 间隔自动重连
-      setRealtimeNotice('实时连接正在重试...');
+      setRealtimeTrouble(true);
     };
 
     // 服务端封禁后先推 banned 再断开：立刻锁屏，不等浏览器自动重连撞上 403。

@@ -432,6 +432,55 @@ body:not(.onBalance) .coinBackdrop { display: none; }
   color: rgba(58, 42, 18, 0.68);
 }
 
+/* 网络 / 服务状态条：独立于公告，浮在所有弹层（含公告弹窗）之上，封禁锁屏之下 */
+.netStatus {
+  position: fixed;
+  z-index: 600;
+  top: calc(env(safe-area-inset-top) + 10px);
+  left: 50%;
+  max-width: calc(100vw - 32px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 15px 8px 12px;
+  border-radius: 999px;
+  background: rgba(58, 42, 18, 0.94);
+  color: #FBF3DF;
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  box-shadow: 0 8px 24px rgba(58, 42, 18, 0.24);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(-50%, -10px);
+  transition: opacity .22s ease, transform .22s ease, visibility 0s linear .22s;
+}
+.netStatus.isShown {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+  transition: opacity .22s ease, transform .22s ease, visibility 0s;
+}
+.netStatusText { overflow: hidden; text-overflow: ellipsis; }
+.netStatusDot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--brass-l);
+}
+.netStatus[data-kind="offline"] .netStatusDot { background: #E8806C; }
+.netStatus[data-kind="unstable"] .netStatusDot,
+.netStatus[data-kind="server"] .netStatusDot { animation: netStatusPulse 1.2s ease-in-out infinite; }
+@keyframes netStatusPulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) {
+  .netStatus, .netStatus.isShown { transition: none; }
+  .netStatusDot { animation: none !important; }
+}
+
 .announcementGate {
   position: fixed;
   inset: 0;
