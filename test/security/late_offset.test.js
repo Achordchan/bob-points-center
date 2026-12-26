@@ -113,6 +113,9 @@ function createFakeDb({
       if (s.includes('FROM attendance_late_offsets WHERE id = ?')) {
         return state.offsets.find((x) => x.id === params[0]) || null;
       }
+      if (s.includes('FROM attendance_late_offsets') && s.includes('WHERE exchange_id = ?')) {
+        return state.offsets.find((x) => x.exchange_id === params[0] && ['pending', 'succeeded'].includes(x.status)) || null;
+      }
       if (s.includes('INSERT INTO attendance_late_offsets')) {
         const [exchangeId, userid, productId, productName, maxMinutes, workDate, punchId, planCheckTime, originalCheckTime, lateMinutes, origResult, approveId] = params;
         const dupExchange = state.offsets.find((x) => x.exchange_id === exchangeId && ['pending', 'succeeded'].includes(x.status));
@@ -181,15 +184,35 @@ function createFakeDb({
         if (row) { row.status = 'failed'; row.error_message = errMsg; }
         return { changes: row ? 1 : 0 };
       }
-      if (s.includes('SET error_message = ? WHERE id = ?')) {
-        const [errMsg, id] = params;
-        const row = state.offsets.find((x) => x.id === id && x.status === 'pending');
+      if (s.includes('SET error_message = ?') && s.includes('WHERE id = ?')) {
+        const [errMsg, id, exId, uid, wd, pid, approveId] = params;
+        const row = state.offsets.find((x) => (
+          x.id === id
+          && x.status === 'pending'
+          && (exId === undefined || (
+            String(x.exchange_id) === String(exId)
+            && String(x.userid) === String(uid)
+            && String(x.work_date) === String(wd)
+            && String(x.punch_id) === String(pid)
+            && String(x.dingtalk_approve_id) === String(approveId)
+          ))
+        ));
         if (row) { row.error_message = errMsg; }
         return { changes: row ? 1 : 0 };
       }
       if (s.includes('SET dingtalk_request_id = COALESCE')) {
-        const [reqId, errMsg, id] = params;
-        const row = state.offsets.find((x) => x.id === id && x.status === 'pending');
+        const [reqId, errMsg, id, exId, uid, wd, pid, approveId] = params;
+        const row = state.offsets.find((x) => (
+          x.id === id
+          && x.status === 'pending'
+          && (exId === undefined || (
+            String(x.exchange_id) === String(exId)
+            && String(x.userid) === String(uid)
+            && String(x.work_date) === String(wd)
+            && String(x.punch_id) === String(pid)
+            && String(x.dingtalk_approve_id) === String(approveId)
+          ))
+        ));
         if (row) {
           if (reqId) row.dingtalk_request_id = reqId;
           row.error_message = errMsg;
@@ -962,7 +985,8 @@ test('租约截止约束、派发前失败释放、对账鉴权预算、事务�
     );
     assert.equal(fetchCalled, false, '对账鉴权超时后不得继续发起 getupdatedata');
 
-    // 1d. 实时考勤查询 defaultFetchDingtalkAttendance 的 getAccessToken 同样受 deadlineMs 约束
+    // 1d. 实时考勤查询 defaultFetchDingtalkAttendance：鉴权超时、共享 pacing、以及 fetch 中途超时均映射为可恢复 504
+    let pacedCount = 0;
     await assert.rejects(
       () => defaultFetchDingtalkAttendance(dbLease, {}, {
         userid: 'u1',
@@ -971,10 +995,39 @@ test('租约截止约束、派发前失败释放、对账鉴权预算、事务�
         timeoutMs: 2000,
         deadlineMs: Date.now() + 40,
         getAccessTokenFn: () => new Promise((resolve) => setTimeout(() => resolve('slow_tok'), 150)),
+        paceFn: async () => { pacedCount += 1; },
       }),
       (err) => err instanceof LateOffsetError && err.code === 'dingtalk_attendance_query_failed' && err.status === 504,
     );
     assert.equal(fetchCalled, false, '考勤查询鉴权超时后不得发起 attendance/list');
+
+    // token 成功后经过共享 paceFn，若 fetch 因 AbortSignal.timeout 中断必须映射为 504 LateOffsetError
+    globalThis.fetch = (_url, opts) => new Promise((_resolve, reject) => {
+      if (opts?.signal) {
+        opts.signal.addEventListener('abort', () => {
+          const e = new Error('The operation was aborted due to timeout');
+          e.name = 'TimeoutError';
+          reject(e);
+        });
+      }
+    });
+    await assert.rejects(
+      () => defaultFetchDingtalkAttendance(dbLease, {}, {
+        userid: 'u1',
+        fromDate: '2026-12-21',
+        toDate: '2026-12-21',
+        timeoutMs: 80,
+        deadlineMs: Date.now() + 120,
+        getAccessTokenFn: async () => 'tok_ok',
+        paceFn: async () => { pacedCount += 1; },
+      }),
+      (err) => err instanceof LateOffsetError && err.code === 'dingtalk_attendance_query_failed' && err.status === 504,
+    );
+    assert.equal(pacedCount, 1, '考勤查询必须经过共享 paceDingtalkRequest');
+    globalThis.fetch = async () => {
+      fetchCalled = true;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ errcode: 0 }) };
+    };
 
     // 1e. raceWithDeadline：已过期截止时间绝不启动工厂函数，进行中超时后的迟到拒绝不会变成未捕获异常
     let startedAfterExpiry = false;
@@ -1190,6 +1243,81 @@ test('防并发双花与转售冲突：锁订单后独立复查挂单、pending 
   assert.equal(dbConflict.state.order.fulfilled_at, null);
   assert.equal(dbConflict.state.offsets[0].status, 'succeeded');
   assert.match(dbConflict.state.offsets[0].error_message, /^order_conflict:owner_changed/);
+
+  // 4. 双设备并发预占同一张券：锁订单后独立语句查到 pending 预占，必须返回 late_offset_pending 而非 duplicate_offset
+  const dbConcurrentPending = createFakeDb({
+    order: {
+      exchange_id: 'MALL_CONC_PEND',
+      userid: 'u_emp',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      bob_amount: 100,
+      fulfilled_at: null,
+      late_offset_enabled: 1,
+      late_offset_max_minutes: 10,
+      is_listed: 0,
+    },
+    onLockOrder: (st) => {
+      st.offsets.push({
+        id: 901,
+        exchange_id: 'MALL_CONC_PEND',
+        userid: 'u_emp',
+        work_date: '2026-12-21',
+        punch_id: '4001',
+        dingtalk_approve_id: 'MALL_CONC_PEND',
+        status: 'pending',
+        created_at: Math.floor(Date.now() / 1000),
+      });
+    },
+  });
+  await assert.rejects(
+    () => applyLateOffsetWithOrder(dbConcurrentPending, {}, {
+      userid: 'u_emp',
+      exchangeId: 'MALL_CONC_PEND',
+      workDate: '2026-12-21',
+      punchId: '4001',
+      now: ts('2026-12-26T10:00:00+08:00'),
+      fetchAttendanceFn: async () => lateRec,
+      approveCheckFn: async () => { throw new Error('不应调用钉钉'); },
+      notifyFn: null,
+    }),
+    (err) => err instanceof LateOffsetError && err.code === 'late_offset_pending' && err.status === 409,
+  );
+
+  // 5. 阶段 3 落盘时同 ID 预占被替换为另一单号 -> 直接抛出 claim_identity_mismatch，绝不给新记录写 finalize_failed:
+  const dbIdSwapApply = createFakeDb({
+    order: {
+      exchange_id: 'MALL_SWAP_A',
+      userid: 'u_emp',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      bob_amount: 100,
+      fulfilled_at: null,
+      late_offset_enabled: 1,
+      late_offset_max_minutes: 10,
+      is_listed: 0,
+    },
+  });
+  await assert.rejects(
+    () => applyLateOffsetWithOrder(dbIdSwapApply, {}, {
+      userid: 'u_emp',
+      exchangeId: 'MALL_SWAP_A',
+      workDate: '2026-12-21',
+      punchId: '4001',
+      now: ts('2026-12-26T10:00:00+08:00'),
+      fetchAttendanceFn: async () => lateRec,
+      approveCheckFn: async () => {
+        // 模拟外部调用期间同 ID 记录被替换为另一张待确认券
+        dbIdSwapApply.state.offsets[0].exchange_id = 'MALL_SWAP_B';
+        dbIdSwapApply.state.offsets[0].dingtalk_approve_id = 'MALL_SWAP_B';
+        return { ok: true, requestId: 'req_swap' };
+      },
+      notifyFn: null,
+    }),
+    (err) => err instanceof LateOffsetError && err.code === 'claim_identity_mismatch' && err.status === 409,
+  );
+  assert.equal(dbIdSwapApply.state.offsets[0].error_message, null, '绝不可给被替换的同 ID 新记录写 finalize_failed:');
+  assert.equal(dbIdSwapApply.state.offsets[0].status, 'pending');
 });
 
 test('打卡奖励与迟到抵扣串行协调：pending 期间暂缓发奖，明确失败后重判可正常发奖，成功则永久跳过', async () => {
@@ -1461,7 +1589,19 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
   );
   assert.match(
     validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '1', status: 'pending', created_at: 0, error_message: null }, { mode: 'overwrite', redeemMap: redeemsInDb }),
-    /created_at 必须为正整数时间戳/,
+    /created_at 必须为正整数秒级时间戳/,
+  );
+  assert.match(
+    validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '1', status: 'pending', created_at: 1798243200000, error_message: null }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000000 }),
+    /不得晚于当前秒级时间/,
+  );
+  assert.match(
+    validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-02-30', punch_id: '1', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
+    /work_date 非法/,
+  );
+  assert.match(
+    validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: 'not-a-num', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
+    /punch_id 必须为正整数/,
   );
   assert.match(
     validateLateOffsetRowPreflight({ exchange_id: 'MALL_OK1', userid: 'u1', work_date: '2026-12-21', punch_id: '1', status: 'pending' }, { mode: 'overwrite', redeemMap: redeemsInDb }),
@@ -1477,7 +1617,19 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
   );
   await assert.rejects(
     () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '7002', status: 'pending', created_at: 0, error_message: null }], { mode: 'merge' }),
-    /created_at 必须为正整数时间戳/,
+    /created_at 必须为正整数秒级时间戳/,
+  );
+  await assert.rejects(
+    () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '7002', status: 'pending', created_at: 1798243200000 }], { mode: 'merge', nowTs: () => 1700000000 }),
+    /不得晚于当前秒级时间/,
+  );
+  await assert.rejects(
+    () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-02-30', punch_id: '7002', status: 'pending', created_at: 1700000000 }], { mode: 'merge', nowTs: () => 1700000100 }),
+    /work_date 非法/,
+  );
+  await assert.rejects(
+    () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: 'bad_punch', status: 'pending', created_at: 1700000000 }], { mode: 'merge', nowTs: () => 1700000100 }),
+    /punch_id 必须为正整数/,
   );
   await assert.rejects(
     () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_OK1', userid: 'u1', work_date: '2026-12-21', punch_id: '7002', status: 'pending' }], { mode: 'merge' }),
@@ -1634,9 +1786,9 @@ test('路由、备份与前端静态安全约束：时间预算对账、备份�
   assert.match(backupRoute, /迟到券抵扣记录冲突/);
   assert.match(backupRoute, /bumpSerial\(tx, 'attendance_late_offsets'\)/);
 
-  // 前端：按订单持久化未决锁、单调递增请求序号防旧响应覆盖、动态同步 max_minutes 胶囊、终态错误统一关闭并刷新
+  // 前端：按订单持久化未决锁、单调递增请求序号防旧响应覆盖、动态同步 max_minutes 胶囊、终态（含已上架）统一关闭并刷新
   assert.match(mallJs, /UNRESOLVED_LATE_OFFSET_CODES/);
-  assert.match(mallJs, /TERMINAL_LATE_OFFSET_CODES/);
+  assert.match(mallJs, /TERMINAL_LATE_OFFSET_CODES = new Set\(\[[\s\S]*?'order_listed_in_market'/);
   assert.match(mallJs, /handleTerminalLateOffsetError/);
   assert.match(mallJs, /lateOffsetUnresolvedIds = new Set\(\)/);
   assert.match(mallJs, /let lateOffsetLoadSeq = 0;/);

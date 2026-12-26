@@ -15,13 +15,32 @@ const MIN_REQUEST_GAP_MS = 100;
 let paceChain = Promise.resolve();
 let lastRequestStartedAt = 0;
 
-function paceDingtalkRequest() {
+export function paceDingtalkRequest({ deadlineMs } = {}) {
+  const hasDeadline = Number.isFinite(Number(deadlineMs));
   const slot = paceChain.then(async () => {
+    if (hasDeadline && Date.now() >= Number(deadlineMs)) {
+      const err = new Error('dingtalk_pace_deadline_exceeded');
+      err.name = 'TimeoutError';
+      throw err;
+    }
     const wait = lastRequestStartedAt + MIN_REQUEST_GAP_MS - Date.now();
-    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (wait > 0) {
+      if (hasDeadline && Date.now() + wait >= Number(deadlineMs)) {
+        const err = new Error('dingtalk_pace_deadline_exceeded');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    if (hasDeadline && Date.now() >= Number(deadlineMs)) {
+      const err = new Error('dingtalk_pace_deadline_exceeded');
+      err.name = 'TimeoutError';
+      throw err;
+    }
     lastRequestStartedAt = Date.now();
   });
-  paceChain = slot;
+  // 保持共享链不因单次调用超时而断裂
+  paceChain = slot.catch(() => {});
   return slot;
 }
 

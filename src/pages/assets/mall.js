@@ -1552,6 +1552,7 @@
   const TERMINAL_LATE_OFFSET_CODES = new Set([
     'order_already_fulfilled',
     'order_not_found',
+    'order_listed_in_market',
   ]);
 
   function isUnresolvedLateOffsetCode(code) {
@@ -1565,10 +1566,13 @@
     if (state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === String(exchangeId)) {
       closeLateOffsetModal({ force: true });
     }
-    showNotice(
-      code === 'order_already_fulfilled' ? '该迟到券已完成核销' : '该订单不存在或已变更',
-      code === 'order_already_fulfilled' ? 'success' : 'info',
-    );
+    const noticeMap = {
+      order_already_fulfilled: ['该迟到券已完成核销', 'success'],
+      order_not_found: ['该订单不存在或已变更', 'info'],
+      order_listed_in_market: ['该订单正在市场上架，请先下架后再抵扣', 'info'],
+    };
+    const [msg, level] = noticeMap[code] || ['该订单状态已变更', 'info'];
+    showNotice(msg, level);
     await loadOrders();
     return true;
   }

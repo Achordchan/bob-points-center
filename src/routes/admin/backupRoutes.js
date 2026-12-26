@@ -38,17 +38,39 @@ export const GALA_BACKUP_TABLES = [
 ];
 
 export const VALID_LATE_OFFSET_STATUSES = new Set(['pending', 'succeeded', 'failed']);
+const PENDING_CREATED_AT_MAX_FUTURE_SKEW_SEC = 300;
 
-function parseExplicitPositiveTimestamp(value) {
-  if (value === null || value === undefined) return { provided: false, valid: true, value: null };
+function isValidCalendarDate(dateStr) {
+  const m = String(dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day;
+}
+
+function isValidNumericPunchId(punchId) {
+  const s = String(punchId ?? '').trim();
+  if (!/^\d+$/.test(s)) return false;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n > 0;
+}
+
+function parseExplicitPendingCreatedAt(value, nowSec = Math.floor(Date.now() / 1000)) {
+  if (value === null || value === undefined) return { provided: false, valid: true, value: null, reason: '' };
   if (typeof value === 'boolean' || value === '' || (typeof value === 'string' && !/^\d+$/.test(value.trim()))) {
-    return { provided: true, valid: false, value: null };
+    return { provided: true, valid: false, value: null, reason: 'pending 迟到抵扣的 created_at 必须为正整数秒级时间戳' };
   }
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n <= 0) {
-    return { provided: true, valid: false, value: null };
+    return { provided: true, valid: false, value: null, reason: 'pending 迟到抵扣的 created_at 必须为正整数秒级时间戳' };
   }
-  return { provided: true, valid: true, value: n };
+  if (n > Number(nowSec) + PENDING_CREATED_AT_MAX_FUTURE_SKEW_SEC) {
+    return { provided: true, valid: false, value: null, reason: 'pending 迟到抵扣的 created_at 不得晚于当前秒级时间（请检查是否误用毫秒或未来时间）' };
+  }
+  return { provided: true, valid: true, value: n, reason: '' };
 }
 
 export function validateBackupProductLateOffset(row, existing = null) {
@@ -111,7 +133,7 @@ export function validateBackupProductLateOffset(row, existing = null) {
   };
 }
 
-export function validateLateOffsetRowPreflight(row, { mode, redeemMap } = {}) {
+export function validateLateOffsetRowPreflight(row, { mode, redeemMap, nowSec = Math.floor(Date.now() / 1000) } = {}) {
   if (!row?.exchange_id || !row?.userid || !row?.work_date || !row?.punch_id) {
     return '缺少 exchange_id/userid/work_date/punch_id';
   }
@@ -120,9 +142,15 @@ export function validateLateOffsetRowPreflight(row, { mode, redeemMap } = {}) {
     return `不支持的 status: ${st || '(空)'}`;
   }
   if (st === 'pending') {
-    const tsCheck = parseExplicitPositiveTimestamp(row.created_at);
+    if (!isValidCalendarDate(row.work_date)) {
+      return `pending 迟到抵扣的 work_date 非法: ${String(row.work_date)}`;
+    }
+    if (!isValidNumericPunchId(row.punch_id)) {
+      return `pending 迟到抵扣的 punch_id 必须为正整数: ${String(row.punch_id)}`;
+    }
+    const tsCheck = parseExplicitPendingCreatedAt(row.created_at, nowSec);
     if (tsCheck.provided && !tsCheck.valid) {
-      return 'pending 迟到抵扣的 created_at 必须为正整数时间戳';
+      return tsCheck.reason;
     }
   }
   if (mode === 'overwrite' && redeemMap) {
@@ -161,13 +189,22 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
       if (!VALID_LATE_OFFSET_STATUSES.has(rowStatus)) {
         throw new Error(`不支持的迟到抵扣状态: ${rowStatus || '(空)'}`);
       }
-      const createdCheck = parseExplicitPositiveTimestamp(row.created_at);
+      const curNowSec = nowTs();
+      if (rowStatus === 'pending') {
+        if (!isValidCalendarDate(rowWorkDate)) {
+          throw new Error(`pending 迟到抵扣的 work_date 非法: ${rowWorkDate}`);
+        }
+        if (!isValidNumericPunchId(rowPunchId)) {
+          throw new Error(`pending 迟到抵扣的 punch_id 必须为正整数: ${rowPunchId}`);
+        }
+      }
+      const createdCheck = parseExplicitPendingCreatedAt(row.created_at, curNowSec);
       if (rowStatus === 'pending' && createdCheck.provided && !createdCheck.valid) {
-        throw new Error('pending 迟到抵扣的 created_at 必须为正整数时间戳');
+        throw new Error(createdCheck.reason);
       }
       const effectiveCreatedAt = createdCheck.provided && createdCheck.valid
         ? createdCheck.value
-        : (row.created_at === null || row.created_at === undefined ? nowTs() : row.created_at);
+        : (row.created_at === null || row.created_at === undefined ? curNowSec : row.created_at);
       // 针对落库后的 redeems 结果校验活跃记录（overwrite 与 merge 均生效）。
       if (rowStatus === 'pending' || (rowStatus === 'succeeded' && !String(rowErrorMsg || '').startsWith('order_conflict:'))) {
         // eslint-disable-next-line no-await-in-loop
