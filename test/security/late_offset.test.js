@@ -19,6 +19,7 @@ import {
   parseExplicitErrcode,
   pruneLateOffsetCache,
   raceWithDeadline,
+  reconcileAllPendingLateOffsets,
   reconcilePendingLateOffsets,
   resetReconcileAttemptOrder,
   sanitizePersistedOffsetError,
@@ -154,6 +155,10 @@ function createFakeDb({
     async all(sql, params = []) {
       const s = String(sql);
       state.queries.push({ op: 'all', sql: s, params });
+      if (s.includes('SELECT DISTINCT userid FROM attendance_late_offsets')) {
+        const users = [...new Set(state.offsets.filter((x) => x.status === 'pending').map((x) => x.userid))].sort();
+        return users.slice(0, Number(params[0] || users.length)).map((userid) => ({ userid }));
+      }
       if (s.includes("FROM attendance_late_offsets WHERE userid = ? AND status = 'pending'")) {
         const [userid, exchangeId] = params;
         return state.offsets
@@ -1087,6 +1092,40 @@ test('对账严谨性：在途不释放、仅凭 approve_id 确认、无确凿�
   assert.equal(negativeDoneWhilePositiveWaiting.reconciled[0].outcome, 'stale_skipped', '正向对账写 confirmed: 后陈旧负向对账绝不可释放');
   assert.equal(positiveDone.reconciled[0].outcome, 'succeeded');
   assert.ok(dbReconcileOverlap.state.order.fulfilled_at > 0);
+
+  // 场景 4f：服务端后台定时对账（reconcileAllPendingLateOffsets）无需员工打开商城即可自动收口待确认预占
+  const dbBg = createFakeDb({
+    order: { ...baseOrder, exchange_id: 'MALL_BG_REC', userid: 'u_offline' },
+    offsets: [{
+      id: 82,
+      exchange_id: 'MALL_BG_REC',
+      userid: 'u_offline',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      max_minutes: 10,
+      work_date: '2026-12-21',
+      punch_id: '3012',
+      plan_check_time: '2026-12-21 08:30:00',
+      original_check_time: '2026-12-21 08:36:00',
+      late_minutes: 6,
+      original_time_result: 'Late',
+      dingtalk_approve_id: 'MALL_BG_REC',
+      status: 'pending',
+      error_message: 'ambiguous:timeout',
+      created_at: createdSec,
+    }],
+  });
+  const bgOut = await reconcileAllPendingLateOffsets(dbBg, {}, {
+    now: (createdSec + 120) * 1000,
+    getUpdateDataFn: async () => ({
+      approve_list: [{ procInst_id: 'MALL_BG_REC', biz_type: 4 }],
+      attendance_result_list: [{ plan_id: 3012, source_type: 'APPROVE', time_result: 'Normal' }],
+    }),
+    notifyFn: null,
+  });
+  assert.equal(bgOut.usersProcessed, 1);
+  assert.equal(bgOut.reconciled[0].outcome, 'succeeded');
+  assert.ok(dbBg.state.order.fulfilled_at > 0, '后台定时对账应在员工离线时完成核销收口');
 
   // 场景 5：maxLookups 限流与轮转防饥饿，且 listEligibleLateRecordsForOrder 仅对账当前请求的券
   resetReconcileAttemptOrder();
@@ -2269,10 +2308,12 @@ test('路由、备份与前端静态安全约束：时间预算对账、备份�
   const adminRoute = readFileSync(fileURLToPath(new URL('../../src/routes/admin/index.js', import.meta.url)), 'utf8');
   const backupRoute = readFileSync(fileURLToPath(new URL('../../src/routes/admin/backupRoutes.js', import.meta.url)), 'utf8');
   const dbInit = readFileSync(fileURLToPath(new URL('../../src/db/init.js', import.meta.url)), 'utf8');
+  const appSrc = readFileSync(fileURLToPath(new URL('../../src/app.js', import.meta.url)), 'utf8');
   const mallJs = readFileSync(fileURLToPath(new URL('../../src/pages/assets/mall.js', import.meta.url)), 'utf8');
 
-  // 非部分索引支持 merge 历史记录按 exchange_id 高效查询
+  // 非部分索引支持 merge 历史记录按 exchange_id 高效查询；应用启动时挂载后台定时对账任务
   assert.match(dbInit, /CREATE INDEX IF NOT EXISTS idx_late_offsets_exchange_id\s+ON attendance_late_offsets\(exchange_id\)/);
+  assert.match(appSrc, /startLateOffsetReconcileScheduler\(\{ db, cfg \}\)/);
 
   // 订单历史仅向原抵扣员工展示回执，且对账受时间预算与查询上限约束；未知异常不向员工泄露原始报错
   assert.match(mallRoute, /ON lo\.exchange_id = r\.exchange_id AND lo\.userid = r\.userid AND lo\.status = 'succeeded'/);

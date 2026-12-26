@@ -14,6 +14,7 @@ import { qrImageRouter } from './routes/qrImage.js';
 import { devAuthRouter, shouldEnableLocalDevAuth } from './routes/devAuth.js';
 import { startMallOpeningScheduler } from './services/mallOpeningScheduler.js';
 import { startAuctionSettleScheduler } from './services/auctionSettleScheduler.js';
+import { startLateOffsetReconcileScheduler } from './services/lateOffsetService.js';
 import { startDingtalkStream } from './services/dingtalkStreamService.js';
 import { clearAttendanceDepartmentCache, handleCheckinEvent, startAttendanceRewardReconcileScheduler } from './services/attendanceRewardService.js';
 import {
@@ -177,6 +178,7 @@ export function createApp({ db, cfg, backgroundJobs = true } = {}) {
 
   startMallOpeningScheduler({ db, cfg });
   startAuctionSettleScheduler({ db, cfg });
+  startLateOffsetReconcileScheduler({ db, cfg });
 
   // 钉钉 Stream 长连接：接收考勤打卡事件并发放 BOB 币奖励
   // 仅当钉钉 appKey / appSecret 已配置时才启动

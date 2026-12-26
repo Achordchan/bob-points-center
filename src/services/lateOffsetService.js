@@ -1184,6 +1184,79 @@ export async function reconcilePendingLateOffsets(
   return { reconciled };
 }
 
+// 服务端周期性对账：无需员工重新登录或打开页面，自动扫表收口已确认(confirmed:/finalize_failed:)或过租约的 pending 预占。
+export async function reconcileAllPendingLateOffsets(
+  db,
+  cfg,
+  {
+    maxUsers = 10,
+    maxLookupsPerUser = 3,
+    timeoutMs = DINGTALK_RECONCILE_TIMEOUT_MS,
+    budgetMs = 15 * 1000,
+    now,
+    getUpdateDataFn,
+    notifyFn = sendOrQueueNotify,
+  } = {},
+) {
+  const limit = Math.max(1, Math.min(50, Math.floor(Number(maxUsers) || 10)));
+  const rows = await db.all(
+    `SELECT DISTINCT userid FROM attendance_late_offsets WHERE status = 'pending' ORDER BY userid ASC LIMIT ?`,
+    [limit],
+  );
+  if (!rows || !rows.length) {
+    return { usersProcessed: 0, reconciled: [] };
+  }
+  const startWall = Date.now();
+  const allReconciled = [];
+  let usersProcessed = 0;
+  for (const row of rows) {
+    const uid = row?.userid ? String(row.userid).trim() : '';
+    if (!uid) continue;
+    const remainingBudget = Number.isFinite(budgetMs) ? Number(budgetMs) - (Date.now() - startWall) : Infinity;
+    if (Number.isFinite(remainingBudget) && remainingBudget <= 100) break;
+    usersProcessed += 1;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const out = await reconcilePendingLateOffsets(db, cfg, {
+        userid: uid,
+        maxLookups: maxLookupsPerUser,
+        timeoutMs,
+        budgetMs: remainingBudget,
+        now: now ?? Date.now(),
+        getUpdateDataFn,
+        notifyFn,
+      });
+      if (Array.isArray(out?.reconciled)) allReconciled.push(...out.reconciled);
+    } catch {
+      // 单个用户对账异常不中断其他用户
+    }
+  }
+  return { usersProcessed, reconciled: allReconciled };
+}
+
+export function startLateOffsetReconcileScheduler({ db, cfg, intervalMs = 2 * 60 * 1000 } = {}) {
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await reconcileAllPendingLateOffsets(db, cfg);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn('[LateOffset] scheduled reconcile failed:', err?.code || err?.name || 'Error');
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(tick, Math.max(30 * 1000, Number(intervalMs) || 2 * 60 * 1000));
+  timer.unref?.();
+  return {
+    stop() {
+      clearInterval(timer);
+    },
+  };
+}
+
 export async function listEligibleLateRecordsForOrder(
   db,
   cfg,
