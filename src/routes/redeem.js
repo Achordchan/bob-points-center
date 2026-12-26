@@ -74,6 +74,9 @@ export function redeemRouter() {
       return res.json({ ok: true, userid: result.userid, balance: result.balance, exchange_id: result.exchange_id });
     } catch (err) {
       const message = String(err?.message || err);
+      if (message === 'order has pending late offset') {
+        return res.status(409).json({ error: message });
+      }
       const status = [
         'missing exchange_id',
         'missing userid',

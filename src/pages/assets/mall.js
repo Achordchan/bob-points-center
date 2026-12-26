@@ -1541,11 +1541,28 @@
     updateModalScrollLock();
   }
 
-  function closeLateOffsetModal() {
+  function syncLateOffsetActionDisabled() {
+    const busy = Boolean(state.lateOffsetBusy);
+    const ids = [
+      'btnLateOffsetClose',
+      'btnLateOffsetRefresh',
+      'btnLateOffsetShowQr',
+      'btnLateOffsetMarket',
+      'btnLateOffsetRefund',
+    ];
+    ids.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.disabled = busy;
+    });
+  }
+
+  function closeLateOffsetModal({ force = false } = {}) {
+    if (state.lateOffsetBusy && !force) return;
     state.lateOffsetOrder = null;
     state.lateOffsetRecords = [];
     state.lateOffsetSelected = null;
     state.lateOffsetBusy = false;
+    syncLateOffsetActionDisabled();
     setLateOffsetModalVisible(false);
   }
 
@@ -1638,16 +1655,17 @@
       state.lateOffsetRecords = Array.isArray(d.records) ? d.records : [];
       renderLateOffsetRecords();
     } finally {
-      if (refreshBtn) refreshBtn.disabled = false;
+      if (refreshBtn) refreshBtn.disabled = Boolean(state.lateOffsetBusy);
     }
   }
 
   function openLateOffsetModal(row) {
-    if (!row?.exchange_id) return;
+    if (!row?.exchange_id || state.lateOffsetBusy) return;
     state.lateOffsetOrder = row;
     state.lateOffsetRecords = [];
     state.lateOffsetSelected = null;
     state.lateOffsetBusy = false;
+    syncLateOffsetActionDisabled();
 
     const titleBox = document.getElementById('lateOffsetTitle');
     const pillBox = document.getElementById('lateOffsetLimitPill');
@@ -1672,12 +1690,15 @@
     const order = state.lateOffsetOrder;
     const selected = state.lateOffsetSelected;
     if (!order?.exchange_id || !selected || state.lateOffsetBusy) return;
+    const submittedExchangeId = String(order.exchange_id);
+    const isSameOrder = () => Boolean(state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === submittedExchangeId);
     const errBox = document.getElementById('lateOffsetErr');
     if (errBox) errBox.textContent = '';
     state.lateOffsetBusy = true;
+    syncLateOffsetActionDisabled();
     renderLateOffsetRecords();
     try {
-      const resp = await safeFetchJson(`/mall/orders/${encodeURIComponent(order.exchange_id)}/late-offset`, {
+      const resp = await safeFetchJson(`/mall/orders/${encodeURIComponent(submittedExchangeId)}/late-offset`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1687,18 +1708,26 @@
       });
       if (!resp?.data?.ok) {
         const msg = resp?.data?.message || resp?.data?.error || '抵扣失败，请稍后重试';
-        if (errBox) errBox.textContent = msg;
-        state.lateOffsetBusy = false;
-        renderLateOffsetRecords();
+        if (isSameOrder()) {
+          if (errBox) errBox.textContent = msg;
+          state.lateOffsetBusy = false;
+          syncLateOffsetActionDisabled();
+          renderLateOffsetRecords();
+        }
         return;
       }
-      closeLateOffsetModal();
+      if (isSameOrder()) {
+        closeLateOffsetModal({ force: true });
+      }
       showNotice(`抵扣成功，${selected.work_date} 考勤已改为正常`, 'success');
       await loadOrders();
     } catch (err) {
-      if (errBox) errBox.textContent = String(err?.message || err || '网络异常，请重试');
-      state.lateOffsetBusy = false;
-      renderLateOffsetRecords();
+      if (isSameOrder()) {
+        if (errBox) errBox.textContent = String(err?.message || err || '网络异常，请重试');
+        state.lateOffsetBusy = false;
+        syncLateOffsetActionDisabled();
+        renderLateOffsetRecords();
+      }
     }
   }
 
@@ -6503,7 +6532,10 @@
           document.getElementById('btnMarketListConfirm')?.addEventListener('click', handleMarketListConfirm);
 
           // Late offset modal events
-          document.getElementById('btnLateOffsetClose')?.addEventListener('click', closeLateOffsetModal);
+          document.getElementById('btnLateOffsetClose')?.addEventListener('click', () => {
+            if (state.lateOffsetBusy) return;
+            closeLateOffsetModal();
+          });
           document.getElementById('lateOffsetModal')?.addEventListener('click', (ev) => {
             if (ev?.target?.id === 'lateOffsetModal' && !state.lateOffsetBusy) closeLateOffsetModal();
           });
@@ -6526,6 +6558,7 @@
           });
           document.getElementById('btnLateOffsetConfirm')?.addEventListener('click', submitLateOffset);
           document.getElementById('btnLateOffsetShowQr')?.addEventListener('click', () => {
+            if (state.lateOffsetBusy) return;
             const row = state.lateOffsetOrder;
             if (!row) return;
             closeLateOffsetModal();
@@ -6548,12 +6581,14 @@
             });
           });
           document.getElementById('btnLateOffsetMarket')?.addEventListener('click', () => {
+            if (state.lateOffsetBusy) return;
             const row = state.lateOffsetOrder;
             if (!row) return;
             closeLateOffsetModal();
             listMarketOrder(row.exchange_id);
           });
           document.getElementById('btnLateOffsetRefund')?.addEventListener('click', () => {
+            if (state.lateOffsetBusy) return;
             closeLateOffsetModal();
             showNotice('不退，哈哈哈', 'info');
           });

@@ -646,18 +646,23 @@ export function adminRouter() {
 
   router.post('/mall/self/products', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
-    let input;
-    try {
-      input = normalizeMallProductInput(req.body || {});
-    } catch (err) {
-      return res.status(400).json({ error: String(err?.message || err) });
-    }
-
     const publishToGroup = toBool(req.body?.publish_to_group);
 
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const exists = await db.get('SELECT id FROM mall_products WHERE product_id = ? LIMIT 1', [input.product_id]);
+      const rawProductId = req.body?.product_id ? String(req.body.product_id).trim() : '';
+      const exists = rawProductId
+        ? await db.get(
+          'SELECT id, late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = ? LIMIT 1',
+          [rawProductId],
+        )
+        : null;
+      let input;
+      try {
+        input = normalizeMallProductInput(req.body || {}, exists || null);
+      } catch (err) {
+        return res.status(400).json({ error: String(err?.message || err) });
+      }
       const isCreate = !exists?.id;
       if (exists?.id) {
         await db.run(
@@ -2150,6 +2155,9 @@ export function adminRouter() {
       return res.json({ ok: true, userid: result.userid, balance: result.balance, exchange_id: exchangeId });
     } catch (err) {
       const message = String(err?.message || err);
+      if (message === 'order has pending late offset') {
+        return res.status(409).json({ error: message });
+      }
       const status = [
         'missing exchange_id',
         'missing userid',

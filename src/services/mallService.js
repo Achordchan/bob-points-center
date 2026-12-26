@@ -15,7 +15,7 @@ function normalizeFlag(value) {
   return 0;
 }
 
-export function normalizeMallProductInput(body) {
+export function normalizeMallProductInput(body, existing = null) {
   const productId = body?.product_id ? String(body.product_id).trim() : '';
   const productName = body?.product_name ? String(body.product_name).trim() : '';
   const amount = toInt(body?.bob_amount);
@@ -31,8 +31,15 @@ export function normalizeMallProductInput(body) {
 
   const status = normalizeStatus(body?.status);
   const cdkEnabled = normalizeFlag(body?.cdk_enabled);
-  const lateOffsetEnabled = normalizeFlag(body?.late_offset_enabled);
-  const lateMaxRaw = body?.late_offset_max_minutes;
+  // 兼容旧版后台客户端：更新已有商品时若未传迟到抵扣字段，保留数据库原配置，避免编辑库存/价格时误关。
+  const hasLateEnabled = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'late_offset_enabled') && body.late_offset_enabled !== undefined);
+  const hasLateMax = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'late_offset_max_minutes') && body.late_offset_max_minutes !== undefined);
+  const lateOffsetEnabled = hasLateEnabled
+    ? normalizeFlag(body.late_offset_enabled)
+    : (existing ? normalizeFlag(existing.late_offset_enabled) : 0);
+  const lateMaxRaw = hasLateMax
+    ? body.late_offset_max_minutes
+    : (existing ? existing.late_offset_max_minutes : null);
   const lateMaxParsed = lateMaxRaw === null || lateMaxRaw === undefined || String(lateMaxRaw).trim() === ''
     ? null
     : toInt(lateMaxRaw);

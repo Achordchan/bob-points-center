@@ -835,6 +835,7 @@ export function registerAdminBackupRoutes(router) {
     'charity_projects',
     'charity_contributions',
     'attendance_reward_records',
+    'attendance_late_offsets',
     'mall_opening_schedule',
     'red_packet_activity',
     'red_packet_items',
@@ -1260,7 +1261,7 @@ export function registerAdminBackupRoutes(router) {
       }
       // 覆盖导入上线前的旧版全量备份（完全不含六张年会表）时，仍会清空在线库的六张年会表（及其他缺省可选表）：要求显式确认。
       if (present.length === 0 && req.body?.confirm_clear_gala !== true) {
-        const extraClearedTables = [...GALA_BACKUP_TABLES.map((t) => t.name), 'auction_activities', 'auction_bids', 'external_accounts']
+        const extraClearedTables = [...GALA_BACKUP_TABLES.map((t) => t.name), 'auction_activities', 'auction_bids', 'external_accounts', 'attendance_late_offsets']
           .filter((n) => backupData[n] == null);
         await failHistory('失败', { reason: 'confirm_clear_gala_required', extraClearedTables, backupMode });
         return res.status(400).json({
@@ -1695,6 +1696,13 @@ export function registerAdminBackupRoutes(router) {
         attendance.forEach((row, index) => {
           if (!row?.userid || !row?.work_date || !row?.check_time_ms) {
             pushPreflight('attendance_reward_records', index, '缺少 userid/work_date/check_time_ms');
+          }
+        });
+
+        const lateOffsets = requireArray('attendance_late_offsets') || [];
+        lateOffsets.forEach((row, index) => {
+          if (!row?.exchange_id || !row?.userid || !row?.work_date || !row?.punch_id) {
+            pushPreflight('attendance_late_offsets', index, '缺少 exchange_id/userid/work_date/punch_id');
           }
         });
 
@@ -2391,6 +2399,7 @@ export function registerAdminBackupRoutes(router) {
                 'auction_activities',
                 'audit_logs',
                 'attendance_reward_records',
+                'attendance_late_offsets',
                 'ledger',
                 'mall_order_listings',
                 'redeem_cdks',
@@ -3035,6 +3044,85 @@ export function registerAdminBackupRoutes(router) {
               markAndThrow('attendance_reward_records', null, err);
             }
             report.attendance_reward_records = count;
+          }
+
+          // attendance_late_offsets
+          {
+            const rows = requireArray('attendance_late_offsets') || [];
+            let count = 0;
+            for (let i = 0; i < rows.length; i++) {
+              const row = rows[i];
+              if (!row?.exchange_id || !row?.userid || !row?.work_date || !row?.punch_id) continue;
+              try {
+                if (row.id !== null && row.id !== undefined) {
+                  // eslint-disable-next-line no-await-in-loop
+                  await execOrThrow(
+                    tx,
+                    `INSERT INTO attendance_late_offsets(id, exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+                     ON CONFLICT DO NOTHING`,
+                    [
+                      row.id,
+                      row.exchange_id,
+                      row.userid,
+                      row.product_id ?? '',
+                      row.product_name ?? '',
+                      row.max_minutes ?? 0,
+                      row.work_date,
+                      String(row.punch_id),
+                      row.plan_check_time ?? '',
+                      row.original_check_time ?? '',
+                      row.late_minutes ?? 0,
+                      row.original_time_result ?? 'Late',
+                      row.dingtalk_approve_id ?? row.exchange_id,
+                      row.dingtalk_request_id ?? null,
+                      row.status ?? 'pending',
+                      row.error_message ?? null,
+                      row.created_at ?? nowTs(),
+                      row.completed_at ?? null,
+                    ],
+                    `attendance_late_offsets[${i}]`,
+                  );
+                } else {
+                  // eslint-disable-next-line no-await-in-loop
+                  await execOrThrow(
+                    tx,
+                    `INSERT INTO attendance_late_offsets(exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+                     ON CONFLICT DO NOTHING`,
+                    [
+                      row.exchange_id,
+                      row.userid,
+                      row.product_id ?? '',
+                      row.product_name ?? '',
+                      row.max_minutes ?? 0,
+                      row.work_date,
+                      String(row.punch_id),
+                      row.plan_check_time ?? '',
+                      row.original_check_time ?? '',
+                      row.late_minutes ?? 0,
+                      row.original_time_result ?? 'Late',
+                      row.dingtalk_approve_id ?? row.exchange_id,
+                      row.dingtalk_request_id ?? null,
+                      row.status ?? 'pending',
+                      row.error_message ?? null,
+                      row.created_at ?? nowTs(),
+                      row.completed_at ?? null,
+                    ],
+                    `attendance_late_offsets[${i}]`,
+                  );
+                }
+                count++;
+              } catch (err) {
+                markAndThrow('attendance_late_offsets', i, err);
+              }
+            }
+            try {
+              await bumpSerial(tx, 'attendance_late_offsets');
+            } catch (err) {
+              markAndThrow('attendance_late_offsets', null, err);
+            }
+            report.attendance_late_offsets = count;
           }
 
           // user_feedback

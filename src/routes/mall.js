@@ -32,6 +32,7 @@ import {
   LateOffsetError,
   applyLateOffsetWithOrder,
   listEligibleLateRecordsForOrder,
+  reconcilePendingLateOffsets,
 } from '../services/lateOffsetService.js';
 import { getSiteVisibilitySettings } from '../services/systemSettings.js';
 import {
@@ -1557,6 +1558,11 @@ export function mallRouter() {
           [exchangeId],
         );
         if (active) throw new Error('already listed');
+        const activeOffset = await tx.get(
+          "SELECT id FROM attendance_late_offsets WHERE exchange_id = ? AND status IN ('pending', 'succeeded') LIMIT 1",
+          [exchangeId],
+        );
+        if (activeOffset) throw new Error('order has pending late offset');
         await tx.run(
           `INSERT INTO mall_order_listings(listing_id, exchange_id, seller_userid, seller_name_snapshot, price, seller_note, status)
            VALUES(?, ?, ?, ?, ?, ?, 'active')`,
@@ -1577,7 +1583,7 @@ export function mallRouter() {
       const message = String(err?.message || err);
       if (message === 'mall_open') return res.status(403).json({ error: 'mall_open' });
       if (message === 'order not found') return res.status(404).json({ error: message });
-      if (message === 'already listed') return res.status(409).json({ error: message });
+      if (message === 'already listed' || message === 'order has pending late offset') return res.status(409).json({ error: message });
       if (message === 'order fulfilled') return res.status(400).json({ error: message });
       return res.status(500).json({ error: message });
     }
@@ -1726,6 +1732,11 @@ export function mallRouter() {
         if (sellerUserid === buyerUserid) throw new Error('cannot trade own listing');
         if (String(order.userid || '') !== sellerUserid) throw new Error('listing not active');
         if (order.fulfilled_at !== null && order.fulfilled_at !== undefined) throw new Error('order fulfilled');
+        const activeOffset = await tx.get(
+          "SELECT id FROM attendance_late_offsets WHERE exchange_id = ? AND status IN ('pending', 'succeeded') LIMIT 1",
+          [listingRef.exchange_id],
+        );
+        if (activeOffset) throw new Error('order has pending late offset');
         const price = toInt(listing.price);
         if (price === null || price <= 0 || !Number.isSafeInteger(price)) throw new Error('invalid price');
         const sellerName = String(listing.seller_name_snapshot || '') || await getUserName(tx, sellerUserid);
@@ -1803,7 +1814,7 @@ export function mallRouter() {
       const message = String(err?.message || err);
       if (message === 'mall_open') return res.status(403).json({ error: 'mall_open' });
       if (message === 'listing not found' || message === 'order not found') return res.status(404).json({ error: message });
-      if (message === 'listing not active') return res.status(409).json({ error: message });
+      if (message === 'listing not active' || message === 'order has pending late offset') return res.status(409).json({ error: message });
       if (['cannot trade own listing', 'invalid price', 'order fulfilled', 'insufficient balance'].includes(message)) {
         return res.status(400).json({ error: message });
       }
@@ -1822,6 +1833,14 @@ export function mallRouter() {
 
     try {
       res.setHeader('Cache-Control', 'no-store');
+      // 若当前用户存在未决迟到抵扣（例如前次请求超时或备份恢复后），刷新订单时自动与钉钉对账收口。
+      const hasPendingOffset = await db.get(
+        `SELECT 1 AS ok FROM attendance_late_offsets WHERE userid = ? AND status = 'pending' LIMIT 1`,
+        [userid],
+      );
+      if (hasPendingOffset?.ok) {
+        await reconcilePendingLateOffsets(db, req.app?.locals?.cfg, { userid }).catch(() => {});
+      }
       const rows = await db.all(
         `SELECT r.exchange_id, r.product_id, r.product_name, r.bob_amount, r.fulfilled_at, r.created_at,
                 CASE
@@ -1844,7 +1863,7 @@ export function mallRouter() {
            LEFT JOIN mall_order_listings active_l
              ON active_l.exchange_id = r.exchange_id AND active_l.status = 'active'
            LEFT JOIN attendance_late_offsets lo
-             ON lo.exchange_id = r.exchange_id AND lo.status = 'succeeded'
+             ON lo.exchange_id = r.exchange_id AND lo.userid = r.userid AND lo.status = 'succeeded'
           WHERE r.userid = ? AND (r.exchange_id LIKE 'MALL_%' OR r.exchange_id LIKE 'CDK_%' OR r.exchange_id LIKE 'AUCTION_%')
           ORDER BY r.created_at DESC
           LIMIT ?`,
