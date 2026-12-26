@@ -162,6 +162,9 @@ function getWorkStartMinutes(settings) {
 export function isOnDutyEligible(normalized, settings) {
   if (!normalized.userid) return { ok: false, skipReason: 'missing_userid' };
   if (!normalized.check_time_ms) return { ok: false, skipReason: 'missing_check_time' };
+  if (String(normalized.source_type || '').trim().toUpperCase() === 'APPROVE') {
+    return { ok: false, skipReason: 'skipped_approve_source' };
+  }
   if (String(normalized.time_result || '').trim().toLowerCase() === 'notsigned') {
     return { ok: false, skipReason: 'not_signed' };
   }
@@ -267,6 +270,9 @@ async function expandAttendanceDepartmentSettings(cfg, settings) {
 function humanizeSkipMessage(skipReason, normalized, settings = {}) {
   const timeSuffix = normalized.check_time_text ? `（${normalized.check_time_text}）` : '';
   if (skipReason === 'skipped_off_duty') return `下班打卡已按规则忽略${timeSuffix}`;
+  if (skipReason === 'skipped_approve_source') return `补卡/审批修正记录不发放打卡奖励${timeSuffix}`;
+  if (skipReason === 'skipped_late_offset') return `当日已使用迟到券抵扣，跳过打卡奖励${timeSuffix}`;
+  if (skipReason === 'deferred_late_offset_pending') return `当日存在进行中的迟到券抵扣，暂缓判定打卡奖励${timeSuffix}`;
   if (skipReason === 'not_signed') return `未打卡，跳过奖励${timeSuffix}`;
   if (skipReason === 'skipped_late') return `打卡晚于 ${settings.workStartTime || '08:30'}（含宽限），跳过奖励${timeSuffix}`;
   if (skipReason === 'max_per_day') return `今日已奖励 1 次，跳过${timeSuffix}`;
@@ -318,8 +324,8 @@ async function countRewardedToday(tx, normalized) {
   return Number(row?.cnt || 0);
 }
 
-async function lockAttendanceRewardSlot(tx, normalized) {
-  // PostgreSQL 事务级 advisory lock：同一用户同一天串行发币，避免 maxPerDay 竞态。
+export async function lockAttendanceRewardSlot(tx, normalized) {
+  // PostgreSQL 事务级 advisory lock：同一用户同一天串行发币与迟到券抵扣，避免竞态。
   await tx.exec(
     `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`,
     [String(normalized.userid || ''), String(normalized.work_date || '')],
@@ -420,7 +426,7 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
     const priorStatus = String(prior?.status || '');
     if (prior && priorStatus && priorStatus !== 'pending') {
       const needsReevaluate =
-        (priorStatus === 'skipped' && String(prior.skip_reason || '') === 'department_not_allowed') ||
+        (priorStatus === 'skipped' && ['department_not_allowed', 'deferred_late_offset_pending'].includes(String(prior.skip_reason || ''))) ||
         priorStatus === 'test_passed'; // 试运行结果不是终态：关闭测试模式后需按正式规则重新判定
       const needsNotifyRetry = notifyOnReward && priorStatus === 'rewarded' && String(prior.notify_status || '') !== 'sent';
       if (!needsReevaluate && !needsNotifyRetry) {
@@ -451,7 +457,7 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
       const existingStatus = String(existing.status || '');
       const existingSkipReason = String(existing.skip_reason || '');
       const shouldReevaluate =
-        (existingStatus === 'skipped' && existingSkipReason === 'department_not_allowed') ||
+        (existingStatus === 'skipped' && ['department_not_allowed', 'deferred_late_offset_pending'].includes(existingSkipReason)) ||
         existingStatus === 'test_passed'; // 试运行结果不是终态：关闭测试模式后需按正式规则重新判定
       if (!shouldReevaluate) {
         return {
@@ -525,9 +531,47 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
       return { ok: true, skipped: true, reason: eligibility.skipReason };
     }
 
+    // 在检查迟到券抵扣与每日上限前先持有 (userid, work_date) 槽位锁，与迟到券预占/落盘严格串行。
+    await lockAttendanceRewardSlot(tx, normalized);
+
+    const activeOffset = await tx.get(
+      `SELECT id, status FROM attendance_late_offsets
+        WHERE userid = ? AND work_date = ? AND status IN ('pending', 'succeeded')
+        ORDER BY CASE WHEN status = 'succeeded' THEN 0 ELSE 1 END
+        LIMIT 1`,
+      [userid, normalized.work_date],
+    );
+    if (activeOffset?.id) {
+      const isPending = String(activeOffset.status || '') === 'pending';
+      const skipReason = isPending ? 'deferred_late_offset_pending' : 'skipped_late_offset';
+      await finalizeAttendanceRecord(tx, existing.id, {
+        status: 'skipped',
+        skip_reason: skipReason,
+        event_source: eventSource,
+      });
+      const message = humanizeSkipMessage(skipReason, normalized, settings);
+      await writeAttendanceAudit(tx, {
+        eventType: 'attendance_skip',
+        userid,
+        actorName: normalized.user_name_snapshot,
+        message,
+        payload: {
+          reason: skipReason,
+          userid,
+          name: normalized.user_name_snapshot,
+          workDate: normalized.work_date,
+          offsetId: activeOffset.id,
+          offsetStatus: activeOffset.status,
+          checkTimeMs: normalized.check_time_ms,
+          checkTimeText: normalized.check_time_text,
+          eventSource,
+        },
+      });
+      return { ok: true, skipped: true, deferred: isPending, reason: skipReason };
+    }
+
     const isTestMode = settings.testMode === true;
     if (!isTestMode) {
-      await lockAttendanceRewardSlot(tx, normalized);
       const todayCount = await countRewardedToday(tx, normalized);
       if (todayCount >= Number(settings.maxPerDay || 1)) {
         await finalizeAttendanceRecord(tx, existing.id, {

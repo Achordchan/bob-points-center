@@ -175,7 +175,7 @@ export function matchPathPermission(method, path) {
   if (p.startsWith('/red-packet/history/clear') || p.startsWith('/red-packet/history/delete')) return 'super';
   if (p.startsWith('/settings/dingtalk/status')) return 'dashboard:view';
   if (p.startsWith('/settings/dingtalk/departments')) return ['integrations:view', 'activities:view'];
-  if (p.startsWith('/red-packet') || p.startsWith('/charity') || p.startsWith('/auction') || p.startsWith('/settings/attendance-reward')) return m === 'GET' ? 'activities:view' : 'activities:edit';
+  if (p.startsWith('/red-packet') || p.startsWith('/charity') || p.startsWith('/auction') || p.startsWith('/settings/attendance-reward') || p.startsWith('/settings/late-offset')) return m === 'GET' ? 'activities:view' : 'activities:edit';
   // 年会：预留名额与预留奖池只对超级管理员开放。
   if (p.startsWith('/gala/reserved')) return 'super';
   if (p.startsWith('/gala/rounds/draw') || p.startsWith('/gala/rounds/grant')) return 'gala:operate';

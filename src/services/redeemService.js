@@ -140,6 +140,15 @@ export async function confirmRedeemInTx(db, { exchangeId, userid, productId, pro
       throw new Error('order listed on market');
     }
 
+    // 正在自动抵扣考勤或已抵扣成功的订单不允许重复扫码核销
+    const activeOffset = await db.get(
+      "SELECT id FROM attendance_late_offsets WHERE exchange_id = ? AND status IN ('pending', 'succeeded') LIMIT 1",
+      [String(exchangeId)],
+    );
+    if (activeOffset) {
+      throw new Error('order has pending late offset');
+    }
+
     const updated = await db.run(
       `UPDATE redeems
           SET fulfilled_at = unixepoch(), fulfilled_by = ?, fulfilled_name = ?

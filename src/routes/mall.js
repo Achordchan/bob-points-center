@@ -28,6 +28,12 @@ import {
   placeAuctionBid,
 } from '../services/auctionService.js';
 import { createQrRenderPath } from '../services/qrImageService.js';
+import {
+  LateOffsetError,
+  applyLateOffsetWithOrder,
+  listEligibleLateRecordsForOrder,
+  reconcilePendingLateOffsets,
+} from '../services/lateOffsetService.js';
 import { getSiteVisibilitySettings } from '../services/systemSettings.js';
 import {
   buildAnnouncementAccessState,
@@ -1552,6 +1558,11 @@ export function mallRouter() {
           [exchangeId],
         );
         if (active) throw new Error('already listed');
+        const activeOffset = await tx.get(
+          "SELECT id FROM attendance_late_offsets WHERE exchange_id = ? AND status IN ('pending', 'succeeded') LIMIT 1",
+          [exchangeId],
+        );
+        if (activeOffset) throw new Error('order has pending late offset');
         await tx.run(
           `INSERT INTO mall_order_listings(listing_id, exchange_id, seller_userid, seller_name_snapshot, price, seller_note, status)
            VALUES(?, ?, ?, ?, ?, ?, 'active')`,
@@ -1572,7 +1583,7 @@ export function mallRouter() {
       const message = String(err?.message || err);
       if (message === 'mall_open') return res.status(403).json({ error: 'mall_open' });
       if (message === 'order not found') return res.status(404).json({ error: message });
-      if (message === 'already listed') return res.status(409).json({ error: message });
+      if (message === 'already listed' || message === 'order has pending late offset') return res.status(409).json({ error: message });
       if (message === 'order fulfilled') return res.status(400).json({ error: message });
       return res.status(500).json({ error: message });
     }
@@ -1721,6 +1732,11 @@ export function mallRouter() {
         if (sellerUserid === buyerUserid) throw new Error('cannot trade own listing');
         if (String(order.userid || '') !== sellerUserid) throw new Error('listing not active');
         if (order.fulfilled_at !== null && order.fulfilled_at !== undefined) throw new Error('order fulfilled');
+        const activeOffset = await tx.get(
+          "SELECT id FROM attendance_late_offsets WHERE exchange_id = ? AND status IN ('pending', 'succeeded') LIMIT 1",
+          [listingRef.exchange_id],
+        );
+        if (activeOffset) throw new Error('order has pending late offset');
         const price = toInt(listing.price);
         if (price === null || price <= 0 || !Number.isSafeInteger(price)) throw new Error('invalid price');
         const sellerName = String(listing.seller_name_snapshot || '') || await getUserName(tx, sellerUserid);
@@ -1798,7 +1814,7 @@ export function mallRouter() {
       const message = String(err?.message || err);
       if (message === 'mall_open') return res.status(403).json({ error: 'mall_open' });
       if (message === 'listing not found' || message === 'order not found') return res.status(404).json({ error: message });
-      if (message === 'listing not active') return res.status(409).json({ error: message });
+      if (message === 'listing not active' || message === 'order has pending late offset') return res.status(409).json({ error: message });
       if (['cannot trade own listing', 'invalid price', 'order fulfilled', 'insufficient balance'].includes(message)) {
         return res.status(400).json({ error: message });
       }
@@ -1817,6 +1833,30 @@ export function mallRouter() {
 
     try {
       res.setHeader('Cache-Control', 'no-store');
+      // 若当前用户存在未决迟到抵扣，在严格时间预算（1.5 秒 / 最多 3 次查询）内尝试对账；
+      // 钉钉不可用或超时时立即放行返回本地订单列表，避免阻塞其他订单与核销码访问。
+      const hasPendingOffset = await db.get(
+        `SELECT 1 AS ok FROM attendance_late_offsets WHERE userid = ? AND status = 'pending' LIMIT 1`,
+        [userid],
+      );
+      if (hasPendingOffset?.ok) {
+        let timerId = null;
+        try {
+          await Promise.race([
+            reconcilePendingLateOffsets(db, req.app?.locals?.cfg, {
+              userid,
+              maxLookups: 3,
+              timeoutMs: 1200,
+              budgetMs: 1500,
+            }).catch(() => {}),
+            new Promise((resolve) => {
+              timerId = setTimeout(resolve, 1500);
+            }),
+          ]);
+        } finally {
+          if (timerId) clearTimeout(timerId);
+        }
+      }
       const rows = await db.all(
         `SELECT r.exchange_id, r.product_id, r.product_name, r.bob_amount, r.fulfilled_at, r.created_at,
                 CASE
@@ -1825,11 +1865,21 @@ export function mallRouter() {
                   ELSE 'cdk'
                 END AS redeem_source,
                 CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS cdk_info_available,
-                CASE WHEN active_l.listing_id IS NOT NULL THEN 1 ELSE 0 END AS is_listed
+                CASE WHEN active_l.listing_id IS NOT NULL THEN 1 ELSE 0 END AS is_listed,
+                COALESCE(p.late_offset_enabled, 0) AS late_offset_enabled,
+                p.late_offset_max_minutes AS late_offset_max_minutes,
+                lo.work_date AS lo_work_date,
+                lo.plan_check_time AS lo_plan_check_time,
+                lo.original_check_time AS lo_original_check_time,
+                lo.late_minutes AS lo_late_minutes,
+                lo.completed_at AS lo_completed_at
            FROM redeems r
+           LEFT JOIN mall_products p ON p.product_id = r.product_id
            LEFT JOIN redeem_cdks c ON c.redeem_exchange_id = r.exchange_id
            LEFT JOIN mall_order_listings active_l
              ON active_l.exchange_id = r.exchange_id AND active_l.status = 'active'
+           LEFT JOIN attendance_late_offsets lo
+             ON lo.exchange_id = r.exchange_id AND lo.userid = r.userid AND lo.status = 'succeeded'
           WHERE r.userid = ? AND (r.exchange_id LIKE 'MALL_%' OR r.exchange_id LIKE 'CDK_%' OR r.exchange_id LIKE 'AUCTION_%')
           ORDER BY r.created_at DESC
           LIMIT ?`,
@@ -1837,7 +1887,33 @@ export function mallRouter() {
       );
 
       const secret = req.app?.locals?.cfg?.qrSignSecret;
-      const data = (rows || []).map((x) => {
+      const data = (rows || []).map((row) => {
+        const {
+          lo_work_date: loWorkDate,
+          lo_plan_check_time: loPlanCheckTime,
+          lo_original_check_time: loOriginalCheckTime,
+          lo_late_minutes: loLateMinutes,
+          lo_completed_at: loCompletedAt,
+          ...x
+        } = row || {};
+        const lateOffsetEnabled = Number(x?.late_offset_enabled || 0) === 1;
+        const lateOffsetMaxMinutes = x?.late_offset_max_minutes !== null && x?.late_offset_max_minutes !== undefined
+          ? Number(x.late_offset_max_minutes)
+          : null;
+        const lateOffset = loWorkDate
+          ? {
+              work_date: String(loWorkDate),
+              plan_check_time: String(loPlanCheckTime || ''),
+              original_check_time: String(loOriginalCheckTime || ''),
+              late_minutes: Number(loLateMinutes || 0),
+              completed_at: loCompletedAt !== null && loCompletedAt !== undefined ? Number(loCompletedAt) : null,
+            }
+          : null;
+        const lateFields = {
+          late_offset_enabled: lateOffsetEnabled,
+          late_offset_max_minutes: lateOffsetMaxMinutes,
+          late_offset: lateOffset,
+        };
         const fulfilledAt = x?.fulfilled_at;
         const pending = fulfilledAt === null || fulfilledAt === undefined;
         const redeemSource = x?.redeem_source ? String(x.redeem_source) : 'purchase';
@@ -1846,6 +1922,7 @@ export function mallRouter() {
         if (!pending) {
           return {
             ...x,
+            ...lateFields,
             redeem_source: redeemSource,
             cdk_info_available: cdkInfoAvailable,
             is_listed: false,
@@ -1858,6 +1935,7 @@ export function mallRouter() {
         if (isListed) {
           return {
             ...x,
+            ...lateFields,
             redeem_source: redeemSource,
             cdk_info_available: cdkInfoAvailable,
             is_listed: true,
@@ -1879,6 +1957,7 @@ export function mallRouter() {
           );
           return {
             ...x,
+            ...lateFields,
             redeem_source: redeemSource,
             cdk_info_available: cdkInfoAvailable,
             is_listed: false,
@@ -1889,6 +1968,7 @@ export function mallRouter() {
         } catch (err) {
           return {
             ...x,
+            ...lateFields,
             redeem_source: redeemSource,
             cdk_info_available: cdkInfoAvailable,
             is_listed: false,
@@ -1903,6 +1983,55 @@ export function mallRouter() {
       return res.json({ ok: true, limit, data });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
+  const lateOffsetLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 20,
+    keyFn: (req) => `late_offset:${req.webSession?.userid || req.ip || 'anon'}`,
+  });
+
+  router.get('/orders/:exchangeId/late-records', requireWebSession(), requireAnnouncementAccess(), lateOffsetLimiter, async (req, res) => {
+    const db = req.app.locals.db;
+    const cfg = req.app.locals.cfg;
+    const userid = req.webSession?.userid ? String(req.webSession.userid) : '';
+    if (!userid) return res.status(401).json({ error: 'unauthorized' });
+    const exchangeId = req.params?.exchangeId ? String(req.params.exchangeId).trim() : '';
+    const forceRefresh = toBool(req.query?.refresh);
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await listEligibleLateRecordsForOrder(db, cfg, { userid, exchangeId, forceRefresh });
+      return res.json({ ok: true, data });
+    } catch (err) {
+      if (err instanceof LateOffsetError) {
+        return res.status(err.status).json({ error: err.code, message: err.message });
+      }
+      // eslint-disable-next-line no-console
+      console.error('[LateOffset] list late records unexpected error:', err?.code || err?.name || 'Error');
+      return res.status(500).json({ error: 'internal_error', message: '查询钉钉考勤失败，请稍后重试或使用核销二维码' });
+    }
+  });
+
+  router.post('/orders/:exchangeId/late-offset', requireWebSession(), requireAnnouncementAccess(), lateOffsetLimiter, async (req, res) => {
+    const db = req.app.locals.db;
+    const cfg = req.app.locals.cfg;
+    const userid = req.webSession?.userid ? String(req.webSession.userid) : '';
+    if (!userid) return res.status(401).json({ error: 'unauthorized' });
+    const exchangeId = req.params?.exchangeId ? String(req.params.exchangeId).trim() : '';
+    const workDate = req.body?.work_date ? String(req.body.work_date).trim() : '';
+    const punchId = req.body?.punch_id !== undefined && req.body?.punch_id !== null ? String(req.body.punch_id).trim() : '';
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await applyLateOffsetWithOrder(db, cfg, { userid, exchangeId, workDate, punchId });
+      return res.json({ ok: true, data });
+    } catch (err) {
+      if (err instanceof LateOffsetError) {
+        return res.status(err.status).json({ error: err.code, message: err.message });
+      }
+      // eslint-disable-next-line no-console
+      console.error('[LateOffset] apply late offset unexpected error:', err?.code || err?.name || 'Error');
+      return res.status(500).json({ error: 'internal_error', message: '迟到抵扣服务暂时不可用，请稍后重试或使用核销二维码' });
     }
   });
 

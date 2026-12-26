@@ -4,6 +4,8 @@
  */
 import { purgeUserAuctionBids } from './auctionService.js';
 import { GALA_RESET_LOCK } from './galaService.js';
+import { lockAttendanceRewardSlot } from './attendanceRewardService.js';
+import { clearLateOffsetCache } from './lateOffsetService.js';
 
 function asList(userids) {
   return (Array.isArray(userids) ? userids : [userids])
@@ -73,6 +75,35 @@ export async function purgeUserBusinessData(tx, userids, { protectUserids = [] }
       FOR UPDATE`,
     targets,
   );
+  // 与迟到券自动抵扣统一加锁顺序：先锁目标用户的 redeems，再按确定顺序锁考勤槽位与迟到抵扣记录，最后锁 accounts。
+  // 这样进行中的抵扣预占/落盘会与清理严格串行，不会在清理后残留记录或影响同 userid 重建账户。
+  await tx.all(
+    `SELECT exchange_id FROM redeems WHERE userid IN (${placeholders}) ORDER BY exchange_id FOR UPDATE`,
+    targets,
+  );
+  const offsetSlots = await tx.all(
+    `SELECT DISTINCT userid, work_date
+       FROM attendance_late_offsets
+      WHERE userid IN (${placeholders})
+      ORDER BY userid, work_date`,
+    targets,
+  );
+  for (const slot of offsetSlots || []) {
+    // eslint-disable-next-line no-await-in-loop
+    await lockAttendanceRewardSlot(tx, { userid: slot.userid, work_date: slot.work_date });
+  }
+  const lockedOffsets = await tx.all(
+    `SELECT id, status FROM attendance_late_offsets WHERE userid IN (${placeholders}) ORDER BY id FOR UPDATE`,
+    targets,
+  );
+  // 存在未决(pending)迟到券抵扣时拒绝清理，避免在钉钉外部审批执行期间删除订单/预占导致无法对账和防刷失效。
+  const pendingOffsets = (lockedOffsets || []).filter((r) => String(r?.status || '') === 'pending');
+  if (pendingOffsets.length > 0) {
+    const err = new Error('存在进行中或待确认的迟到券抵扣，请等待对账完成后再清理用户数据');
+    err.code = 'pending_late_offset';
+    err.status = 409;
+    throw err;
+  }
   await tx.all(
     `SELECT userid FROM accounts WHERE userid IN (${placeholders}) ORDER BY userid FOR UPDATE`,
     targets,
@@ -103,6 +134,14 @@ export async function purgeUserBusinessData(tx, userids, { protectUserids = [] }
     `DELETE FROM attendance_reward_records WHERE userid IN (${placeholders})`,
     targets,
   );
+  counts.attendance_late_offsets = await del(
+    tx,
+    `DELETE FROM attendance_late_offsets WHERE userid IN (${placeholders})`,
+    targets,
+  );
+  for (const uid of targets) {
+    clearLateOffsetCache(uid);
+  }
   counts.admin_user_roles = await del(tx, `DELETE FROM admin_user_roles WHERE userid IN (${placeholders})`, targets);
   counts.user_dingtalk_profiles = await del(
     tx,

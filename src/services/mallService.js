@@ -15,7 +15,7 @@ function normalizeFlag(value) {
   return 0;
 }
 
-export function normalizeMallProductInput(body) {
+export function normalizeMallProductInput(body, existing = null) {
   const productId = body?.product_id ? String(body.product_id).trim() : '';
   const productName = body?.product_name ? String(body.product_name).trim() : '';
   const amount = toInt(body?.bob_amount);
@@ -31,6 +31,18 @@ export function normalizeMallProductInput(body) {
 
   const status = normalizeStatus(body?.status);
   const cdkEnabled = normalizeFlag(body?.cdk_enabled);
+  // 兼容旧版后台客户端：更新已有商品时若未传迟到抵扣字段，保留数据库原配置，避免编辑库存/价格时误关。
+  const hasLateEnabled = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'late_offset_enabled') && body.late_offset_enabled !== undefined);
+  const hasLateMax = Boolean(body && Object.prototype.hasOwnProperty.call(body, 'late_offset_max_minutes') && body.late_offset_max_minutes !== undefined);
+  const lateOffsetEnabled = hasLateEnabled
+    ? normalizeFlag(body.late_offset_enabled)
+    : (existing ? normalizeFlag(existing.late_offset_enabled) : 0);
+  const lateMaxRaw = hasLateMax
+    ? body.late_offset_max_minutes
+    : (existing ? existing.late_offset_max_minutes : null);
+  const lateMaxParsed = lateMaxRaw === null || lateMaxRaw === undefined || String(lateMaxRaw).trim() === ''
+    ? null
+    : toInt(lateMaxRaw);
   const imageUrl = body?.image_url ? String(body.image_url).trim() : '';
   const remark = body?.remark ? String(body.remark).trim() : '';
 
@@ -49,6 +61,12 @@ export function normalizeMallProductInput(body) {
   if (limitPerUser === null || limitPerUser < 0) {
     throw new Error('limit_per_user must be >= 0');
   }
+  if (lateOffsetEnabled === 1 && (lateMaxParsed === null || lateMaxParsed < 1 || lateMaxParsed > 240)) {
+    throw new Error('late_offset_max_minutes must be 1..240 when late_offset_enabled');
+  }
+  if (lateOffsetEnabled === 0 && lateMaxParsed !== null && (lateMaxParsed < 1 || lateMaxParsed > 240)) {
+    throw new Error('invalid late_offset_max_minutes');
+  }
 
   return {
     product_id: productId,
@@ -57,6 +75,8 @@ export function normalizeMallProductInput(body) {
     stock,
     limit_per_user: limitPerUser,
     cdk_enabled: cdkEnabled,
+    late_offset_enabled: lateOffsetEnabled,
+    late_offset_max_minutes: lateOffsetEnabled === 1 ? lateMaxParsed : null,
     status,
     sort,
     image_url: imageUrl,

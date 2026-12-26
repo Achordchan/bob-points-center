@@ -6,11 +6,13 @@ import {
   getDingtalkConnectionSettings,
   getExternalLoginSettings,
   getGroupCardSettings,
+  getLateOffsetSettings,
   getNotifySettings,
   getSiteVisibilitySettings,
   saveAttendanceRewardSettings,
   saveDingtalkConnectionSettings,
   saveExternalLoginSettings,
+  saveLateOffsetSettings,
   saveSiteVisibilitySettings,
   toPublicDingtalkConnectionSettings,
   saveGroupCardSettings,
@@ -522,6 +524,28 @@ export function registerAdminSettingsRoutes(router) {
     }
   });
 
+  router.get('/settings/late-offset', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await getLateOffsetSettings(db);
+      return res.json({ ok: true, data });
+    } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
+  router.post('/settings/late-offset', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await saveLateOffsetSettings(db, req.body || {});
+      return res.json({ ok: true, data });
+    } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
   router.get('/settings/attendance-reward', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     try {
@@ -732,6 +756,9 @@ export function registerAdminSettingsRoutes(router) {
         counts: result?.counts || {},
       });
     } catch (err) {
+      if (err?.code === 'pending_late_offset' || err?.status === 409) {
+        return res.status(409).json({ error: String(err?.message || err), code: err?.code || 'pending_late_offset' });
+      }
       return res.status(500).json({ error: String(err?.message || err) });
     }
   });
