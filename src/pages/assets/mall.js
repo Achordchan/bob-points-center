@@ -1546,9 +1546,25 @@
     'late_offset_finalize_pending',
     'late_offset_pending',
   ]);
+  const lateOffsetUnresolvedIds = new Set();
+  let lateOffsetLoadSeq = 0;
 
   function isUnresolvedLateOffsetCode(code) {
     return UNRESOLVED_LATE_OFFSET_CODES.has(String(code || ''));
+  }
+
+  function setOrderLateOffsetUnresolved(exchangeId, unresolved) {
+    const eid = String(exchangeId || '');
+    if (!eid) return;
+    if (unresolved) {
+      lateOffsetUnresolvedIds.add(eid);
+    } else {
+      lateOffsetUnresolvedIds.delete(eid);
+    }
+    if (state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === eid) {
+      state.lateOffsetUnresolved = Boolean(unresolved);
+      syncLateOffsetActionDisabled();
+    }
   }
 
   function syncLateOffsetActionDisabled() {
@@ -1573,6 +1589,7 @@
 
   function closeLateOffsetModal({ force = false } = {}) {
     if (state.lateOffsetBusy && !force) return;
+    lateOffsetLoadSeq += 1;
     state.lateOffsetOrder = null;
     state.lateOffsetRecords = [];
     state.lateOffsetSelected = null;
@@ -1645,9 +1662,17 @@
   }
 
   async function loadLateOffsetRecords(orderRow, { refresh = false } = {}) {
+    const reqSeq = ++lateOffsetLoadSeq;
+    const targetExchangeId = String(orderRow.exchange_id);
+    const isCurrentReq = () => (
+      lateOffsetLoadSeq === reqSeq
+      && state.lateOffsetOrder
+      && String(state.lateOffsetOrder.exchange_id) === targetExchangeId
+    );
     const list = document.getElementById('lateOffsetList');
     const errBox = document.getElementById('lateOffsetErr');
     const winBox = document.getElementById('lateOffsetWindowText');
+    const pillBox = document.getElementById('lateOffsetLimitPill');
     const refreshBtn = document.getElementById('btnLateOffsetRefresh');
     if (errBox) errBox.textContent = '';
     if (list) list.innerHTML = '<div class="listLoading">正在查询近期迟到记录…</div>';
@@ -1658,42 +1683,52 @@
 
     try {
       const qs = refresh ? '?refresh=1' : '';
-      const resp = await safeFetchJson(`/mall/orders/${encodeURIComponent(orderRow.exchange_id)}/late-records${qs}`);
-      if (!state.lateOffsetOrder || String(state.lateOffsetOrder.exchange_id) !== String(orderRow.exchange_id)) return;
+      const resp = await safeFetchJson(`/mall/orders/${encodeURIComponent(targetExchangeId)}/late-records${qs}`);
+      if (!isCurrentReq()) return;
       if (!resp?.data?.ok) {
         const errCode = resp?.data?.error || '';
         const msg = resp?.data?.message || errCode || '查询钉钉考勤失败，请稍后重试或使用核销二维码';
         if (errCode === 'order_already_fulfilled') {
+          setOrderLateOffsetUnresolved(targetExchangeId, false);
           closeLateOffsetModal({ force: true });
           showNotice('该迟到券已完成核销', 'success');
           await loadOrders();
           return;
         }
-        // 未决态下若刷新遇到限流/服务端异常等非确定结果，必须保持禁用锁，仅在服务端明确确认可用时才解除。
+        // 未决态下若刷新遇到限流/服务端异常等非确定结果，必须保持按订单持久化的禁用锁，仅在服务端明确确认可用时才解除。
         if (isUnresolvedLateOffsetCode(errCode)) {
-          state.lateOffsetUnresolved = true;
+          setOrderLateOffsetUnresolved(targetExchangeId, true);
+        } else {
+          syncLateOffsetActionDisabled();
         }
-        syncLateOffsetActionDisabled();
         if (errBox) errBox.textContent = msg;
         if (list) list.innerHTML = '';
         return;
       }
-      state.lateOffsetUnresolved = false;
-      syncLateOffsetActionDisabled();
+      setOrderLateOffsetUnresolved(targetExchangeId, false);
       const d = resp.data.data || {};
+      const liveMaxMinutes = Number(d.max_minutes);
+      if (Number.isFinite(liveMaxMinutes) && liveMaxMinutes > 0) {
+        state.lateOffsetOrder.late_offset_max_minutes = liveMaxMinutes;
+        const orderInList = (state.orders || []).find((o) => String(o?.exchange_id || '') === targetExchangeId);
+        if (orderInList) orderInList.late_offset_max_minutes = liveMaxMinutes;
+        if (pillBox) pillBox.textContent = `≤ ${liveMaxMinutes} 分钟`;
+      }
       if (winBox && d.window_from && d.window_to) {
         winBox.textContent = `${d.window_from} 至 ${d.window_to}`;
       }
       state.lateOffsetRecords = Array.isArray(d.records) ? d.records : [];
       renderLateOffsetRecords();
     } catch (err) {
-      if (state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === String(orderRow.exchange_id)) {
+      if (isCurrentReq()) {
         syncLateOffsetActionDisabled();
         if (errBox) errBox.textContent = String(err?.message || err || '网络异常，请稍后重试');
         if (list) list.innerHTML = '';
       }
     } finally {
-      if (refreshBtn) refreshBtn.disabled = Boolean(state.lateOffsetBusy);
+      if (isCurrentReq() && refreshBtn) {
+        refreshBtn.disabled = Boolean(state.lateOffsetBusy);
+      }
     }
   }
 
@@ -1703,7 +1738,7 @@
     state.lateOffsetRecords = [];
     state.lateOffsetSelected = null;
     state.lateOffsetBusy = false;
-    state.lateOffsetUnresolved = false;
+    state.lateOffsetUnresolved = lateOffsetUnresolvedIds.has(String(row.exchange_id));
     syncLateOffsetActionDisabled();
 
     const titleBox = document.getElementById('lateOffsetTitle');
@@ -1729,6 +1764,7 @@
     const order = state.lateOffsetOrder;
     const selected = state.lateOffsetSelected;
     if (!order?.exchange_id || !selected || state.lateOffsetBusy || state.lateOffsetUnresolved) return;
+    lateOffsetLoadSeq += 1;
     const submittedExchangeId = String(order.exchange_id);
     const isSameOrder = () => Boolean(state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === submittedExchangeId);
     const errBox = document.getElementById('lateOffsetErr');
@@ -1748,24 +1784,30 @@
       if (!resp?.data?.ok) {
         const errCode = resp?.data?.error || '';
         const msg = resp?.data?.message || errCode || '抵扣失败，请稍后重试';
+        const isUnresolved = isUnresolvedLateOffsetCode(errCode);
+        if (isUnresolved) {
+          setOrderLateOffsetUnresolved(submittedExchangeId, true);
+        } else if (errCode === 'order_already_fulfilled' || errCode === 'order_not_found') {
+          setOrderLateOffsetUnresolved(submittedExchangeId, false);
+        }
         if (isSameOrder()) {
           if (errBox) errBox.textContent = msg;
-          state.lateOffsetUnresolved = isUnresolvedLateOffsetCode(errCode);
           state.lateOffsetBusy = false;
           syncLateOffsetActionDisabled();
           renderLateOffsetRecords();
         }
         return;
       }
+      setOrderLateOffsetUnresolved(submittedExchangeId, false);
       if (isSameOrder()) {
         closeLateOffsetModal({ force: true });
       }
       showNotice(`抵扣成功，${selected.work_date} 考勤已改为正常`, 'success');
       await loadOrders();
     } catch (err) {
+      setOrderLateOffsetUnresolved(submittedExchangeId, true);
       if (isSameOrder()) {
         if (errBox) errBox.textContent = String(err?.message || err || '网络异常，请重试');
-        state.lateOffsetUnresolved = true;
         state.lateOffsetBusy = false;
         syncLateOffsetActionDisabled();
         renderLateOffsetRecords();

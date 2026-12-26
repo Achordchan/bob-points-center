@@ -121,11 +121,10 @@ test('拍卖表纳入全量备份，但不作为旧备份覆盖完整性的必�
   const fullTablesBlock = backupRoutesSource.match(/const FULL_TABLES = \[[\s\S]*?\n  \];/)?.[0] || '';
   assert.match(fullTablesBlock, /'auction_activities'/);
   assert.match(fullTablesBlock, /'auction_bids'/);
-  // overwrite 完整性校验把拍卖表视为可选，避免拒绝早于该功能的旧全量备份
-  // （后引入的 external_accounts 同理，也在这个可选集合里）
+  // overwrite 完整性校验把拍卖表、外部账号表与迟到券抵扣表视为可选，避免拒绝早于对应功能的旧全量备份
   assert.match(
     backupRoutesSource,
-    /optionalFullTables = new Set\(\['auction_activities', 'auction_bids', 'external_accounts'\]\)/,
+    /optionalFullTables = new Set\(\['auction_activities', 'auction_bids', 'external_accounts', 'attendance_late_offsets'\]\)/,
   );
   assert.match(
     backupRoutesSource,
