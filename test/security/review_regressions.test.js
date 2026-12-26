@@ -12,6 +12,8 @@ const mallRoutesPath = fileURLToPath(new URL('../../src/routes/mall.js', import.
 const mallRoutesSource = readFileSync(mallRoutesPath, 'utf8');
 const mallAssetPath = fileURLToPath(new URL('../../src/pages/assets/mall.js', import.meta.url));
 const mallAssetSource = readFileSync(mallAssetPath, 'utf8');
+const mallCssPath = fileURLToPath(new URL('../../src/pages/assets/mall.css', import.meta.url));
+const mallCssSource = readFileSync(mallCssPath, 'utf8');
 const syncScriptPath = fileURLToPath(new URL('../../scripts/sync-prod-to-local.sh', import.meta.url));
 const syncScriptSource = readFileSync(syncScriptPath, 'utf8');
 const contentOpsPath = fileURLToPath(new URL('../../src/admin-app/src/pages/ContentOps.jsx', import.meta.url));
@@ -203,4 +205,24 @@ test('我的挂单查询返回 seller_note 供编辑表单回填', () => {
 
   assert.match(mineRoute, /l\.price, l\.seller_note, l\.status/);
   assert.match(mallRoutesSource, /seller_note: row\?\.seller_note \? String\(row\.seller_note\) : ''/);
+});
+
+test('移动端弹窗跟随 visualViewport 避让输入法，转账焦点同步切换防遮挡', () => {
+  assert.match(mallCssSource, /top:\s*var\(--modal-vv-top,\s*0px\)/);
+  assert.match(mallCssSource, /height:\s*var\(--modal-vv-height,\s*100%\)/);
+  assert.match(mallCssSource, /max-height:\s*min\(88vh,\s*calc\(100% - 12px\)\)/);
+  assert.match(mallCssSource, /html\.modalKeyboardOpen \.modalBox/);
+  assert.match(mallCssSource, /\.transferStepSearch #transferKeyword\s*\{[\s\S]*?font-size:\s*16px;/);
+
+  assert.match(mallAssetSource, /window\.visualViewport\.addEventListener\('resize', onModalViewportChange\)/);
+  assert.match(mallAssetSource, /window\.visualViewport\.addEventListener\('scroll', onModalViewportChange\)/);
+  assert.match(mallAssetSource, /window\.visualViewport\.removeEventListener\('resize', onModalViewportChange\)/);
+  assert.match(mallAssetSource, /root\.style\.setProperty\('--modal-vv-top'/);
+  assert.match(mallAssetSource, /root\.style\.setProperty\('--modal-vv-height'/);
+  assert.match(mallAssetSource, /root\.classList\.toggle\('modalKeyboardOpen', keyboardOpen\)/);
+  assert.match(mallAssetSource, /el\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(
+    mallAssetSource,
+    /if \(stepAmount\) stepAmount\.classList\.remove\('hidden'\);[\s\S]*?focusWithoutScroll\(amountBox\);\s*scheduleModalViewportSync\(true\);[\s\S]*?if \(stepSearch\) stepSearch\.classList\.add\('hidden'\);/,
+  );
 });
