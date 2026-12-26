@@ -217,6 +217,7 @@ function Products({ me }) {
   }, [keyword, limitFilter, rows, statusFilter, stockFilter]);
   const watchedProductId = Form.useWatch('product_id', form);
   const watchedLimit = Form.useWatch('limit_per_user', form);
+  const watchedLateOffset = Form.useWatch('late_offset_enabled', form);
   const savedEditing = rows.find((row) => String(row.product_id) === String(watchedProductId || editing?.product_id || ''));
   const savedLimit = Number(savedEditing?.limit_per_user || 0);
   const currentLimit = Number(watchedLimit || 0);
@@ -236,6 +237,8 @@ function Products({ me }) {
       limit_per_user: row.limit_per_user ?? 0,
       status: row.status || 'on',
       cdk_enabled: Number(row.cdk_enabled) === 1,
+      late_offset_enabled: Number(row.late_offset_enabled) === 1,
+      late_offset_max_minutes: row.late_offset_max_minutes ?? 10,
       publish_to_group: false,
       sort: row.sort ?? null,
       image_url: row.image_url || '',
@@ -243,7 +246,16 @@ function Products({ me }) {
     });
   };
   const save = async (values) => {
-    await api('/admin/mall/self/products', { method: 'POST', body: { ...values, cdk_enabled: values.cdk_enabled ? 1 : 0, publish_to_group: values.publish_to_group ? 1 : 0 } });
+    await api('/admin/mall/self/products', {
+      method: 'POST',
+      body: {
+        ...values,
+        cdk_enabled: values.cdk_enabled ? 1 : 0,
+        late_offset_enabled: values.late_offset_enabled ? 1 : 0,
+        late_offset_max_minutes: values.late_offset_enabled ? values.late_offset_max_minutes : null,
+        publish_to_group: values.publish_to_group ? 1 : 0,
+      },
+    });
     message.success('商品已保存'); setEditing(null); load();
   };
   const startLimitRound = () => {
@@ -264,7 +276,13 @@ function Products({ me }) {
         const data = await api('/admin/mall/self/products/limit-round', { method: 'POST', body: { product_id: savedEditing.product_id } });
         const nextRow = data.data || savedEditing;
         setEditing(nextRow);
-        form.setFieldsValue({ ...nextRow, cdk_enabled: Number(nextRow.cdk_enabled) === 1, stock: nextRow.stock ?? null });
+        form.setFieldsValue({
+          ...nextRow,
+          cdk_enabled: Number(nextRow.cdk_enabled) === 1,
+          late_offset_enabled: Number(nextRow.late_offset_enabled) === 1,
+          late_offset_max_minutes: nextRow.late_offset_max_minutes ?? 10,
+          stock: nextRow.stock ?? null,
+        });
         await load();
         message.success('已开启新一轮限购');
       },
@@ -326,7 +344,7 @@ function Products({ me }) {
       columns={[
       { title: '图片', dataIndex: 'image_url', width: 86, render: (url) => url ? <Image src={url} width={44} height={44} style={{ objectFit: 'cover', borderRadius: 8 }} /> : '-' },
       { title: '商品ID', dataIndex: 'product_id', ellipsis: true },
-      { title: '名称', dataIndex: 'product_name' },
+      { title: '名称', dataIndex: 'product_name', render: (v, r) => <Space size={6} wrap><span>{v}</span>{Number(r.late_offset_enabled) === 1 && <Tag color="gold">迟到抵扣 ≤{Number(r.late_offset_max_minutes || 0)}分</Tag>}</Space> },
       { title: '金额', dataIndex: 'bob_amount', render: amountText },
       { title: '库存', render: (_, r) => r.stock ?? '不限' },
       { title: '限购', render: (_, r) => Number(r.limit_per_user) > 0 ? `每人 ${Number(r.limit_per_user)} · 第 ${Math.max(1, Number(r.limit_round || 1))} 轮` : '不限' },
@@ -357,6 +375,12 @@ function Products({ me }) {
         <div className="product-form-grid product-form-grid-actions">
           <Form.Item label="状态" name="status"><Select options={[{ value: 'on', label: '上架' }, { value: 'off', label: '下架' }]} /></Form.Item>
           <Form.Item label="启用 CDK" name="cdk_enabled" valuePropName="checked"><Switch /></Form.Item>
+          <Form.Item label="钉钉迟到自动抵扣" name="late_offset_enabled" valuePropName="checked"><Switch /></Form.Item>
+          {watchedLateOffset && (
+            <Form.Item label="最高抵扣分钟" name="late_offset_max_minutes" rules={[{ required: true, message: '请输入 1–240 分钟' }]}>
+              <InputNumber min={1} max={240} precision={0} style={{ width: '100%' }} addonAfter="分钟" />
+            </Form.Item>
+          )}
           <Form.Item label="保存后通知到群" name="publish_to_group" valuePropName="checked"><Switch /></Form.Item>
           <Form.Item label="排序" name="sort"><InputNumber precision={0} style={{ width: '100%' }} /></Form.Item>
         </div>

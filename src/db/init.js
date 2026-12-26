@@ -465,6 +465,36 @@ CREATE TABLE IF NOT EXISTS attendance_reward_records (
 CREATE INDEX IF NOT EXISTS idx_attendance_reward_records_work_date_status ON attendance_reward_records(work_date, status, userid);
 CREATE INDEX IF NOT EXISTS idx_attendance_reward_records_user_work_date ON attendance_reward_records(userid, work_date, check_time_ms DESC);
 
+-- 迟到券自动抵扣钉钉考勤记录（单券唯一 + 同卡点唯一，防重复核销与防刷早起打卡奖励）
+CREATE TABLE IF NOT EXISTS attendance_late_offsets (
+  id BIGSERIAL PRIMARY KEY,
+  exchange_id TEXT NOT NULL,
+  userid TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  product_name TEXT NOT NULL,
+  max_minutes INTEGER NOT NULL,
+  work_date TEXT NOT NULL,
+  punch_id TEXT NOT NULL,
+  plan_check_time TEXT NOT NULL,
+  original_check_time TEXT NOT NULL,
+  late_minutes INTEGER NOT NULL,
+  original_time_result TEXT NOT NULL DEFAULT 'Late',
+  dingtalk_approve_id TEXT NOT NULL,
+  dingtalk_request_id TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  error_message TEXT,
+  created_at BIGINT NOT NULL DEFAULT (${nowExpr}),
+  completed_at BIGINT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_late_offsets_exchange_active
+  ON attendance_late_offsets(exchange_id)
+  WHERE status IN ('pending', 'succeeded');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_late_offsets_user_punch_active
+  ON attendance_late_offsets(userid, work_date, punch_id)
+  WHERE status IN ('pending', 'succeeded');
+CREATE INDEX IF NOT EXISTS idx_late_offsets_user_date
+  ON attendance_late_offsets(userid, work_date, status);
+
 -- 对外活动外部账号：仅存密码凭据，业务数据仍走 users/accounts/ledger。
 CREATE TABLE IF NOT EXISTS external_accounts (
   id BIGSERIAL PRIMARY KEY,
@@ -801,6 +831,31 @@ export async function initDb(input) {
   await db.exec("ALTER TABLE external_accounts ADD COLUMN IF NOT EXISTS locked_until BIGINT");
   await db.exec("ALTER TABLE mall_products ADD COLUMN IF NOT EXISTS cdk_enabled INTEGER NOT NULL DEFAULT 0");
   await db.exec("ALTER TABLE mall_products ADD COLUMN IF NOT EXISTS limit_round INTEGER NOT NULL DEFAULT 1");
+  await db.exec("ALTER TABLE mall_products ADD COLUMN IF NOT EXISTS late_offset_enabled INTEGER NOT NULL DEFAULT 0");
+  await db.exec("ALTER TABLE mall_products ADD COLUMN IF NOT EXISTS late_offset_max_minutes INTEGER");
+  // 一次性初始化现有迟到券商品的抵扣档位，后续管理员可自由修改或关闭。
+  const lateBootstrapDone = await db.get(
+    'SELECT value FROM system_settings WHERE key = ? LIMIT 1',
+    ['late_offset_products_bootstrapped'],
+  );
+  if (!lateBootstrapDone?.value) {
+    const defaults = [
+      ['迟到券-Mini', 10],
+      ['迟到券-Plus', 20],
+      ['迟到券-Pro', 30],
+    ];
+    for (const [productName, maxMinutes] of defaults) {
+      await db.run(
+        `UPDATE mall_products
+            SET late_offset_enabled = 1, late_offset_max_minutes = ?
+          WHERE product_name = ? AND late_offset_enabled = 0 AND late_offset_max_minutes IS NULL`,
+        [maxMinutes, productName],
+      );
+    }
+    await db.exec(
+      "INSERT INTO system_settings(key, value, updated_at) VALUES('late_offset_products_bootstrapped', '1', unixepoch()) ON CONFLICT(key) DO NOTHING",
+    );
+  }
   await db.exec("ALTER TABLE mall_opening_schedule ADD COLUMN IF NOT EXISTS close_notify_for_close_at BIGINT");
   await db.exec("CREATE INDEX IF NOT EXISTS idx_mall_order_listings_status_created ON mall_order_listings(status, created_at DESC)");
   await db.exec("CREATE INDEX IF NOT EXISTS idx_mall_order_listings_seller_status ON mall_order_listings(seller_userid, status, created_at DESC)");

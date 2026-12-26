@@ -31,6 +31,11 @@ export function normalizeMallProductInput(body) {
 
   const status = normalizeStatus(body?.status);
   const cdkEnabled = normalizeFlag(body?.cdk_enabled);
+  const lateOffsetEnabled = normalizeFlag(body?.late_offset_enabled);
+  const lateMaxRaw = body?.late_offset_max_minutes;
+  const lateMaxParsed = lateMaxRaw === null || lateMaxRaw === undefined || String(lateMaxRaw).trim() === ''
+    ? null
+    : toInt(lateMaxRaw);
   const imageUrl = body?.image_url ? String(body.image_url).trim() : '';
   const remark = body?.remark ? String(body.remark).trim() : '';
 
@@ -49,6 +54,12 @@ export function normalizeMallProductInput(body) {
   if (limitPerUser === null || limitPerUser < 0) {
     throw new Error('limit_per_user must be >= 0');
   }
+  if (lateOffsetEnabled === 1 && (lateMaxParsed === null || lateMaxParsed < 1 || lateMaxParsed > 240)) {
+    throw new Error('late_offset_max_minutes must be 1..240 when late_offset_enabled');
+  }
+  if (lateOffsetEnabled === 0 && lateMaxParsed !== null && (lateMaxParsed < 1 || lateMaxParsed > 240)) {
+    throw new Error('invalid late_offset_max_minutes');
+  }
 
   return {
     product_id: productId,
@@ -57,6 +68,8 @@ export function normalizeMallProductInput(body) {
     stock,
     limit_per_user: limitPerUser,
     cdk_enabled: cdkEnabled,
+    late_offset_enabled: lateOffsetEnabled,
+    late_offset_max_minutes: lateOffsetEnabled === 1 ? lateMaxParsed : null,
     status,
     sort,
     image_url: imageUrl,

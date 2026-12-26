@@ -636,7 +636,7 @@ export function adminRouter() {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const rows = await db.all(
-        "SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, status, sort, image_url, remark, created_at, updated_at FROM mall_products ORDER BY (sort IS NULL), sort ASC, product_id COLLATE NOCASE",
+        "SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at FROM mall_products ORDER BY (sort IS NULL), sort ASC, product_id COLLATE NOCASE",
       );
       return res.json({ ok: true, count: (rows || []).length, data: rows || [] });
     } catch (err) {
@@ -661,13 +661,15 @@ export function adminRouter() {
       const isCreate = !exists?.id;
       if (exists?.id) {
         await db.run(
-          'UPDATE mall_products SET product_name = ?, bob_amount = ?, stock = ?, limit_per_user = ?, cdk_enabled = ?, status = ?, sort = ?, image_url = ?, remark = ?, updated_at = unixepoch() WHERE product_id = ?',
+          'UPDATE mall_products SET product_name = ?, bob_amount = ?, stock = ?, limit_per_user = ?, cdk_enabled = ?, late_offset_enabled = ?, late_offset_max_minutes = ?, status = ?, sort = ?, image_url = ?, remark = ?, updated_at = unixepoch() WHERE product_id = ?',
           [
             input.product_name,
             input.bob_amount,
             input.stock,
             input.limit_per_user,
             input.cdk_enabled,
+            input.late_offset_enabled,
+            input.late_offset_max_minutes,
             input.status,
             input.sort,
             input.image_url || null,
@@ -677,7 +679,7 @@ export function adminRouter() {
         );
       } else {
         await db.run(
-          'INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, cdk_enabled, status, sort, image_url, remark) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [
             input.product_id,
             input.product_name,
@@ -685,6 +687,8 @@ export function adminRouter() {
             input.stock,
             input.limit_per_user,
             input.cdk_enabled,
+            input.late_offset_enabled,
+            input.late_offset_max_minutes,
             input.status,
             input.sort,
             input.image_url || null,
@@ -694,7 +698,7 @@ export function adminRouter() {
       }
 
       const row = await db.get(
-        'SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, status, sort, image_url, remark, created_at, updated_at FROM mall_products WHERE product_id = ? LIMIT 1',
+        'SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at FROM mall_products WHERE product_id = ? LIMIT 1',
         [input.product_id],
       );
 

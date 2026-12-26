@@ -1043,8 +1043,9 @@
 
     setHidden('logoutRow', !external);
     setHidden('logoutHelp', !external);
-    setText('transferSearchHelp', external ? '搜索其他活动参与者，请点击选择' : '会列出匹配的同事，请点击选择');
-    setText('transferHeroHelp', external ? '转账支持活动参与者之间互转 BOB 币。' : '转账支持同事之间互转 BOB 币。');
+    const kwInput = document.getElementById('transferKeyword');
+    if (kwInput) kwInput.placeholder = external ? '输入姓名搜索活动参与者' : '输入姓名搜索同事';
+    setText('transferHeroHelp', '');
 
     // 大富翁榜按余额排名并展示姓名，外部活动账号不参与：隐藏该子页签，仅保留热门商品下单榜。
     setHidden('richTabWealth', external);
@@ -1315,7 +1316,7 @@
     resetCdkPreview();
     setCdkRedeemError('');
     state.cdkRedeemBusy = false;
-    setText('cdkRedeemSub', '输入兑换码后预览兑换商品');
+    setText('cdkRedeemSub', '');
     setCdkRedeemVisible(true);
     if (input) input.focus();
   }
@@ -1338,7 +1339,7 @@
     setHidden('cdkPreviewMediaWrap', !imageUrl);
     setHidden('cdkPreviewBox', false);
     setHidden('btnCdkRedeemConfirm', false);
-    setText('cdkRedeemSub', '确认商品信息后完成兑换');
+    setText('cdkRedeemSub', '');
   }
 
   function humanizeCdkError(message) {
@@ -1515,8 +1516,190 @@
       }
     }
     setHidden('btnOrderDetailCdkInfo', !(row?.cdk_info_available === true || Number(row?.cdk_info_available || 0) === 1));
+    const lo = row?.late_offset && typeof row.late_offset === 'object' ? row.late_offset : null;
+    const loWrap = document.getElementById('orderDetailLateOffsetWrap');
+    const loVal = document.getElementById('orderDetailLateOffset');
+    if (loWrap && loVal) {
+      if (lo?.work_date) {
+        const origT = String(lo.original_check_time || '').slice(11, 16) || '-';
+        const planT = String(lo.plan_check_time || '').slice(11, 16) || '-';
+        loVal.textContent = `${lo.work_date} · ${origT} → ${planT}（迟到 ${Number(lo.late_minutes || 0)} 分）`;
+        loWrap.classList.remove('hidden');
+      } else {
+        loVal.textContent = '-';
+        loWrap.classList.add('hidden');
+      }
+    }
 
     setOrderDetailVisible(true);
+  }
+
+  function setLateOffsetModalVisible(visible) {
+    const m = document.getElementById('lateOffsetModal');
+    if (!m) return;
+    m.classList.toggle('hidden', !visible);
+    updateModalScrollLock();
+  }
+
+  function closeLateOffsetModal() {
+    state.lateOffsetOrder = null;
+    state.lateOffsetRecords = [];
+    state.lateOffsetSelected = null;
+    state.lateOffsetBusy = false;
+    setLateOffsetModalVisible(false);
+  }
+
+  function formatWeekdayLabel(dateStr) {
+    const m = String(dateStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return String(dateStr || '');
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    return `${dateStr} ${names[d.getUTCDay()] || ''}`;
+  }
+
+  function renderLateOffsetRecords() {
+    const list = document.getElementById('lateOffsetList');
+    const actionWrap = document.getElementById('lateOffsetActionWrap');
+    const confirmBtn = document.getElementById('btnLateOffsetConfirm');
+    if (!list) return;
+    const rows = Array.isArray(state.lateOffsetRecords) ? state.lateOffsetRecords : [];
+    const maxMinutes = Number(state.lateOffsetOrder?.late_offset_max_minutes || 0);
+    if (!rows.length) {
+      list.innerHTML = '<div class="item muted">近期暂无可抵扣的迟到记录</div>';
+      if (actionWrap) actionWrap.classList.add('hidden');
+      return;
+    }
+    const selKey = state.lateOffsetSelected
+      ? `${state.lateOffsetSelected.work_date}:${state.lateOffsetSelected.punch_id}`
+      : '';
+    list.innerHTML = rows.map((r) => {
+      const key = `${r.work_date}:${r.punch_id}`;
+      const selected = selKey && key === selKey;
+      const disabled = !r.eligible || state.lateOffsetBusy;
+      const origT = String(r.user_check_time || '').slice(11, 16) || '-';
+      const planT = String(r.plan_check_time || '').slice(11, 16) || '-';
+      let badgeHtml = `<span class="lateOffsetBadge">迟到 ${Number(r.late_minutes || 0)} 分钟</span>`;
+      if (r.already_offset) {
+        badgeHtml = '<span class="lateOffsetBadge isDone">已抵扣</span>';
+      } else if (r.ineligible_reason === 'exceeds_limit') {
+        badgeHtml = `<span class="lateOffsetBadge isOver">超 ${maxMinutes} 分上限</span>`;
+      }
+      return (
+        `<button type="button" class="lateOffsetItem${selected ? ' isSelected' : ''}" ` +
+        `data-late-work-date="${escapeHtml(r.work_date)}" data-late-punch-id="${escapeHtml(r.punch_id)}"${disabled ? ' disabled' : ''}>` +
+        `<div class="lateOffsetItemMain">` +
+        `<div class="lateOffsetDate">${escapeHtml(formatWeekdayLabel(r.work_date))}</div>` +
+        `<div class="lateOffsetTimes">${escapeHtml(origT)} 打卡 → 修正为 ${escapeHtml(planT)}</div>` +
+        `</div>` +
+        badgeHtml +
+        `</button>`
+      );
+    }).join('');
+
+    if (actionWrap && confirmBtn) {
+      if (state.lateOffsetSelected) {
+        actionWrap.classList.remove('hidden');
+        confirmBtn.disabled = state.lateOffsetBusy;
+        confirmBtn.textContent = state.lateOffsetBusy
+          ? '正在同步钉钉考勤…'
+          : `确认抵扣 ${state.lateOffsetSelected.work_date}（迟到 ${Number(state.lateOffsetSelected.late_minutes || 0)} 分钟）`;
+      } else {
+        actionWrap.classList.add('hidden');
+      }
+    }
+  }
+
+  async function loadLateOffsetRecords(orderRow, { refresh = false } = {}) {
+    const list = document.getElementById('lateOffsetList');
+    const errBox = document.getElementById('lateOffsetErr');
+    const winBox = document.getElementById('lateOffsetWindowText');
+    const refreshBtn = document.getElementById('btnLateOffsetRefresh');
+    if (errBox) errBox.textContent = '';
+    if (list) list.innerHTML = '<div class="listLoading">正在查询近期迟到记录…</div>';
+    if (refreshBtn) refreshBtn.disabled = true;
+    state.lateOffsetSelected = null;
+    const actionWrap = document.getElementById('lateOffsetActionWrap');
+    if (actionWrap) actionWrap.classList.add('hidden');
+
+    try {
+      const qs = refresh ? '?refresh=1' : '';
+      const resp = await safeFetchJson(`/mall/orders/${encodeURIComponent(orderRow.exchange_id)}/late-records${qs}`);
+      if (!state.lateOffsetOrder || String(state.lateOffsetOrder.exchange_id) !== String(orderRow.exchange_id)) return;
+      if (!resp?.data?.ok) {
+        const msg = resp?.data?.message || resp?.data?.error || '查询钉钉考勤失败，请稍后重试或使用核销二维码';
+        if (errBox) errBox.textContent = msg;
+        if (list) list.innerHTML = '';
+        return;
+      }
+      const d = resp.data.data || {};
+      if (winBox && d.window_from && d.window_to) {
+        winBox.textContent = `${d.window_from} 至 ${d.window_to}`;
+      }
+      state.lateOffsetRecords = Array.isArray(d.records) ? d.records : [];
+      renderLateOffsetRecords();
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  function openLateOffsetModal(row) {
+    if (!row?.exchange_id) return;
+    state.lateOffsetOrder = row;
+    state.lateOffsetRecords = [];
+    state.lateOffsetSelected = null;
+    state.lateOffsetBusy = false;
+
+    const titleBox = document.getElementById('lateOffsetTitle');
+    const pillBox = document.getElementById('lateOffsetLimitPill');
+    const winBox = document.getElementById('lateOffsetWindowText');
+    if (titleBox) titleBox.textContent = row.product_name ? String(row.product_name) : '迟到抵扣';
+    if (pillBox) {
+      const maxM = Number(row.late_offset_max_minutes || 0);
+      pillBox.textContent = maxM > 0 ? `≤ ${maxM} 分钟` : '';
+    }
+    if (winBox) winBox.textContent = '';
+
+    const canMarket = String(row.redeem_source || '') !== 'auction';
+    const canRefund = row.redeem_source !== 'cdk' && row.redeem_source !== 'auction';
+    setHidden('btnLateOffsetMarket', !canMarket);
+    setHidden('btnLateOffsetRefund', !canRefund);
+
+    setLateOffsetModalVisible(true);
+    loadLateOffsetRecords(row);
+  }
+
+  async function submitLateOffset() {
+    const order = state.lateOffsetOrder;
+    const selected = state.lateOffsetSelected;
+    if (!order?.exchange_id || !selected || state.lateOffsetBusy) return;
+    const errBox = document.getElementById('lateOffsetErr');
+    if (errBox) errBox.textContent = '';
+    state.lateOffsetBusy = true;
+    renderLateOffsetRecords();
+    try {
+      const resp = await safeFetchJson(`/mall/orders/${encodeURIComponent(order.exchange_id)}/late-offset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          work_date: selected.work_date,
+          punch_id: selected.punch_id,
+        }),
+      });
+      if (!resp?.data?.ok) {
+        const msg = resp?.data?.message || resp?.data?.error || '抵扣失败，请稍后重试';
+        if (errBox) errBox.textContent = msg;
+        state.lateOffsetBusy = false;
+        renderLateOffsetRecords();
+        return;
+      }
+      closeLateOffsetModal();
+      showNotice(`抵扣成功，${selected.work_date} 考勤已改为正常`, 'success');
+      await loadOrders();
+    } catch (err) {
+      if (errBox) errBox.textContent = String(err?.message || err || '网络异常，请重试');
+      state.lateOffsetBusy = false;
+      renderLateOffsetRecords();
+    }
   }
 
   function setOrderNoticeVisible(visible) {
@@ -1551,15 +1734,50 @@
     info: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M12 11v6" /><path d="M12 7.2v.1" /></svg>',
   };
 
-  // 轻提示：顶部胶囊，不遮罩、不锁滚动；错误和长文案停留更久
-  function showNotice(text, type = 'info') {
+  function setOrdersNewBadge(hasNew) {
+    const btn = document.querySelector('.navBtn[data-tab="orders"]');
+    if (btn) btn.classList.toggle('hasNewOrder', !!hasNew);
+  }
+
+  function jumpToPendingOrders() {
+    closeConfirmModal();
+    closeCartModal();
+    closeProductSearchModal();
+    state.ordersFilter = 'pending';
+    setOrdersNewBadge(false);
+    switchTab('orders');
+  }
+
+  // 轻提示：顶部胶囊，不遮罩、不锁滚动；错误和长文案停留更久，可选附带一个快捷操作按钮
+  function showNotice(text, type = 'info', options = {}) {
     const box = document.getElementById('orderNoticeText');
     const card = document.getElementById('orderNoticeCard');
     const icon = document.querySelector('#orderNoticeCard .noticeIcon');
+    const actionBtn = document.getElementById('orderNoticeAction');
     const noticeType = type === 'success' || type === 'error' ? type : 'info';
     const message = String(text || '').trim() || '提示';
+    const actionLabel = options?.actionLabel ? String(options.actionLabel).trim() : '';
+    const onAction = typeof options?.onAction === 'function' ? options.onAction : null;
     if (box) box.textContent = message;
     if (icon) icon.innerHTML = NOTICE_ICONS[noticeType];
+    if (actionBtn) {
+      if (actionLabel && onAction) {
+        actionBtn.textContent = actionLabel;
+        actionBtn.classList.remove('hidden');
+        actionBtn.onclick = () => {
+          if (state.noticeTimer) {
+            clearTimeout(state.noticeTimer);
+            state.noticeTimer = null;
+          }
+          setOrderNoticeVisible(false);
+          onAction();
+        };
+      } else {
+        actionBtn.textContent = '';
+        actionBtn.classList.add('hidden');
+        actionBtn.onclick = null;
+      }
+    }
     if (card) {
       card.classList.remove('noticeInfo', 'noticeSuccess', 'noticeError');
       card.classList.add(noticeType === 'success' ? 'noticeSuccess' : (noticeType === 'error' ? 'noticeError' : 'noticeInfo'));
@@ -1573,7 +1791,10 @@
       state.noticeTimer = null;
     }
     setOrderNoticeVisible(true);
-    const duration = (noticeType === 'error' ? 2600 : 1800) + Math.min(1600, Math.max(0, message.length - 14) * 60);
+    const baseDuration = actionLabel && onAction
+      ? 3600
+      : (noticeType === 'error' ? 2600 : 1800);
+    const duration = baseDuration + Math.min(1600, Math.max(0, message.length - 14) * 60);
     state.noticeTimer = setTimeout(() => {
       setOrderNoticeVisible(false);
     }, duration);
@@ -2427,7 +2648,10 @@
         `</button>` +
         `</div>` +
         `<div class="charityProjectCardBody">` +
+        `<div class="charityProjectTitleRow">` +
         `<div class="charityProjectChipTitle">${escapeHtml(String(row?.project_name || row?.project_id || '公益项目'))}</div>` +
+        (badge ? `<span class="charityInlineGoalSeal">${CHARITY_SEAL_ICON}<span>${escapeHtml(badge)}</span></span>` : '') +
+        `</div>` +
         `<div class="charityProjectCardSummary">${escapeHtml(summary || '点击查看项目详情、规则与助力榜单')}</div>` +
         `<div class="charityCardProgress" aria-hidden="true"><i style="width:${percent}%"></i></div>` +
         `<div class="charityProjectChipMeta"><span class="charityCardAmount"><b>${total}</b> / ${target} BOB 币</span></div>` +
@@ -3235,11 +3459,13 @@
       renderCartModal();
       const failed = Math.max(0, queue.length - bought.length);
       if (bought.length > 0) {
+        if (failed === 0) closeCartModal();
+        setOrdersNewBadge(true);
         showNotice(
-          `已下单 ${bought.length} 件${failed > 0 ? `，失败 ${failed} 件` : ''}，请到订单页查看并核销`,
+          `已下单 ${bought.length} 件${failed > 0 ? `，失败 ${failed} 件` : ''}`,
           failed > 0 ? 'error' : 'success',
+          { actionLabel: '查看订单', onAction: jumpToPendingOrders },
         );
-        switchTab('orders');
       } else {
         const firstError = errors.length ? `：${errors[0]}` : '';
         showNotice(`批量下单未成功${firstError}`, 'error');
@@ -3357,8 +3583,14 @@
 
   function renderOrdersStats(rows, visibleCount) {
     const box = document.getElementById('ordersStat');
-    if (!box) return;
+    const guide = document.getElementById('ordersGuide');
     const total = (rows || []).length;
+    if (guide) guide.classList.toggle('hidden', total === 0);
+    if (!box) return;
+    if (total === 0) {
+      box.textContent = '共 0 单';
+      return;
+    }
     let pending = 0;
     let fulfilled = 0;
     for (const x of rows || []) {
@@ -3367,6 +3599,16 @@
       else fulfilled += 1;
     }
     box.textContent = `共 ${total} 单 · 未核销 ${pending} · 已核销 ${fulfilled} · 当前显示 ${visibleCount}`;
+  }
+
+  function syncMoreSubnavFade() {
+    const subnav = document.getElementById('moreSubnav');
+    if (!subnav) return;
+    const maxScroll = Math.max(0, subnav.scrollWidth - subnav.clientWidth);
+    const hasLeft = maxScroll > 4 && subnav.scrollLeft > 4;
+    const hasRight = maxScroll > 4 && subnav.scrollLeft < maxScroll - 4;
+    subnav.setAttribute('data-fade-left', hasLeft ? '1' : '0');
+    subnav.setAttribute('data-fade-right', hasRight ? '1' : '0');
   }
 
   function applyShopFilterUi() {
@@ -3387,6 +3629,7 @@
     setHidden('morePanelVersion', state.activeMoreTab !== 'version');
     setHidden('morePanelFeedback', state.activeMoreTab !== 'feedback');
     if (state.activeMoreTab === 'announcements') syncAnnouncementClamp();
+    requestAnimationFrame(syncMoreSubnavFade);
   }
 
   function switchMoreTab(name) {
@@ -3461,6 +3704,9 @@
 
     if (tab === 'balance') {
       refreshBalanceAndLedger();
+    }
+    if (tab === 'orders') {
+      setOrdersNewBadge(false);
     }
     if (tab === 'more') {
       if (legacySub === 'rich' || state.activeMoreTab === 'rich') {
@@ -3616,24 +3862,55 @@
       .join('');
   }
 
+  function syncTransferSubmitState() {
+    const amountBox = document.getElementById('transferAmount');
+    const balanceHint = document.getElementById('transferBalanceHint');
+    const btnConfirm = document.getElementById('btnTransferConfirm');
+    const balance = Number(state.me?.balance ?? NaN);
+    const hasBalance = Number.isFinite(balance);
+    const raw = amountBox ? String(amountBox.value || '').trim() : '';
+    const amount = raw ? Number(raw) : NaN;
+    const valid = Number.isFinite(amount) && Number.isInteger(amount) && amount > 0;
+    const exceeded = valid && hasBalance && amount > balance;
+    if (balanceHint) {
+      balanceHint.textContent = hasBalance
+        ? (exceeded ? `余额不足（可用 ${balance} BOB 币）` : `可用 ${balance} BOB 币`)
+        : '';
+      balanceHint.classList.toggle('isBad', exceeded);
+    }
+    if (btnConfirm) {
+      btnConfirm.disabled = !state.transferTarget?.userid || !valid || exceeded;
+    }
+  }
+
   function setTransferTarget(user) {
     state.transferTarget = user ? { ...user } : null;
     const targetBox = document.getElementById('transferTarget');
-    if (!targetBox) return;
-    if (!state.transferTarget) {
-      targetBox.textContent = '未选择';
-      return;
+    const stepSearch = document.getElementById('transferStepSearch');
+    const stepAmount = document.getElementById('transferStepAmount');
+    const amountBox = document.getElementById('transferAmount');
+    if (stepSearch) stepSearch.classList.toggle('hidden', !!state.transferTarget);
+    if (stepAmount) stepAmount.classList.toggle('hidden', !state.transferTarget);
+    if (targetBox) {
+      if (!state.transferTarget) {
+        targetBox.innerHTML = '';
+      } else {
+        const displayName =
+          state.transferTarget.display_name ||
+          state.transferTarget.name ||
+          state.transferTarget.userid ||
+          '用户';
+        targetBox.innerHTML =
+          `<div class="transferTargetLines">` +
+          `<div class="transferTargetName">${escapeHtml(displayName)}</div>` +
+          `<div class="transferTargetMeta">${escapeHtml(state.transferTarget.userid || '-')}</div>` +
+          `</div>`;
+      }
     }
-    const displayName =
-      state.transferTarget.display_name ||
-      state.transferTarget.name ||
-      state.transferTarget.userid ||
-      '用户';
-    targetBox.innerHTML =
-      `<div class="transferTargetLines">` +
-      `<div class="transferTargetName">收款人：${escapeHtml(displayName)}</div>` +
-      `<div class="transferTargetMeta">用户UserID：${escapeHtml(state.transferTarget.userid || '-')}</div>` +
-      `</div>`;
+    syncTransferSubmitState();
+    if (state.transferTarget && amountBox) {
+      requestAnimationFrame(() => amountBox.focus());
+    }
   }
 
   async function fetchTransferCandidates(keyword, seq) {
@@ -4124,13 +4401,21 @@
         const auctionPill = isAuction ? ' <span class="pill pillAuction">竞拍竞得</span>' : '';
         const title = name || pid || '-';
 
+        const isLateAuto = isPending && (x?.late_offset_enabled === true || Number(x?.late_offset_enabled || 0) === 1) && !isExternalUser();
         const clickableClass = isPending ? ' orderClickable' : '';
-        const dataAttr = isPending ? ` data-show-qr="${escapeHtml(exchangeId)}"` : ` data-order-detail="${escapeHtml(exchangeId)}"`;
+        const dataAttr = isLateAuto
+          ? ` data-late-offset="${escapeHtml(exchangeId)}"`
+          : (isPending ? ` data-show-qr="${escapeHtml(exchangeId)}"` : ` data-order-detail="${escapeHtml(exchangeId)}"`);
+        const qrCue = isLateAuto
+          ? '<span class="orderLateCue" aria-hidden="true" title="自动抵扣迟到"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>'
+          : (isPending
+            ? '<span class="orderQrCue" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3M14 20h6"/></svg></span>'
+            : '');
         return (
           `<div class="item${clickableClass}"${dataAttr}>` +
           `<div class="orderTop">` +
           `<div class="orderTitle">${pill}${auctionPill} <span style="margin-left:8px;">${escapeHtml(title)}</span></div>` +
-          `<div class="orderMeta mono">${escapeHtml(ts)}</div>` +
+          `<div class="orderRight"><div class="orderMeta mono">${escapeHtml(ts)}</div>${qrCue}</div>` +
           `</div>` +
           `</div>`
         );
@@ -4741,7 +5026,8 @@
       const safeImage = imageUrl ? escapeHtml(String(imageUrl)) : '';
       return '<div class="imgFallback"></div>' +
         (safeImage
-          ? `<img src="${safeImage}" alt="${safeName}" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />`
+          ? `<img class="coverBackdrop" src="${safeImage}" alt="" aria-hidden="true" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />` +
+            `<img class="coverImg" src="${safeImage}" alt="${safeName}" loading="lazy" referrerpolicy="no-referrer" onerror="this.classList.add('hidden')" />`
           : '');
     };
 
@@ -4760,7 +5046,6 @@
         '<div class="popularHeroBody">' +
         `<div class="popularName">${escapeHtml(name)}</div>` +
         `<div class="popularMeta">下单 ${count} 次 · 累计 ${amount} BOB</div>` +
-        '<div class="popularHint">点击卡片，去商城加购同款</div>' +
         '</div>' +
         '</div>';
     }
@@ -5438,8 +5723,11 @@
           marketListAvailable: true,
         });
       } else {
-        showNotice('下单成功，请到订单页查看并核销', 'success');
-        switchTab('orders');
+        setOrdersNewBadge(true);
+        showNotice('下单成功', 'success', {
+          actionLabel: '查看订单',
+          onAction: jumpToPendingOrders,
+        });
       }
     }
     if (!skipReload) {
@@ -5626,9 +5914,10 @@
           }
           if (!state.transferBound) {
             const keywordInput = document.getElementById('transferKeyword');
+            const amountInput = document.getElementById('transferAmount');
             const list = document.getElementById('transferList');
             const btnClose = document.getElementById('btnTransferClose');
-            const btnCancel = document.getElementById('btnTransferCancel');
+            const btnChange = document.getElementById('btnTransferChange');
             const btnConfirm = document.getElementById('btnTransferConfirm');
             if (keywordInput) {
               keywordInput.addEventListener('input', () => {
@@ -5637,16 +5926,19 @@
                   state.transferSearchTimer = null;
                 }
                 state.transferSearchTimer = setTimeout(() => {
-                  if (state.transferTarget) {
-                    const selectedName = state.transferTarget.display_name || state.transferTarget.name || '';
-                    if (String(keywordInput.value || '').trim() !== String(selectedName || '').trim()) {
-                      setTransferTarget(null);
-                    }
-                  }
                   state.transferSearchSeq += 1;
                   const seq = state.transferSearchSeq;
                   fetchTransferCandidates(keywordInput.value, seq);
                 }, 240);
+              });
+            }
+            if (amountInput) {
+              amountInput.addEventListener('input', () => syncTransferSubmitState());
+              amountInput.addEventListener('keydown', (evt) => {
+                if (evt.key === 'Enter' && btnConfirm && !btnConfirm.disabled) {
+                  evt.preventDefault();
+                  openTransferConfirm();
+                }
               });
             }
             if (list) {
@@ -5659,12 +5951,21 @@
                 if (!userid) return;
                 const finalName = displayName || name || userid || '用户';
                 setTransferTarget({ userid, name, display_name: finalName });
-                if (keywordInput) keywordInput.value = finalName;
                 setTransferListVisible(false);
               });
             }
+            if (btnChange) {
+              btnChange.onclick = () => {
+                setTransferTarget(null);
+                if (keywordInput) {
+                  keywordInput.value = '';
+                  requestAnimationFrame(() => keywordInput.focus());
+                }
+                renderTransferList([]);
+                setTransferListVisible(false);
+              };
+            }
             if (btnClose) btnClose.onclick = () => closeTransferModal();
-            if (btnCancel) btnCancel.onclick = () => closeTransferModal();
             if (btnConfirm) btnConfirm.onclick = () => openTransferConfirm();
             const btnFinalClose = document.getElementById('btnTransferFinalClose');
             const btnFinalCancel = document.getElementById('btnTransferFinalCancel');
@@ -5768,6 +6069,11 @@
               switchMoreTab(t);
             });
           });
+          const moreSubnavEl = document.getElementById('moreSubnav');
+          if (moreSubnavEl) {
+            moreSubnavEl.addEventListener('scroll', syncMoreSubnavFade, { passive: true });
+            window.addEventListener('resize', syncMoreSubnavFade);
+          }
 
           document.querySelectorAll('[data-rich-tab]').forEach((btn) => {
             btn.addEventListener('click', () => {
@@ -5896,7 +6202,7 @@
               if (state.cdkPreview && state.cdkPreview.cdk !== cdkInput.value) {
                 resetCdkPreview();
                 setCdkRedeemError('');
-                setText('cdkRedeemSub', '输入兑换码后预览兑换商品');
+                setText('cdkRedeemSub', '');
               }
             });
             cdkInput.addEventListener('keydown', (ev) => {
@@ -6196,8 +6502,74 @@
           document.getElementById('btnMarketListCancel')?.addEventListener('click', closeMarketListModal);
           document.getElementById('btnMarketListConfirm')?.addEventListener('click', handleMarketListConfirm);
 
+          // Late offset modal events
+          document.getElementById('btnLateOffsetClose')?.addEventListener('click', closeLateOffsetModal);
+          document.getElementById('lateOffsetModal')?.addEventListener('click', (ev) => {
+            if (ev?.target?.id === 'lateOffsetModal' && !state.lateOffsetBusy) closeLateOffsetModal();
+          });
+          document.getElementById('btnLateOffsetRefresh')?.addEventListener('click', () => {
+            if (state.lateOffsetOrder && !state.lateOffsetBusy) {
+              loadLateOffsetRecords(state.lateOffsetOrder, { refresh: true });
+            }
+          });
+          document.getElementById('lateOffsetList')?.addEventListener('click', (ev) => {
+            if (state.lateOffsetBusy) return;
+            const btn = ev?.target?.closest ? ev.target.closest('.lateOffsetItem') : null;
+            if (!btn || btn.disabled) return;
+            const wd = btn.getAttribute('data-late-work-date') || '';
+            const pid = btn.getAttribute('data-late-punch-id') || '';
+            const found = (state.lateOffsetRecords || []).find((r) => r.work_date === wd && r.punch_id === pid && r.eligible);
+            if (!found) return;
+            const same = state.lateOffsetSelected && state.lateOffsetSelected.work_date === wd && state.lateOffsetSelected.punch_id === pid;
+            state.lateOffsetSelected = same ? null : found;
+            renderLateOffsetRecords();
+          });
+          document.getElementById('btnLateOffsetConfirm')?.addEventListener('click', submitLateOffset);
+          document.getElementById('btnLateOffsetShowQr')?.addEventListener('click', () => {
+            const row = state.lateOffsetOrder;
+            if (!row) return;
+            closeLateOffsetModal();
+            if (!row.qr_image_url || !row.encoded) {
+              showNotice('二维码信息缺失，请刷新后再试', 'error');
+              return;
+            }
+            showQrModal({
+              exchangeId: row.exchange_id,
+              encoded: row.encoded,
+              qrImageUrl: row.qr_image_url,
+              hint: '请出示给核销人员扫码',
+              productTitle: row?.product_name ? String(row.product_name) : String(row?.product_id || ''),
+              amountText: row?.redeem_source === 'cdk' ? '' : (row?.bob_amount !== null && row?.bob_amount !== undefined ? `${row.bob_amount} BOB 币` : ''),
+              balanceText: '',
+              createdAt: row?.created_at ?? null,
+              cdkInfoAvailable: row?.cdk_info_available === true || Number(row?.cdk_info_available || 0) === 1,
+              marketListAvailable: String(row?.redeem_source || '') !== 'auction',
+              refundAvailable: row?.redeem_source !== 'cdk' && row?.redeem_source !== 'auction',
+            });
+          });
+          document.getElementById('btnLateOffsetMarket')?.addEventListener('click', () => {
+            const row = state.lateOffsetOrder;
+            if (!row) return;
+            closeLateOffsetModal();
+            listMarketOrder(row.exchange_id);
+          });
+          document.getElementById('btnLateOffsetRefund')?.addEventListener('click', () => {
+            closeLateOffsetModal();
+            showNotice('不退，哈哈哈', 'info');
+          });
+
           document.getElementById('orders').addEventListener('click', (ev) => {
             const target = ev?.target;
+
+            // 迟到券自动抵扣点击
+            const lateItem = target?.closest ? target.closest('[data-late-offset]') : null;
+            const lateExchangeId = lateItem?.getAttribute ? lateItem.getAttribute('data-late-offset') : '';
+            if (lateExchangeId) {
+              const row = (state.orders || []).find((o) => String(o?.exchange_id || '') === String(lateExchangeId));
+              if (!row) return;
+              openLateOffsetModal(row);
+              return;
+            }
 
             // 处理QR码点击（未核销订单）
             const qrItem = target?.closest ? target.closest('[data-show-qr]') : null;

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>BOB币发行与管理中心-Achord作品</title>
     <link rel="icon" type="image/png" href="/assets/favicon.png" />
     <link rel="stylesheet" href="/assets/base.css" />
@@ -124,7 +124,7 @@
               <button class="coinBtn ghost" id="btnWithdraw" disabled type="button">提现</button>
             </div>
             <div class="coinNote" id="coinNote">
-              <div class="help heroHelp" id="transferHeroHelp">转账支持用户之间互转 BOB 币。</div>
+              <div class="help heroHelp" id="transferHeroHelp"></div>
               <div class="coinToast" id="coinToast" role="status">余额已更新 · 刚刚</div>
             </div>
           </div>
@@ -205,88 +205,13 @@
               <button class="secondary hidden" id="btnCharityLoadMore" type="button">查看更多公益项目</button>
             </div>
           </div>
-    <div class="modal hidden" id="charityDetailModal">
-      <div class="modalBox charityDetailBox">
-        <div class="modalTop">
-          <div>
-            <div class="modalTitle">公益专题页</div>
-            
-          </div>
-          <button class="iconBtn" id="btnCharityDetailClose" type="button" aria-label="关闭">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M18 6L6 18" />
-              <path d="M6 6l12 12" />
-            </svg>
-          </button>
-        </div>
-
-        <div class="charityDetailScroll">
-            <div class="charityDetail" id="charityDetail">
-              <div class="charityHero">
-                <div class="charityHeroMediaWrap hidden" id="charityHeroMediaWrap">
-                  <img class="coverBackdrop" id="charityHeroBackdrop" alt="" aria-hidden="true" />
-                  <img class="coverImg" id="charityHeroImage" alt="公益项目封面" />
-                  <div class="charityGoalSeal hidden" id="charityHeroSeal"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span id="charityHeroSealText">已达标</span></div>
-                </div>
-                <div class="charityHeroBody">
-                  <div class="charityHeroTitle" id="charityHeroTitle">-</div>
-                  <div class="charityHeroSummary" id="charityHeroSummary">-</div>
-                  <div class="charityMetaGrid">
-                    <div class="charityMetaItem"><span>目标金额</span><strong id="charityTargetAmount">-</strong></div>
-                    <div class="charityMetaItem"><span>累计助力</span><strong id="charityTotalAmount">-</strong></div>
-                    <div class="charityMetaItem"><span>助力人数</span><strong id="charityDonorCount">-</strong></div>
-                    <div class="charityMetaItem"><span>助力次数</span><strong id="charityContributionCount">-</strong></div>
-                  </div>
-                  <div class="charityProgressBar"><div class="charityProgressValue" id="charityProgressValue"></div></div>
-                  <div class="charityProgressText" id="charityProgressText">-</div>
-                  <div class="charityGoalBanner hidden" id="charityGoalBanner"></div>
-                  <div class="charityStatusRow" id="charityStatusRow"></div>
-                  <div class="charityDonateBox">
-                    <div class="charityDonateTitle">选择助力金额</div>
-                    <div class="charityDonateControls">
-                      <select id="charityAmountSelect" class="charityAmountSelect" aria-label="选择助力金额"></select>
-                      <button class="buyBtn" id="btnCharityContribute" type="button">立即助力</button>
-                    </div>
-                  </div>
-                  <div class="error" id="charityContributeErr"></div>
-                </div>
-              </div>
-
-              <div class="richSubnav charitySubnav" id="charitySubnav">
-                <button class="segBtn" type="button" data-charity-tab="intro">项目介绍</button>
-                <button class="segBtn" type="button" data-charity-tab="leaderboard">总助力榜</button>
-                <button class="segBtn" type="button" data-charity-tab="recent">最近助力</button>
-              </div>
-
-              <div class="card glass richCard" id="charityPanelIntro">
-                <div class="sectionTitle">项目规则</div>
-                <div class="help">达到目标金额后，管理员会按项目安排执行并更新状态。</div>
-                <div class="charityRulesText" id="charityRulesText"></div>
-              </div>
-
-              <div class="card glass richCard hidden" id="charityPanelLeaderboard">
-                <div class="sectionTitle">总助力榜</div>
-                <div class="help">按累计捐助 BOB 币排序</div>
-                <div class="richBoardList" id="charityLeaderboardList"></div>
-              </div>
-
-              <div class="card glass richCard hidden" id="charityPanelRecent">
-                <div class="sectionTitle">最近助力</div>
-                <div class="help">展示最新助力动态</div>
-                <div class="richBoardList" id="charityRecentList"></div>
-              </div>
-            </div>
-        </div>
-      </div>
-    </div>
           <div class="mallOverlay hidden" id="mallOverlay">
             <div class="mallOverlayCard">
               <div class="mallOverlayTitle">商城未到下单时间</div>
               <div class="mallOverlaySub" id="mallNextOpenLabel">下一次开启时间</div>
               <div class="mallOverlayTime" id="mallNextOpenAt">-</div>
               <div class="mallOverlayCountdown" id="mallCountdown">--:--:--</div>
-              <div class="mallOverlayHint">请耐心等待商城开启</div>
-              <div class="mallOverlayCharity">等待期间，可以先给下面的公益项目助力。</div>
+              <div class="mallOverlayCharity">等待期间可先浏览下方公益项目</div>
             </div>
           </div>
           <div class="shopProductsWrap hidden" id="shopProductsWrap">
@@ -313,7 +238,7 @@
           </section>
 
           <section class="marketPanel card glass hidden" id="auctionPanelLive">
-            <div class="auctionIntro help">出价即冻结 BOB 币，被他人超出自动退回；竞得后在「订单」页领取。</div>
+            <div class="auctionIntro help">出价即冻结，被超出自动退回。</div>
             <div class="auctionList" id="auctionList"></div>
             <div class="error" id="auctionListErr"></div>
           </section>
@@ -322,7 +247,6 @@
             <div class="marketSellToolbar">
               <div class="marketSellIntro">
                 <div class="marketSellTitle">上架出售</div>
-                <div class="marketSellHint">选择持有商品并设定售价</div>
               </div>
               <button class="secondary marketPickButton" id="btnMarketPickSellable" type="button">选择商品上架</button>
             </div>
@@ -365,7 +289,6 @@
               <div class="ordersStat muted" id="ordersStat">共 0 单</div>
             </div>
           </div>
-          <div class="help ordersGuide">待核销订单点击后可随时打开二维码。已核销订单仅保留记录。</div>
           <div class="list" id="orders"></div>
           <div class="error" id="ordersErr"></div>
         </section>
@@ -373,7 +296,6 @@
         <section class="tab hidden" id="tabMore">
           <div class="card glass moreCard">
             <div class="sectionTitle">更多</div>
-            <div class="help">按模块查看信息，避免内容堆叠。</div>
             <div class="moreSubnav" id="moreSubnav">
               <button class="segBtn" type="button" data-more-tab="announcements">公告</button>
               <button class="segBtn" type="button" data-more-tab="faq">规则FAQ</button>
@@ -386,7 +308,6 @@
 
           <div class="card glass moreCard" id="morePanelAnnouncements">
             <div class="sectionTitle">公告中心</div>
-            <div class="help">最新通知会显示在这里。</div>
             <div class="list moreList" id="moreAnnouncements"></div>
             <div class="error" id="moreAnnouncementsErr"></div>
           </div>
@@ -395,7 +316,6 @@
             <div class="sectionHead richHead" style="margin-top:0;">
               <div>
                 <div class="sectionTitle">排行榜</div>
-                <div class="help">展示各种排行榜数据</div>
               </div>
             </div>
             <div class="richSubnav" id="richSubnav">
@@ -404,13 +324,11 @@
             </div>
             <div class="card glass richCard" id="richPanelWealth">
               <div class="sectionTitle">大富翁排行榜</div>
-              <div class="help">展示当前 BOB 币最多的用户（按余额排行）</div>
               <div class="richBoardList" id="richBoardList"></div>
               <div class="error" id="richBoardErr"></div>
             </div>
             <div class="card glass richCard hidden" id="richPanelProducts">
               <div class="sectionTitle">热门商品下单榜</div>
-              <div class="help">展示下单次数最多的商品排行</div>
               <div class="richBoardList" id="popularProductsList"></div>
               <div class="error" id="popularProductsErr"></div>
             </div>
@@ -418,7 +336,6 @@
 
           <div class="card glass moreCard hidden" id="morePanelFaq">
             <div class="sectionTitle">规则 FAQ</div>
-            <div class="help">常见问题与规则说明。</div>
             <div class="list moreList" id="moreFaq"></div>
             <div class="error" id="moreFaqErr"></div>
           </div>
@@ -427,7 +344,7 @@
             <div class="sectionTitle">我的数据</div>
             <div class="moreStats" id="moreStats"></div>
             <div class="error" id="moreStatsErr"></div>
-            <div class="help hidden" id="logoutHelp" style="margin-top:14px;">当前为外部活动账号，退出后需重新输入手机号和密码登录。</div>
+            <div class="help hidden" id="logoutHelp" style="margin-top:14px;">退出后需用手机号和密码重新登录。</div>
             <div class="row hidden" id="logoutRow" style="margin-top:8px;">
               <button class="secondary" id="btnLogout" type="button">退出登录</button>
             </div>
@@ -435,14 +352,12 @@
 
           <div class="card glass moreCard hidden" id="morePanelVersion">
             <div class="sectionTitle">版本信息</div>
-            <div class="help">当前系统更新说明。</div>
             <div class="moreVersion" id="moreVersion"></div>
             <div class="error" id="moreVersionErr"></div>
           </div>
 
           <div class="card glass moreCard hidden" id="morePanelFeedback">
             <div class="sectionTitle">反馈建议</div>
-            <div class="help">欢迎提交你的建议、问题或体验反馈。</div>
             <div class="moreFeedbackForm">
               <select id="moreFeedbackCategory" aria-label="反馈类型">
                 <option value="suggestion" selected>建议</option>
@@ -514,6 +429,42 @@
       <div class="noticeCard noticeInfo" id="orderNoticeCard">
         <div class="noticeIcon" aria-hidden="true"></div>
         <div class="noticeText" id="orderNoticeText">提示</div>
+        <button class="noticeAction hidden" id="orderNoticeAction" type="button"></button>
+      </div>
+    </div>
+
+    <div class="modal hidden" id="lateOffsetModal">
+      <div class="modalBox lateOffsetBox">
+        <div class="modalTop">
+          <div class="lateOffsetHead">
+            <div class="modalTitle" id="lateOffsetTitle">迟到抵扣</div>
+            <span class="pill pillOk" id="lateOffsetLimitPill"></span>
+          </div>
+          <button class="iconBtn" id="btnLateOffsetClose" type="button" aria-label="关闭">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6L6 18" />
+              <path d="M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="lateOffsetMetaRow">
+          <span class="muted" id="lateOffsetWindowText"></span>
+          <button class="lateOffsetRefreshBtn" id="btnLateOffsetRefresh" type="button">刷新</button>
+        </div>
+
+        <div class="lateOffsetList" id="lateOffsetList"></div>
+        <div class="error" id="lateOffsetErr"></div>
+
+        <div class="row modalActions hidden" id="lateOffsetActionWrap" style="margin-top: 14px;">
+          <button class="buyBtn" id="btnLateOffsetConfirm" type="button">确认抵扣</button>
+        </div>
+
+        <div class="lateOffsetAltRow" id="lateOffsetAltRow">
+          <button class="lateOffsetAltLink" id="btnLateOffsetShowQr" type="button">核销二维码</button>
+          <button class="lateOffsetAltLink hidden" id="btnLateOffsetMarket" type="button">上架市场</button>
+          <button class="lateOffsetAltLink isDanger hidden" id="btnLateOffsetRefund" type="button">申请退款</button>
+        </div>
       </div>
     </div>
 
@@ -522,7 +473,7 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">订单详情</div>
-            <div class="modalSub" id="orderDetailSub">订单信息</div>
+            <div class="modalSub" id="orderDetailSub"></div>
           </div>
           <button class="iconBtn" id="btnOrderDetailClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -552,10 +503,85 @@
             <div class="muted">状态</div>
             <div class="confirmValue" id="orderDetailStatus"><span class="pill pillBad">已核销</span></div>
           </div>
+          <div class="confirmLine hidden" id="orderDetailLateOffsetWrap">
+            <div class="muted">抵扣考勤</div>
+            <div class="confirmValue lateOffsetReceiptVal" id="orderDetailLateOffset">-</div>
+          </div>
         </div>
         <div class="row modalActions" style="margin-top: 12px;">
           <button class="secondary hidden" id="btnOrderDetailCdkInfo" type="button">兑换信息</button>
           <button class="secondary" id="btnOrderDetailClose2" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal hidden" id="charityDetailModal">
+      <div class="modalBox charityDetailBox">
+        <div class="modalTop">
+          <div>
+            <div class="modalTitle">公益专题页</div>
+          </div>
+          <button class="iconBtn" id="btnCharityDetailClose" type="button" aria-label="关闭">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6L6 18" />
+              <path d="M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="charityDetailScroll">
+          <div class="charityDetail" id="charityDetail">
+            <div class="charityHero">
+              <div class="charityHeroMediaWrap hidden" id="charityHeroMediaWrap">
+                <img class="coverBackdrop" id="charityHeroBackdrop" alt="" aria-hidden="true" />
+                <img class="coverImg" id="charityHeroImage" alt="公益项目封面" />
+                <div class="charityGoalSeal hidden" id="charityHeroSeal"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg><span id="charityHeroSealText">已达标</span></div>
+              </div>
+              <div class="charityHeroBody">
+                <div class="charityHeroTitle" id="charityHeroTitle">-</div>
+                <div class="charityHeroSummary" id="charityHeroSummary">-</div>
+                <div class="charityMetaGrid">
+                  <div class="charityMetaItem"><span>目标金额</span><strong id="charityTargetAmount">-</strong></div>
+                  <div class="charityMetaItem"><span>累计助力</span><strong id="charityTotalAmount">-</strong></div>
+                  <div class="charityMetaItem"><span>助力人数</span><strong id="charityDonorCount">-</strong></div>
+                  <div class="charityMetaItem"><span>助力次数</span><strong id="charityContributionCount">-</strong></div>
+                </div>
+                <div class="charityProgressBar"><div class="charityProgressValue" id="charityProgressValue"></div></div>
+                <div class="charityProgressText" id="charityProgressText">-</div>
+                <div class="charityGoalBanner hidden" id="charityGoalBanner"></div>
+                <div class="charityStatusRow" id="charityStatusRow"></div>
+                <div class="charityDonateBox">
+                  <div class="charityDonateTitle">选择助力金额</div>
+                  <div class="charityDonateControls">
+                    <select id="charityAmountSelect" class="charityAmountSelect" aria-label="选择助力金额"></select>
+                    <button class="buyBtn" id="btnCharityContribute" type="button">立即助力</button>
+                  </div>
+                </div>
+                <div class="error" id="charityContributeErr"></div>
+              </div>
+            </div>
+
+            <div class="richSubnav charitySubnav" id="charitySubnav">
+              <button class="segBtn" type="button" data-charity-tab="intro">项目介绍</button>
+              <button class="segBtn" type="button" data-charity-tab="leaderboard">总助力榜</button>
+              <button class="segBtn" type="button" data-charity-tab="recent">最近助力</button>
+            </div>
+
+            <div class="card glass richCard" id="charityPanelIntro">
+              <div class="sectionTitle">项目规则</div>
+              <div class="charityRulesText" id="charityRulesText"></div>
+            </div>
+
+            <div class="card glass richCard hidden" id="charityPanelLeaderboard">
+              <div class="sectionTitle">总助力榜</div>
+              <div class="richBoardList" id="charityLeaderboardList"></div>
+            </div>
+
+            <div class="card glass richCard hidden" id="charityPanelRecent">
+              <div class="sectionTitle">最近助力</div>
+              <div class="richBoardList" id="charityRecentList"></div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -565,7 +591,7 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">确认助力</div>
-            <div class="modalSub">助力后将立即扣减 BOB 币，不可撤销。</div>
+            <div class="modalSub">助力后不可撤销</div>
           </div>
           <button class="iconBtn" id="btnCharityConfirmClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -600,7 +626,7 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">兑换权益</div>
-            <div class="modalSub" id="cdkRedeemSub">输入兑换码后预览兑换商品</div>
+            <div class="modalSub" id="cdkRedeemSub"></div>
           </div>
           <button class="iconBtn" id="btnCdkRedeemClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -647,7 +673,6 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">兑换信息</div>
-            <div class="modalSub">查看当前订单的 CDK 兑换详情</div>
           </div>
           <button class="iconBtn" id="btnCdkInfoClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -698,7 +723,6 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">转账</div>
-            <div class="modalSub">选择收款人并确认转账数量</div>
           </div>
           <button class="iconBtn" id="btnTransferClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -708,30 +732,33 @@
           </button>
         </div>
 
-        <div class="transferSearch">
-          <label for="transferKeyword">收款人姓名</label>
-          <input id="transferKeyword" type="text" maxlength="40" placeholder="输入姓名搜索" />
-          <div class="help" id="transferSearchHelp">会列出匹配的其他用户，请点击选择</div>
+        <div class="transferStepSearch" id="transferStepSearch">
+          <div class="transferSearch">
+            <input id="transferKeyword" type="search" maxlength="40" autocomplete="off" placeholder="输入姓名搜索收款人" aria-label="搜索收款人" />
+          </div>
+          <div class="transferList" id="transferList"></div>
         </div>
 
-        <div class="transferList" id="transferList"></div>
-
-        <div class="confirmBody transferBody">
-          <div class="confirmLine">
-            <div class="muted">收款人</div>
-            <div class="confirmValue" id="transferTarget">未选择</div>
+        <div class="transferStepAmount hidden" id="transferStepAmount">
+          <div class="transferSelectedCard">
+            <div class="transferSelectedInfo" id="transferTarget"></div>
+            <button class="transferChangeBtn" id="btnTransferChange" type="button">更换</button>
           </div>
-          <div class="confirmLine">
-            <div class="muted">转账数量</div>
-            <div class="confirmValue">
-              <input id="transferAmount" type="number" min="1" step="1" placeholder="请输入数量" />
+
+          <div class="transferAmountWrap">
+            <div class="transferAmountHead">
+              <label for="transferAmount">转账数量</label>
+              <span class="transferBalanceHint" id="transferBalanceHint"></span>
+            </div>
+            <div class="transferAmountField">
+              <input id="transferAmount" type="number" inputmode="numeric" min="1" step="1" placeholder="输入正整数" />
+              <span class="transferAmountUnit">BOB 币</span>
             </div>
           </div>
-        </div>
 
-        <div class="row modalActions" style="margin-top: 12px;">
-          <button class="secondary" id="btnTransferCancel" type="button">取消</button>
-          <button class="buyBtn" id="btnTransferConfirm" type="button">继续</button>
+          <div class="row modalActions" style="margin-top: 16px;">
+            <button class="buyBtn" id="btnTransferConfirm" type="button" disabled>继续</button>
+          </div>
         </div>
       </div>
     </div>
@@ -741,7 +768,7 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">确认转账</div>
-            <div class="modalSub">转账执行后不可撤销，请确认信息</div>
+            <div class="modalSub">确认后立即生效，不可撤销</div>
           </div>
           <button class="iconBtn" id="btnTransferFinalClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -764,7 +791,6 @@
             <div class="muted">转账数量</div>
             <div class="confirmValue" id="transferConfirmAmount">-</div>
           </div>
-          <div class="help transferWarn">一旦确认转账将立即生效，无法恢复。</div>
         </div>
 
         <div class="row modalActions" style="margin-top: 12px;">
@@ -779,7 +805,7 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">确认下单</div>
-            <div class="modalSub">下单后立即扣币，核销二维码可在订单页查看（不可撤销）。</div>
+            <div class="modalSub">下单后立即扣币，不可撤销</div>
           </div>
           <button class="iconBtn" id="btnConfirmClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -821,7 +847,6 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">购物车</div>
-            <div class="modalSub">支持多商品一起下单，下单后请到订单页查看核销二维码。</div>
           </div>
           <button class="iconBtn" id="btnCartClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -853,7 +878,6 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">搜索商品</div>
-            <div class="modalSub">输入关键词查商品，点结果直接下单。</div>
           </div>
           <button class="iconBtn" id="btnProductSearchClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -920,7 +944,7 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">竞拍详情</div>
-            <div class="modalSub" id="auctionDetailSub">实时价格与倒计时</div>
+            <div class="modalSub" id="auctionDetailSub"></div>
           </div>
           <button class="iconBtn" id="btnAuctionDetailClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -945,7 +969,7 @@
         <div class="modalTop">
           <div>
             <div class="modalTitle">确认出价</div>
-            <div class="modalSub">出价后立即冻结对应 BOB 币，被他人超出时自动退回</div>
+            <div class="modalSub">出价即冻结，被超出自动退回</div>
           </div>
           <button class="iconBtn" id="btnAuctionBidClose" type="button" aria-label="关闭">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

@@ -49,6 +49,8 @@ function RedPackets({ me }) {
   const [history, setHistory] = useState([]);
   const [detail, setDetail] = useState(null);
   const [form] = Form.useForm();
+  const [lateOffsetForm] = Form.useForm();
+  const [savingLateOffset, setSavingLateOffset] = useState(false);
   const load = async () => { const statusResp = await api('/admin/red-packet/status'); setStatus(statusResp.data ? { ...statusResp.data, claimed_count: statusResp.claimed_count, server_time: statusResp.server_time } : null); setHistory((await api('/admin/red-packet/history')).data || []); };
   useEffect(() => { load().catch((e) => message.error(e.message)); }, []);
   const start = async (values) => { await api('/admin/red-packet/start', { method: 'POST', body: values }); message.success('红包活动已创建'); form.resetFields(); load(); };
@@ -134,6 +136,8 @@ function Auctions({ me }) {
   const [cancelReason, setCancelReason] = useState('');
   const [cancelBusy, setCancelBusy] = useState(false);
   const [form] = Form.useForm();
+  const [lateOffsetForm] = Form.useForm();
+  const [savingLateOffset, setSavingLateOffset] = useState(false);
 
   const load = async (nextStatus = statusFilter) => {
     setLoading(true);
@@ -402,6 +406,8 @@ function AttendanceRewards({ dingtalk, me }) {
   const { message, modal } = App.useApp();
   const canEdit = hasPermission(me, 'activities:edit');
   const [form] = Form.useForm();
+  const [lateOffsetForm] = Form.useForm();
+  const [savingLateOffset, setSavingLateOffset] = useState(false);
   const [departments, setDepartments] = useState([]);
   const [mode, setMode] = useState('all');
   const [days, setDays] = useState(7);
@@ -433,10 +439,27 @@ function AttendanceRewards({ dingtalk, me }) {
     setSummaryRows(data.data || []);
   };
 
+  const loadLateOffsetSettings = async () => {
+    const data = await api('/admin/settings/late-offset');
+    lateOffsetForm.setFieldsValue(data.data || { lookbackDays: 14, currentMonthOnly: true });
+    return data.data || {};
+  };
+
+  const saveLateOffset = async (values) => {
+    setSavingLateOffset(true);
+    try {
+      const result = await api('/admin/settings/late-offset', { method: 'POST', body: values });
+      lateOffsetForm.setFieldsValue(result.data || values);
+      message.success('迟到券抵扣窗口已保存');
+    } finally {
+      setSavingLateOffset(false);
+    }
+  };
+
   const loadAll = async () => {
     setLoading(true);
     try {
-      const settings = await loadSettings();
+      const [settings] = await Promise.all([loadSettings(), loadLateOffsetSettings()]);
       await Promise.all([loadDepartments(settings), loadStatus(days)]);
     } finally {
       setLoading(false);
@@ -535,6 +558,23 @@ function AttendanceRewards({ dingtalk, me }) {
       </Form>
     </Card>
 
+    <Card title="迟到券自动抵扣窗口" extra={canEdit ? <Button type="primary" loading={savingLateOffset} onClick={() => lateOffsetForm.submit()}>保存窗口</Button> : null} loading={loading}>
+      <Form form={lateOffsetForm} layout="vertical" onFinish={saveLateOffset}>
+        <Row gutter={[16, 8]} align="middle">
+          <Col xs={24} sm={12} lg={6}>
+            <Form.Item name="lookbackDays" label="可抵扣近期天数" rules={[{ required: true, message: '请输入 1–31 天' }]}>
+              <InputNumber min={1} max={31} precision={0} disabled={!canEdit} style={{ width: '100%' }} addonAfter="天" />
+            </Form.Item>
+          </Col>
+          <Col xs={24} sm={12} lg={6}>
+            <Form.Item name="currentMonthOnly" label="仅限当月考勤（防跨月封账）" valuePropName="checked">
+              <Switch disabled={!canEdit} />
+            </Form.Item>
+          </Col>
+        </Row>
+      </Form>
+    </Card>
+
     <Card title="今日摘要" extra={<Button onClick={() => loadStatus(days)}>刷新</Button>}>
       <Row gutter={[16, 16]}>
         <Col xs={12} md={5}><Statistic title="已奖励" value={Number(today?.rewarded_count || 0)} /></Col>
@@ -588,6 +628,8 @@ function Charity({ me }) {
   const [editing, setEditing] = useState(null);
   const [projectFilter, setProjectFilter] = useState('');
   const [form] = Form.useForm();
+  const [lateOffsetForm] = Form.useForm();
+  const [savingLateOffset, setSavingLateOffset] = useState(false);
   const loadProjects = async () => setProjects((await api('/admin/charity/projects')).data || []);
   const loadContribs = async () => { const resp = await api(`/admin/charity/contributions?${qs({ limit: 200, project_id: projectFilter })}`); setContribs(resp.data || []); setContribSummary(resp.summary || { total_bob_amount: 0, donor_count: 0, contribution_count: 0 }); };
   useEffect(() => { loadProjects().catch((e) => message.error(e.message)); }, []);

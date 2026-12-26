@@ -412,7 +412,7 @@ body:not(.onBalance) .coinBackdrop { display: none; }
   border: 1px solid var(--mx-line);
   border-radius: 20px;
   background: rgba(255, 253, 248,0.88);
-  box-shadow: var(--mx-shadow);
+  box-shadow: var(--shadow);
   padding: 24px;
   text-align: center;
 }
@@ -544,7 +544,7 @@ body:not(.onBalance) .coinBackdrop { display: none; }
 
 .announcementGateTitle {
   margin: 0;
-  color: #0f172a;
+  color: var(--ink);
   font-size: clamp(24px, 4.5vw, 32px);
   font-weight: 850;
   line-height: 1.2;
@@ -571,7 +571,7 @@ body:not(.onBalance) .coinBackdrop { display: none; }
   align-items: center;
   gap: 7px;
   min-height: 18px;
-  color: #64748b;
+  color: var(--ink-2);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
@@ -588,12 +588,12 @@ body:not(.onBalance) .coinBackdrop { display: none; }
   min-height: 0;
   overflow: auto;
   padding: 22px 22px 24px;
-  border: 1px solid rgba(181, 165, 138, 0.25);
+  border: 1px solid var(--line);
   border-left: 3px solid rgba(140, 100, 24, 0.38);
   border-radius: 16px;
-  background: linear-gradient(180deg, #f8faff, #f6f8fc);
+  background: linear-gradient(180deg, var(--bg), var(--card-2));
   box-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.9);
-  color: #1e293b;
+  color: var(--ink);
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.85;
@@ -615,10 +615,10 @@ body:not(.onBalance) .coinBackdrop { display: none; }
   gap: 11px;
   margin: 2px 0;
   padding: 14px 15px;
-  border: 1px solid rgba(122, 84, 20, 0.13);
+  border: 1px solid var(--line);
   border-radius: 14px;
-  background: #f3f7ff;
-  color: #334155;
+  background: var(--bg);
+  color: var(--ink);
   font-size: 14px;
   font-weight: 650;
   line-height: 1.55;
@@ -628,13 +628,13 @@ body:not(.onBalance) .coinBackdrop { display: none; }
 
 .announcementGateConsent:hover {
   border-color: rgba(122, 84, 20, 0.3);
-  background: #eef5ff;
+  background: var(--card-2);
 }
 
 .announcementGateConsent:has(input:checked) {
-  border-color: rgba(122, 84, 20, 0.34);
-  background: #edf5ff;
-  box-shadow: 0 0 0 3px rgba(122, 84, 20, 0.07);
+  border-color: rgba(122, 84, 20, 0.36);
+  background: var(--card-2);
+  box-shadow: 0 0 0 3px rgba(122, 84, 20, 0.08);
 }
 
 .announcementGateConsent input {
@@ -686,9 +686,9 @@ body:not(.onBalance) .coinBackdrop { display: none; }
 }
 
 .announcementGateActions .buyBtn:disabled {
-  border-color: #dbe4f0;
-  background: #edf1f6;
-  color: #B5A58A;
+  border-color: var(--line);
+  background: var(--card-2);
+  color: #A3927A;
   opacity: 1;
   box-shadow: none;
 }
@@ -2943,8 +2943,6 @@ body:not(.onBalance) .coinBackdrop { display: none; }
 
 .buyBtn:active { transform: translateY(1px); }
 
-.buyBtn:hover { box-shadow: 0 16px 50px rgba(255, 211, 122,0.10); }
-
 .buyBtn:hover { box-shadow: 0 16px 50px rgba(58, 42, 18, 0.12); }
 
 .buyBtn:disabled {
@@ -3004,7 +3002,7 @@ body:not(.onBalance) .coinBackdrop { display: none; }
   align-items: center;
   justify-content: center;
   padding: 18px;
-  z-index: 80;
+  z-index: 100;
   overscroll-behavior: contain;
 }
 
@@ -3020,12 +3018,25 @@ body.modalOpenFixed {
   right: 0;
 }
 
+#charityDetailModal {
+  z-index: 110;
+}
+
 #qrModal,
-#confirmModal,
 #cartModal,
 #productSearchModal,
-#orderSuccessModal {
+#auctionDetailModal,
+#lateOffsetModal {
   z-index: 120;
+}
+
+/* 二级确认 / 详情弹窗盖在一级弹窗之上 */
+#confirmModal,
+#charityConfirmModal,
+#auctionBidModal,
+#cdkInfoModal,
+#transferConfirmModal {
+  z-index: 140;
 }
 
 /* 上架弹窗需要盖在 QR 弹窗上面（从 QR 弹窗内触发） */
@@ -3033,9 +3044,8 @@ body.modalOpenFixed {
   z-index: 150;
 }
 
-/* 确认下单弹窗要盖在搜索弹窗上面 */
-#confirmModal {
-  z-index: 140;
+#orderSuccessModal {
+  z-index: 160;
 }
 
 
@@ -3810,8 +3820,9 @@ body.modalOpenFixed {
 .charityHeroSummary a,
 .charityRulesText a,
 .charityExecutionNote a {
-  color: #1677ff;
-  text-decoration: none;
+  color: var(--brass-d);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .charityHeroSummary p,
@@ -4037,8 +4048,8 @@ body.modalOpenFixed {
 }
 
 .auctionTagScheduled {
-  background: rgba(140, 100, 24, 0.12);
-  color: #1a56c4;
+  background: var(--brass-soft);
+  color: var(--brass-d);
 }
 
 .auctionTagSettling,
@@ -4783,8 +4794,20 @@ textarea::placeholder { color: #A3927A; }
   box-shadow: inset 0 -2px 0 var(--brass);
 }
 
-/* 更多页胶囊：右侧渐隐，提示可以横滑 */
-.moreSubnav { padding-right: 32px; -webkit-mask-image: linear-gradient(90deg, #000 82%, transparent); mask-image: linear-gradient(90deg, #000 82%, transparent); }
+/* 更多页胶囊：按滚动位置动态显示左右渐隐，宽屏放得下时不加遮罩 */
+.moreSubnav { padding-right: 0; -webkit-mask-image: none; mask-image: none; }
+.moreSubnav[data-fade-right="1"]:not([data-fade-left="1"]) {
+  -webkit-mask-image: linear-gradient(90deg, #000 86%, transparent);
+  mask-image: linear-gradient(90deg, #000 86%, transparent);
+}
+.moreSubnav[data-fade-left="1"]:not([data-fade-right="1"]) {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 14%);
+  mask-image: linear-gradient(90deg, transparent, #000 14%);
+}
+.moreSubnav[data-fade-left="1"][data-fade-right="1"] {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
 
 /* 排行榜领奖台：金、银、铜 */
 .podiumItem { border: 0; box-shadow: none; background: var(--card-2); }
@@ -5100,3 +5123,533 @@ body.userBanned > :not(.bannedGate):not(script) { visibility: hidden; }
 
 /* 助力按钮外圈的旧光环会被容器裁掉半截，去掉 */
 #btnCharityContribute { box-shadow: none; }
+
+/* =====================================================================
+   布局与交互细节优化
+   ===================================================================== */
+
+/* ----- 1. 特化弹窗宽度恢复（不被 .modalBox { max-width: 520px } 覆盖） ----- */
+.modalBox.charityDetailBox { max-width: min(760px, calc(100vw - 32px)); }
+.modalBox.productSearchBox { max-width: 480px; }
+.modalBox.transferBox { max-width: min(460px, 92vw); }
+.modalBox.auctionDetailBox { max-width: 460px; }
+.modalBox.lateOffsetBox { max-width: 460px; }
+@media (max-width: 640px) {
+  .modalBox.charityDetailBox,
+  .modalBox.productSearchBox,
+  .modalBox.transferBox,
+  .modalBox.auctionDetailBox,
+  .modalBox.lateOffsetBox {
+    max-width: none;
+    width: 100%;
+  }
+}
+
+/* ----- 2. 公益专题页：上下排布消除左列空白，4 格数据不折行，子标签统一用下划线 ----- */
+.charityHero {
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+.charityHeroMediaWrap {
+  width: 100%;
+  aspect-ratio: auto;
+  height: 250px;
+}
+.charityHeroMediaWrap .charityGoalSeal {
+  top: auto;
+  bottom: 10px;
+  left: 10px;
+}
+.charityHeroTitle { font-size: 20px; font-weight: 700; color: var(--ink); }
+.charityHeroSummary,
+.charityRulesText { font-size: 14px; line-height: 1.75; color: var(--ink-2); }
+.charityMetaGrid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.charityMetaItem strong {
+  font-family: var(--digits);
+  font-size: 17px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.charitySubnav[data-active-charity-tab="intro"] [data-charity-tab="intro"],
+.charitySubnav[data-active-charity-tab="leaderboard"] [data-charity-tab="leaderboard"],
+.charitySubnav[data-active-charity-tab="recent"] [data-charity-tab="recent"] {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: none;
+}
+.charitySubnav[data-active-charity-tab="intro"] [data-charity-tab="intro"]::after,
+.charitySubnav[data-active-charity-tab="leaderboard"] [data-charity-tab="leaderboard"]::after,
+.charitySubnav[data-active-charity-tab="recent"] [data-charity-tab="recent"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--brass);
+}
+@media (max-width: 640px) {
+  .charityHeroMediaWrap { height: 200px; }
+  .charityMetaGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ----- 3. 下拉框：去掉冲突的自定义渐变箭头，保留单一原生指示器 + 窄屏不折行 ----- */
+.shopFilterLabel { white-space: nowrap; flex: none; }
+.shopFilterSelect,
+.charityAmountSelect {
+  -webkit-appearance: auto;
+  -moz-appearance: auto;
+  appearance: auto;
+  background-image: none !important;
+  background-color: var(--card);
+  border: 1px solid var(--line-2);
+  color: var(--ink);
+  font-weight: 600;
+}
+.shopFilterSelect {
+  height: auto;
+  min-height: 40px;
+  padding: 9px 12px;
+  line-height: 1.4;
+  min-width: 118px;
+}
+.charityAmountSelect {
+  flex: 1 1 0;
+  height: auto;
+  min-height: 44px;
+  padding: 10px 12px;
+  line-height: 1.4;
+  max-width: 260px;
+}
+@media (max-width: 480px) {
+  .charityAmountSelect { max-width: none; }
+}
+@media (max-width: 420px) {
+  .shopFilterLabel { display: none; }
+  .shopFilterSelect { min-width: 102px; padding: 9px 10px; }
+}
+
+/* ----- 4. 公益卡片：单项目横排不留空，角标不压海报顶部标题 ----- */
+.charityProjectCardMedia .charityGoalSeal {
+  top: auto;
+  bottom: 8px;
+  left: 8px;
+}
+.charityProjectTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.charityInlineGoalSeal {
+  display: none;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px 2px 6px;
+  border-radius: 999px;
+  background: rgba(46, 107, 62, 0.12);
+  color: var(--credit);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.charityInlineGoalSeal svg { flex: none; }
+
+.charityProjectGrid:has(> .charityProjectCard:only-child) {
+  grid-template-columns: 1fr;
+}
+.charityProjectGrid:has(> .charityProjectCard:only-child) .charityProjectCard {
+  display: grid;
+  grid-template-columns: minmax(128px, 180px) minmax(0, 1fr);
+  align-items: stretch;
+}
+.charityProjectGrid:has(> .charityProjectCard:only-child) .charityProjectCardMedia {
+  aspect-ratio: auto;
+  min-height: 152px;
+}
+.charityProjectGrid:has(> .charityProjectCard:only-child) .charityProjectCardMedia .charityGoalSeal {
+  display: none;
+}
+.charityProjectGrid:has(> .charityProjectCard:only-child) .charityInlineGoalSeal {
+  display: inline-flex;
+}
+.charityProjectGrid:has(> .charityProjectCard:only-child) .charityProjectCardBody {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 14px 16px;
+}
+@media (max-width: 420px) {
+  .charityProjectGrid:has(> .charityProjectCard:only-child) .charityProjectCard {
+    grid-template-columns: 116px minmax(0, 1fr);
+  }
+  .charityProjectGrid:has(> .charityProjectCard:only-child) .charityProjectCardMedia {
+    min-height: 136px;
+  }
+  .charityProjectGrid:has(> .charityProjectCard:only-child) .charityProjectCardBody {
+    padding: 12px;
+  }
+}
+
+/* ----- 5. 封面完整显示统一 + 榜单层级校正 ----- */
+.productMedia { aspect-ratio: 4 / 3; }
+.soldOutCardOverlay { margin-top: 37.5%; }
+.productImgBackdrop,
+.charityProjectCardMedia img.coverBackdrop,
+.charityHeroMediaWrap img.coverBackdrop,
+.popularHeroImage img.coverBackdrop,
+.popularMiniImage img.coverBackdrop,
+.popularRowImage img.coverBackdrop {
+  position: absolute;
+  inset: -12%;
+  width: 124%;
+  height: 124%;
+  object-fit: cover;
+  filter: blur(20px) saturate(1.05);
+  opacity: .34;
+  pointer-events: none;
+}
+.popularHeroImage,
+.popularMiniImage,
+.popularRowImage,
+.psRowMedia,
+#tabMarket .marketItemMedia,
+.auctionItemMedia {
+  background: var(--card-2);
+}
+.popularHeroImage img.coverImg,
+.popularMiniImage img.coverImg,
+.popularRowImage img.coverImg,
+.psRowImg,
+#tabMarket .marketItemImage,
+.auctionItemMedia img {
+  object-fit: contain;
+}
+.popularHero {
+  grid-template-columns: 132px minmax(0, 1fr);
+  padding: 16px;
+  border-color: rgba(184, 134, 43, 0.36);
+}
+.popularHeroImage { width: 132px; height: 98px; }
+.popularMiniImage { aspect-ratio: 16 / 9; max-height: 136px; }
+.popularMiniName { min-height: 0; }
+@media (max-width: 420px) {
+  .popularHero { grid-template-columns: 96px minmax(0, 1fr); padding: 12px; }
+  .popularHeroImage { width: 96px; height: 74px; }
+  .popularMiniImage { max-height: 148px; }
+}
+
+/* ----- 6. 触控热区扩展（>= 40px 可点击区域） ----- */
+.iconBtn.topRefresh,
+.coinChip,
+.ordersFilter [data-orders-filter],
+.cartQtyBtn {
+  position: relative;
+}
+.iconBtn.topRefresh::after { content: ""; position: absolute; inset: -6px; }
+.coinChip { height: 36px; border-radius: 18px; }
+.coinChip::after { content: ""; position: absolute; inset: -4px 0; }
+.charityProjectDetailHint { width: 34px; height: 34px; min-width: 34px; }
+.charityProjectDetailHint::after { content: ""; position: absolute; inset: -5px; }
+.ordersToolsFilters { gap: 8px 10px; }
+.ordersFilter [data-orders-filter] { min-height: 38px; padding: 8px 12px; }
+.ordersFilter [data-orders-filter]::after { content: ""; position: absolute; inset: -3px 0; }
+.ordersTimeFilter { gap: 12px; }
+.ordersTimeFilter [data-orders-time-filter] {
+  min-height: 38px;
+  padding: 8px 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+@media (max-width: 380px) {
+  .ordersTimeFilter { gap: 10px; }
+  .ordersFilter [data-orders-filter] { padding: 8px 10px; }
+}
+.moreSubnav .segBtn { min-height: 40px; padding: 8px 14px; }
+.moreItemToggle { min-height: 36px; padding: 8px 6px 8px 0; }
+.cartQtyBtn { width: 32px; height: 32px; }
+.cartQtyBtn::after { content: ""; position: absolute; inset: -6px; }
+
+/* ----- 7. 移动端局部对齐 ----- */
+@media (max-width: 520px) {
+  .auctionMineStatHelp {
+    margin-left: 0;
+    flex-basis: 100%;
+  }
+}
+
+/* ----- 8. 下单后轻提示快捷操作 + 订单新红点 ----- */
+.noticeCard {
+  pointer-events: auto;
+}
+.noticeAction {
+  flex: none;
+  margin: 0 -4px 0 4px;
+  padding: 5px 10px;
+  min-height: 30px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(251, 240, 210, 0.16);
+  color: var(--brass-l);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .16s ease, transform .12s ease;
+}
+.noticeAction:hover { background: rgba(251, 240, 210, 0.26); }
+.noticeAction:active { transform: scale(.95); }
+.noticeAction.hidden { display: none; }
+
+.navBtn .navIc { position: relative; }
+.navBtn.hasNewOrder .navIc::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #D9483B;
+  box-shadow: 0 0 0 2px var(--card);
+}
+
+/* ----- 9. 转账弹窗渐进式披露 + 订单卡片二维码视觉提示 ----- */
+.transferStepSearch .transferSearch { margin-top: 14px; }
+.transferStepSearch #transferKeyword {
+  height: 44px;
+  padding: 0 16px;
+  border-radius: 999px;
+  font-size: 15px;
+}
+.transferStepAmount {
+  margin-top: 14px;
+  display: grid;
+  gap: 16px;
+  animation: transferStepIn .2s ease;
+}
+@keyframes transferStepIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .transferStepAmount { animation: none; }
+}
+.transferSelectedCard {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--r-m);
+  background: var(--card-2);
+}
+.transferSelectedInfo { min-width: 0; flex: 1 1 auto; }
+.transferSelectedInfo .transferTargetName { font-size: 16px; font-weight: 700; color: var(--ink); }
+.transferSelectedInfo .transferTargetMeta { font-size: 12px; color: var(--ink-2); }
+.transferChangeBtn {
+  flex: none;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.transferChangeBtn:active { transform: scale(.96); }
+
+.transferAmountHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.transferAmountHead label {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.transferBalanceHint {
+  font-size: 12px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.transferBalanceHint.isBad { color: var(--debit); font-weight: 600; }
+.transferAmountField {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.transferAmountField input {
+  height: 48px;
+  padding: 0 72px 0 16px;
+  border-radius: var(--r-m);
+  font-family: var(--digits);
+  font-size: 22px;
+  font-weight: 500;
+}
+.transferAmountUnit {
+  position: absolute;
+  right: 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  pointer-events: none;
+}
+
+.modalSub:empty { display: none; }
+.orderRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+.orderQrCue,
+.orderLateCue {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--card-2);
+  color: var(--brass-d);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.orderLateCue {
+  background: var(--brass-soft);
+  color: var(--brass-d);
+}
+
+/* ----- 10. 迟到券自动抵扣弹窗 ----- */
+.lateOffsetHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lateOffsetHead .pill:empty { display: none; }
+.lateOffsetMetaRow {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.lateOffsetRefreshBtn {
+  height: auto;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--brass-d);
+  font-size: 13px;
+  font-weight: 600;
+}
+.lateOffsetRefreshBtn:disabled { opacity: .45; }
+.lateOffsetList {
+  margin-top: 10px;
+  display: grid;
+  gap: 8px;
+  max-height: min(46vh, 360px);
+  overflow-y: auto;
+}
+.lateOffsetItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1.5px solid var(--line);
+  border-radius: var(--r-m);
+  background: var(--card);
+  text-align: left;
+  width: 100%;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+.lateOffsetItem:hover:not(:disabled) { background: var(--bg); }
+.lateOffsetItem.isSelected {
+  border-color: var(--brass);
+  background: rgba(233, 196, 106, 0.14);
+  box-shadow: 0 0 0 3px rgba(184, 134, 43, 0.12);
+}
+.lateOffsetItem:disabled {
+  opacity: .56;
+  cursor: not-allowed;
+  background: var(--bg);
+}
+.lateOffsetItemMain { min-width: 0; flex: 1 1 auto; }
+.lateOffsetDate {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.lateOffsetTimes {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.lateOffsetBadge {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: rgba(162, 59, 42, 0.10);
+  color: var(--debit);
+}
+.lateOffsetBadge.isDone {
+  background: rgba(46, 107, 62, 0.12);
+  color: var(--credit);
+}
+.lateOffsetBadge.isOver {
+  background: var(--card-2);
+  color: var(--ink-2);
+}
+.lateOffsetAltRow {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.lateOffsetAltLink {
+  height: auto;
+  min-height: 36px;
+  padding: 6px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lateOffsetAltLink:hover { color: var(--ink); }
+.lateOffsetAltLink.isDanger { color: var(--debit); }
+.lateOffsetAltLink.hidden { display: none; }
+.lateOffsetReceiptVal {
+  font-size: 13px;
+  white-space: normal;
+  line-height: 1.45;
+}

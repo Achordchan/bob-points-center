@@ -2041,11 +2041,13 @@ export function registerAdminBackupRoutes(router) {
               // eslint-disable-next-line no-await-in-loop
               await execOrThrow(
                 tx,
-                `INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, status, sort, image_url, remark, created_at, updated_at)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                `INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
                  ON CONFLICT(product_id) DO UPDATE SET
                    product_name=excluded.product_name, bob_amount=excluded.bob_amount, stock=excluded.stock,
-                   limit_per_user=excluded.limit_per_user, limit_round=excluded.limit_round, cdk_enabled=excluded.cdk_enabled, status=excluded.status, sort=excluded.sort,
+                   limit_per_user=excluded.limit_per_user, limit_round=excluded.limit_round, cdk_enabled=excluded.cdk_enabled,
+                   late_offset_enabled=excluded.late_offset_enabled, late_offset_max_minutes=excluded.late_offset_max_minutes,
+                   status=excluded.status, sort=excluded.sort,
                    image_url=excluded.image_url, remark=excluded.remark, updated_at=excluded.updated_at`,
                 [
                   row.product_id,
@@ -2055,6 +2057,8 @@ export function registerAdminBackupRoutes(router) {
                   row.limit_per_user ?? 0,
                   row.limit_round ?? 1,
                   row.cdk_enabled ?? 0,
+                  row.late_offset_enabled ?? 0,
+                  row.late_offset_max_minutes ?? null,
                   row.status ?? 'on',
                   row.sort ?? null,
                   row.image_url ?? null,

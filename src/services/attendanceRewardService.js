@@ -162,6 +162,9 @@ function getWorkStartMinutes(settings) {
 export function isOnDutyEligible(normalized, settings) {
   if (!normalized.userid) return { ok: false, skipReason: 'missing_userid' };
   if (!normalized.check_time_ms) return { ok: false, skipReason: 'missing_check_time' };
+  if (String(normalized.source_type || '').trim().toUpperCase() === 'APPROVE') {
+    return { ok: false, skipReason: 'skipped_approve_source' };
+  }
   if (String(normalized.time_result || '').trim().toLowerCase() === 'notsigned') {
     return { ok: false, skipReason: 'not_signed' };
   }
@@ -267,6 +270,8 @@ async function expandAttendanceDepartmentSettings(cfg, settings) {
 function humanizeSkipMessage(skipReason, normalized, settings = {}) {
   const timeSuffix = normalized.check_time_text ? `（${normalized.check_time_text}）` : '';
   if (skipReason === 'skipped_off_duty') return `下班打卡已按规则忽略${timeSuffix}`;
+  if (skipReason === 'skipped_approve_source') return `补卡/审批修正记录不发放打卡奖励${timeSuffix}`;
+  if (skipReason === 'skipped_late_offset') return `当日已使用迟到券抵扣，跳过打卡奖励${timeSuffix}`;
   if (skipReason === 'not_signed') return `未打卡，跳过奖励${timeSuffix}`;
   if (skipReason === 'skipped_late') return `打卡晚于 ${settings.workStartTime || '08:30'}（含宽限），跳过奖励${timeSuffix}`;
   if (skipReason === 'max_per_day') return `今日已奖励 1 次，跳过${timeSuffix}`;
@@ -523,6 +528,37 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
         },
       });
       return { ok: true, skipped: true, reason: eligibility.skipReason };
+    }
+
+    const offsetDone = await tx.get(
+      `SELECT id FROM attendance_late_offsets
+        WHERE userid = ? AND work_date = ? AND status = 'succeeded'
+        LIMIT 1`,
+      [userid, normalized.work_date],
+    );
+    if (offsetDone?.id) {
+      await finalizeAttendanceRecord(tx, existing.id, {
+        status: 'skipped',
+        skip_reason: 'skipped_late_offset',
+        event_source: eventSource,
+      });
+      const message = humanizeSkipMessage('skipped_late_offset', normalized, settings);
+      await writeAttendanceAudit(tx, {
+        eventType: 'attendance_skip',
+        userid,
+        actorName: normalized.user_name_snapshot,
+        message,
+        payload: {
+          reason: 'skipped_late_offset',
+          userid,
+          name: normalized.user_name_snapshot,
+          workDate: normalized.work_date,
+          checkTimeMs: normalized.check_time_ms,
+          checkTimeText: normalized.check_time_text,
+          eventSource,
+        },
+      });
+      return { ok: true, skipped: true, reason: 'skipped_late_offset' };
     }
 
     const isTestMode = settings.testMode === true;

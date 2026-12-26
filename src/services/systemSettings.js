@@ -51,6 +51,11 @@ const DEFAULT_NOTIFY_SETTINGS = {
       title: '【BOB币中心】市场购买成功 {{name}}',
       content: '商品：{{product_name}}\n卖家：{{seller_name}}\n成交价：{{amount}} BOB 币\n当前余额：{{balance}} BOB 币\n商品已转入你的「订单」，请联系工作人员线下核销',
     },
+    late_offset: {
+      enabled: true,
+      title: '【BOB币中心】迟到券已自动核销 {{name}}',
+      content: '商品：{{product_name}}\n抵扣日期：{{work_date}}\n原打卡：{{original_check_time}}（迟到 {{late_minutes}} 分钟）\n已修正为：{{plan_check_time}} 正常\n订单号：{{exchange_id}}',
+    },
   },
 };
 
@@ -604,6 +609,45 @@ export async function saveAttendanceRewardSettings(db, input) {
   await db.exec(
     'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()',
     ['attendance_reward_settings', JSON.stringify(normalized)],
+  );
+  return normalized;
+}
+
+const DEFAULT_LATE_OFFSET_SETTINGS = {
+  lookbackDays: 14,
+  currentMonthOnly: true,
+};
+
+export function normalizeLateOffsetSettings(input) {
+  const src = input && typeof input === 'object' ? input : {};
+  const rawDays = Number(src.lookbackDays ?? src.lookback_days);
+  const lookbackDays = Number.isInteger(rawDays) && rawDays >= 1 && rawDays <= 31
+    ? rawDays
+    : DEFAULT_LATE_OFFSET_SETTINGS.lookbackDays;
+  const currentMonthOnly = toBool(
+    src.currentMonthOnly !== undefined ? src.currentMonthOnly : src.current_month_only,
+    DEFAULT_LATE_OFFSET_SETTINGS.currentMonthOnly,
+  );
+  return { lookbackDays, currentMonthOnly };
+}
+
+export async function getLateOffsetSettings(db) {
+  if (!db) return { ...DEFAULT_LATE_OFFSET_SETTINGS };
+  const row = await db.get('SELECT value FROM system_settings WHERE key = ? LIMIT 1', ['late_offset_settings']);
+  if (!row?.value) return { ...DEFAULT_LATE_OFFSET_SETTINGS };
+  try {
+    return normalizeLateOffsetSettings(JSON.parse(String(row.value)));
+  } catch {
+    return { ...DEFAULT_LATE_OFFSET_SETTINGS };
+  }
+}
+
+export async function saveLateOffsetSettings(db, input) {
+  if (!db) return { ...DEFAULT_LATE_OFFSET_SETTINGS };
+  const normalized = normalizeLateOffsetSettings(input);
+  await db.exec(
+    'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()',
+    ['late_offset_settings', JSON.stringify(normalized)],
   );
   return normalized;
 }

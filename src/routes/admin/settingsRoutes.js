@@ -6,11 +6,13 @@ import {
   getDingtalkConnectionSettings,
   getExternalLoginSettings,
   getGroupCardSettings,
+  getLateOffsetSettings,
   getNotifySettings,
   getSiteVisibilitySettings,
   saveAttendanceRewardSettings,
   saveDingtalkConnectionSettings,
   saveExternalLoginSettings,
+  saveLateOffsetSettings,
   saveSiteVisibilitySettings,
   toPublicDingtalkConnectionSettings,
   saveGroupCardSettings,
@@ -516,6 +518,28 @@ export function registerAdminSettingsRoutes(router) {
       applyDingtalkConnectionSettings(cfg, settings);
       await getAccessToken(cfg);
       const data = await listDingtalkDepartmentsTree(cfg);
+      return res.json({ ok: true, data });
+    } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
+  router.get('/settings/late-offset', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await getLateOffsetSettings(db);
+      return res.json({ ok: true, data });
+    } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
+  router.post('/settings/late-offset', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await saveLateOffsetSettings(db, req.body || {});
       return res.json({ ok: true, data });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
