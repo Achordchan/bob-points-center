@@ -1204,6 +1204,164 @@
   });
   if (navigator.onLine === false) setNetIssue('browser', 'offline');
 
+  const modalViewportState = {
+    bound: false,
+    rafId: 0,
+    timers: [],
+    baseHeight: 0,
+    lastWidth: 0,
+  };
+
+  function isModalTextControl(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    if (!el.closest('.modal:not(.hidden)')) return false;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA') return true;
+    if (tag !== 'INPUT') return false;
+    const type = String(el.getAttribute('type') || 'text').toLowerCase();
+    return !['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'hidden', 'range', 'color'].includes(type);
+  }
+
+  function focusWithoutScroll(el) {
+    if (!el || typeof el.focus !== 'function') return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+  }
+
+  function clearModalViewportTimers() {
+    while (modalViewportState.timers.length) {
+      clearTimeout(modalViewportState.timers.pop());
+    }
+  }
+
+  function resetModalViewport() {
+    if (modalViewportState.rafId) {
+      cancelAnimationFrame(modalViewportState.rafId);
+      modalViewportState.rafId = 0;
+    }
+    clearModalViewportTimers();
+    modalViewportState.baseHeight = 0;
+    modalViewportState.lastWidth = 0;
+    const root = document.documentElement;
+    root.style.removeProperty('--modal-vv-top');
+    root.style.removeProperty('--modal-vv-height');
+    root.classList.remove('modalKeyboardOpen');
+  }
+
+  function syncModalViewportNow() {
+    const root = document.documentElement;
+    if (!root.classList.contains('modalOpen')) {
+      resetModalViewport();
+      return;
+    }
+    const vv = window.visualViewport;
+    const layoutHeight = window.innerHeight || root.clientHeight || 0;
+    const isNarrow = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 640px)').matches
+      : (window.innerWidth || 0) <= 640;
+
+    if (!vv || !Number.isFinite(vv.height) || vv.height <= 0) {
+      root.style.removeProperty('--modal-vv-top');
+      root.style.removeProperty('--modal-vv-height');
+      root.classList.remove('modalKeyboardOpen');
+      return;
+    }
+
+    const vvHeight = Math.max(160, Math.round(vv.height));
+    const vvTop = Math.max(0, Math.round(vv.offsetTop || 0));
+    const currentWidth = Math.round(window.innerWidth || vv.width || 0);
+    if (modalViewportState.lastWidth && currentWidth && Math.abs(currentWidth - modalViewportState.lastWidth) > 20) {
+      modalViewportState.baseHeight = 0;
+    }
+    if (currentWidth) modalViewportState.lastWidth = currentWidth;
+    if (!modalViewportState.baseHeight || vvHeight > modalViewportState.baseHeight) {
+      modalViewportState.baseHeight = Math.max(layoutHeight, vvHeight);
+    }
+    const keyboardInset = Math.max(0, Math.round(layoutHeight - vv.height - (vv.offsetTop || 0)));
+    const activeEl = document.activeElement;
+    const modalInputFocused = isModalTextControl(activeEl);
+    const shrunkFromBase = modalViewportState.baseHeight > 0
+      ? Math.max(0, modalViewportState.baseHeight - vvHeight)
+      : 0;
+    const keyboardOpen = keyboardInset > 80 || (isNarrow && modalInputFocused && shrunkFromBase > 80);
+
+    if (isNarrow || keyboardOpen) {
+      root.style.setProperty('--modal-vv-top', `${vvTop}px`);
+      root.style.setProperty('--modal-vv-height', `${vvHeight}px`);
+    } else {
+      root.style.removeProperty('--modal-vv-top');
+      root.style.removeProperty('--modal-vv-height');
+    }
+    root.classList.toggle('modalKeyboardOpen', keyboardOpen);
+
+    if (modalInputFocused && activeEl) {
+      const box = activeEl.closest('.modalBox');
+      if (box && box.scrollHeight > box.clientHeight + 4 && typeof activeEl.scrollIntoView === 'function') {
+        activeEl.scrollIntoView({ block: 'nearest' });
+      }
+    }
+  }
+
+  function scheduleModalViewportSync(withFollowUps = false) {
+    if (!modalViewportState.rafId) {
+      modalViewportState.rafId = requestAnimationFrame(() => {
+        modalViewportState.rafId = 0;
+        syncModalViewportNow();
+      });
+    }
+    if (!withFollowUps) return;
+    clearModalViewportTimers();
+    for (const delay of [80, 240, 420]) {
+      const id = setTimeout(() => {
+        modalViewportState.timers = modalViewportState.timers.filter((t) => t !== id);
+        syncModalViewportNow();
+      }, delay);
+      modalViewportState.timers.push(id);
+    }
+  }
+
+  function onModalViewportChange() {
+    scheduleModalViewportSync(false);
+  }
+
+  function onModalFocusChange(evt) {
+    if (evt.target?.closest?.('.modal')) {
+      scheduleModalViewportSync(true);
+    }
+  }
+
+  function bindModalViewportListeners() {
+    if (modalViewportState.bound) return;
+    modalViewportState.bound = true;
+    modalViewportState.baseHeight = Math.max(
+      window.innerHeight || 0,
+      window.visualViewport?.height || 0,
+    );
+    window.addEventListener('resize', onModalViewportChange);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', onModalViewportChange);
+      window.visualViewport.addEventListener('scroll', onModalViewportChange);
+    }
+    document.addEventListener('focusin', onModalFocusChange, true);
+    document.addEventListener('focusout', onModalFocusChange, true);
+  }
+
+  function unbindModalViewportListeners() {
+    if (!modalViewportState.bound) return;
+    modalViewportState.bound = false;
+    window.removeEventListener('resize', onModalViewportChange);
+    if (window.visualViewport) {
+      window.visualViewport.removeEventListener('resize', onModalViewportChange);
+      window.visualViewport.removeEventListener('scroll', onModalViewportChange);
+    }
+    document.removeEventListener('focusin', onModalFocusChange, true);
+    document.removeEventListener('focusout', onModalFocusChange, true);
+    resetModalViewport();
+  }
+
   function updateModalScrollLock() {
     const announcementGate = document.getElementById('announcementGate');
     const hasVisibleModal = (!announcementGate?.classList.contains('hidden'))
@@ -1219,8 +1377,11 @@
         document.body.style.position = 'fixed';
         document.body.style.width = '100%';
       }
+      bindModalViewportListeners();
+      scheduleModalViewportSync(true);
       return;
     }
+    unbindModalViewportListeners();
     if (document.body.classList.contains('modalOpenFixed')) {
       document.body.classList.remove('modalOpenFixed');
       document.body.style.top = '';
@@ -4038,8 +4199,6 @@
     const stepSearch = document.getElementById('transferStepSearch');
     const stepAmount = document.getElementById('transferStepAmount');
     const amountBox = document.getElementById('transferAmount');
-    if (stepSearch) stepSearch.classList.toggle('hidden', !!state.transferTarget);
-    if (stepAmount) stepAmount.classList.toggle('hidden', !state.transferTarget);
     if (targetBox) {
       if (!state.transferTarget) {
         targetBox.innerHTML = '';
@@ -4056,9 +4215,19 @@
           `</div>`;
       }
     }
-    syncTransferSubmitState();
-    if (state.transferTarget && amountBox) {
-      requestAnimationFrame(() => amountBox.focus());
+    if (state.transferTarget) {
+      // 先显示数量区并同步转移焦点，再隐藏搜索区，避免键盘先收起再重弹的竞态。
+      if (stepAmount) stepAmount.classList.remove('hidden');
+      syncTransferSubmitState();
+      if (amountBox) {
+        focusWithoutScroll(amountBox);
+        scheduleModalViewportSync(true);
+      }
+      if (stepSearch) stepSearch.classList.add('hidden');
+    } else {
+      if (stepSearch) stepSearch.classList.remove('hidden');
+      if (stepAmount) stepAmount.classList.add('hidden');
+      syncTransferSubmitState();
     }
   }
 
@@ -4096,7 +4265,8 @@
     setTransferConfirmVisible(false);
     setTransferListVisible(false);
     if (keyword) {
-      requestAnimationFrame(() => keyword.focus());
+      focusWithoutScroll(keyword);
+      scheduleModalViewportSync(true);
     }
   }
 
@@ -6108,7 +6278,8 @@
                 setTransferTarget(null);
                 if (keywordInput) {
                   keywordInput.value = '';
-                  requestAnimationFrame(() => keywordInput.focus());
+                  focusWithoutScroll(keywordInput);
+                  scheduleModalViewportSync(true);
                 }
                 renderTransferList([]);
                 setTransferListVisible(false);

@@ -4484,14 +4484,31 @@ textarea::placeholder { color: #A3927A; }
 }
 .modal:not(.hidden) .modalBox { animation: modalIn .32s cubic-bezier(.2, .9, .3, 1); }
 @keyframes modalIn { from { transform: translateY(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+html.modalKeyboardOpen .modal {
+  top: var(--modal-vv-top, 0px);
+  height: var(--modal-vv-height, 100%);
+  bottom: auto;
+}
+html.modalKeyboardOpen .modalBox {
+  max-height: min(88vh, calc(100% - 12px));
+}
 @media (max-width: 640px) {
-  .modal { align-items: flex-end; padding: 0; }
+  .modal {
+    align-items: flex-end;
+    padding: 0;
+    top: var(--modal-vv-top, 0px);
+    height: var(--modal-vv-height, 100%);
+    bottom: auto;
+  }
   .modalBox {
     max-width: none;
     border-radius: 22px 22px 0 0;
     padding: 18px 18px calc(18px + env(safe-area-inset-bottom));
-    max-height: 88vh;
+    max-height: min(88vh, calc(100% - 12px));
     overflow-y: auto;
+  }
+  html.modalKeyboardOpen .modalBox {
+    padding-bottom: 14px;
   }
   .modal:not(.hidden) .modalBox { animation-name: sheetUp; }
 }
@@ -5426,17 +5443,17 @@ body.userBanned > :not(.bannedGate):not(script) { visibility: hidden; }
   height: 44px;
   padding: 0 16px;
   border-radius: 999px;
-  font-size: 15px;
+  font-size: 16px;
 }
 .transferStepAmount {
   margin-top: 14px;
   display: grid;
   gap: 16px;
-  animation: transferStepIn .2s ease;
+  animation: transferStepIn .16s ease;
 }
 @keyframes transferStepIn {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: none; }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   .transferStepAmount { animation: none; }
