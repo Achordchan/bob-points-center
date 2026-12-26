@@ -14,6 +14,7 @@ import {
   defaultFetchDingtalkUpdateData,
   getLateOffsetCacheStats,
   listEligibleLateRecordsForOrder,
+  parseCanonicalPunchId,
   parseDingtalkApproveCheckResponse,
   parseExplicitErrcode,
   pruneLateOffsetCache,
@@ -169,18 +170,21 @@ function createFakeDb({
       const s = String(sql);
       state.queries.push({ op: 'run', sql: s, params });
       if (s.includes("SET status = 'failed'")) {
-        const [errMsg, id, exId, uid, wd, pid, approveId] = params;
-        const row = state.offsets.find((x) => (
-          x.id === id
-          && x.status === 'pending'
-          && (exId === undefined || (
+        const [errMsg, id, exId, uid, wd, pid, approveId, expectedErr] = params;
+        const row = state.offsets.find((x) => {
+          if (x.id !== id || x.status !== 'pending') return false;
+          if (String(x.error_message || '').startsWith('finalize_failed:')) return false;
+          if (s.includes("COALESCE(error_message, '') = ?") && String(x.error_message || '') !== String(expectedErr || '')) {
+            return false;
+          }
+          return exId === undefined || (
             String(x.exchange_id) === String(exId)
             && String(x.userid) === String(uid)
             && String(x.work_date) === String(wd)
             && String(x.punch_id) === String(pid)
             && String(x.dingtalk_approve_id) === String(approveId)
-          ))
-        ));
+          );
+        });
         if (row) { row.status = 'failed'; row.error_message = errMsg; }
         return { changes: row ? 1 : 0 };
       }
@@ -420,11 +424,18 @@ test('可抵扣迟到列表：只含 Late/SeriousLate，过滤缺卡/APPROVE，�
     { checkType: 'OnDuty', timeResult: 'Late', sourceType: 'APPROVE', workDate: ts('2026-12-20T00:00:00+08:00'), baseCheckTime: ts('2026-12-20T08:30:00+08:00'), userCheckTime: ts('2026-12-20T08:35:00+08:00'), planId: 1003 },
     { checkType: 'OnDuty', timeResult: 'Late', sourceType: 'AUTO_CHECK', workDate: ts('2026-12-21T00:00:00+08:00'), baseCheckTime: ts('2026-12-21T08:30:00+08:00'), userCheckTime: ts('2026-12-21T08:35:27+08:00'), planId: 1004 },
     { checkType: 'OnDuty', timeResult: 'SeriousLate', sourceType: 'USER', workDate: ts('2026-12-22T00:00:00+08:00'), baseCheckTime: ts('2026-12-22T08:30:00+08:00'), userCheckTime: ts('2026-12-22T08:55:10+08:00'), planId: 1005 },
-    // 非法时间戳（缺失/0/早于计划打卡时间）：应被严格过滤
+    // 非法时间戳（缺失/0/早于计划打卡时间）与非法 planId（0 / 超安全整数 / 前导零）：应被严格过滤
     { checkType: 'OnDuty', timeResult: 'Late', sourceType: 'USER', workDate: ts('2026-12-23T00:00:00+08:00'), baseCheckTime: ts('2026-12-23T08:30:00+08:00'), userCheckTime: null, planId: 1006 },
     { checkType: 'OnDuty', timeResult: 'Late', sourceType: 'USER', workDate: ts('2026-12-24T00:00:00+08:00'), baseCheckTime: ts('2026-12-24T08:30:00+08:00'), userCheckTime: '', planId: 1007 },
     { checkType: 'OnDuty', timeResult: 'Late', sourceType: 'USER', workDate: ts('2026-12-25T00:00:00+08:00'), baseCheckTime: ts('2026-12-25T08:30:00+08:00'), userCheckTime: ts('2026-12-25T08:20:00+08:00'), planId: 1008 },
+    { checkType: 'OnDuty', timeResult: 'Late', sourceType: 'USER', workDate: ts('2026-12-25T00:00:00+08:00'), baseCheckTime: ts('2026-12-25T08:30:00+08:00'), userCheckTime: ts('2026-12-25T08:35:00+08:00'), planId: 0 },
+    { checkType: 'OnDuty', timeResult: 'Late', sourceType: 'USER', workDate: ts('2026-12-25T00:00:00+08:00'), baseCheckTime: ts('2026-12-25T08:30:00+08:00'), userCheckTime: ts('2026-12-25T08:35:00+08:00'), planId: '9007199254740993' },
   ];
+
+  assert.equal(parseCanonicalPunchId(0), null);
+  assert.equal(parseCanonicalPunchId('000123'), null);
+  assert.equal(parseCanonicalPunchId('9007199254740993'), null);
+  assert.equal(parseCanonicalPunchId('12345'), '12345');
 
   const res = await listEligibleLateRecordsForOrder(db, {}, {
     userid: 'u_emp',
@@ -441,6 +452,29 @@ test('可抵扣迟到列表：只含 Late/SeriousLate，过滤缺卡/APPROVE，�
   assert.equal(byDate['2026-12-22'].ineligible_reason, 'exceeds_limit');
   assert.equal(byDate['2026-12-18'].eligible, false);
   assert.equal(byDate['2026-12-18'].already_offset, true);
+
+  // 拉取考勤期间另一设备把订单置为 pending -> 拉取后复查必须拒绝返回成功，防止清除前端未决锁
+  await assert.rejects(
+    () => listEligibleLateRecordsForOrder(db, {}, {
+      userid: 'u_emp',
+      exchangeId: 'MALL_PLUS_1',
+      now: ts('2026-12-26T10:00:00+08:00'),
+      fetchAttendanceFn: async () => {
+        db.state.offsets.push({ id: 99, exchange_id: 'MALL_PLUS_1', userid: 'u_emp', work_date: '2026-12-21', punch_id: '1004', status: 'pending' });
+        return rawRecords;
+      },
+    }),
+    (err) => err instanceof LateOffsetError && err.code === 'late_offset_pending' && err.status === 409,
+  );
+  // 提交 0 或超安全整数 punchId 直接被 400 拒绝
+  await assert.rejects(
+    () => applyLateOffsetWithOrder(db, {}, { userid: 'u_emp', exchangeId: 'MALL_PLUS_1', workDate: '2026-12-21', punchId: '0' }),
+    (err) => err instanceof LateOffsetError && err.code === 'invalid_punch_target' && err.status === 400,
+  );
+  await assert.rejects(
+    () => applyLateOffsetWithOrder(db, {}, { userid: 'u_emp', exchangeId: 'MALL_PLUS_1', workDate: '2026-12-21', punchId: '9007199254740993' }),
+    (err) => err instanceof LateOffsetError && err.code === 'invalid_punch_target' && err.status === 400,
+  );
 });
 
 test('迟到抵扣闭环与通知契约：明确拒绝释放预占，成功通过真实 sendOrQueueNotify 渲染模板与兜底回执', async () => {
@@ -851,6 +885,44 @@ test('对账严谨性：在途不释放、仅凭 approve_id 确认、无确凿�
   assert.equal(rIdMismatchRelease.reconciled[0].outcome, 'stale_skipped');
   assert.equal(dbReplacedForRelease.state.offsets[0].status, 'pending', '过期释放不得把被替换的同 ID 新预占标为 failed');
 
+  // 场景 4c：对账外部查询期间，同一预占被主流程写入 finalize_failed:（表示钉钉已确认成功）-> 陈旧对账快照绝不可将其释放
+  const dbFinalizeInterleave = createFakeDb({
+    order: { ...baseOrder, exchange_id: 'MALL_FIN_RACE' },
+    offsets: [{
+      id: 79,
+      exchange_id: 'MALL_FIN_RACE',
+      userid: 'u_rec',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      max_minutes: 10,
+      work_date: '2026-12-21',
+      punch_id: '3009',
+      plan_check_time: '2026-12-21 08:30:00',
+      original_check_time: '2026-12-21 08:36:00',
+      late_minutes: 6,
+      original_time_result: 'Late',
+      dingtalk_approve_id: 'MALL_FIN_RACE',
+      status: 'pending',
+      error_message: null,
+      created_at: createdSec,
+    }],
+  });
+  const rFinInterleave = await reconcilePendingLateOffsets(dbFinalizeInterleave, {}, {
+    userid: 'u_rec',
+    now: (createdSec + 120) * 1000,
+    getUpdateDataFn: async () => {
+      // 模拟主流程拿到钉钉明确成功，但在落盘阶段写上了 finalize_failed:
+      dbFinalizeInterleave.state.offsets[0].error_message = 'finalize_failed:40001';
+      return {
+        approve_list: [],
+        attendance_result_list: [{ plan_id: 3009, source_type: 'AUTO_CHECK', time_result: 'Late' }],
+      };
+    },
+    notifyFn: null,
+  });
+  assert.equal(rFinInterleave.reconciled[0].outcome, 'stale_skipped');
+  assert.equal(dbFinalizeInterleave.state.offsets[0].status, 'pending', '带有 finalize_failed: 标记的已确认预占绝不可被陈旧对账释放');
+
   // 场景 5：maxLookups 限流与轮转防饥饿，且 listEligibleLateRecordsForOrder 仅对账当前请求的券
   resetReconcileAttemptOrder();
   const dbMany = createFakeDb({
@@ -1024,6 +1096,24 @@ test('租约截止约束、派发前失败释放、对账鉴权预算、事务�
       (err) => err instanceof LateOffsetError && err.code === 'dingtalk_attendance_query_failed' && err.status === 504,
     );
     assert.equal(pacedCount, 1, '考勤查询必须经过共享 paceDingtalkRequest');
+
+    // paceFn 在截止时间前直接抛出原生 TimeoutError 时同样映射为 504 dingtalk_attendance_query_failed
+    await assert.rejects(
+      () => defaultFetchDingtalkAttendance(dbLease, {}, {
+        userid: 'u1',
+        fromDate: '2026-12-21',
+        toDate: '2026-12-21',
+        timeoutMs: 2000,
+        deadlineMs: Date.now() + 2000,
+        getAccessTokenFn: async () => 'tok_ok',
+        paceFn: async () => {
+          const e = new Error('dingtalk_pace_deadline_exceeded');
+          e.name = 'TimeoutError';
+          throw e;
+        },
+      }),
+      (err) => err instanceof LateOffsetError && err.code === 'dingtalk_attendance_query_failed' && err.status === 504,
+    );
     globalThis.fetch = async () => {
       fetchCalled = true;
       return { ok: true, status: 200, text: async () => JSON.stringify({ errcode: 0 }) };
@@ -1318,6 +1408,44 @@ test('防并发双花与转售冲突：锁订单后独立复查挂单、pending 
   );
   assert.equal(dbIdSwapApply.state.offsets[0].error_message, null, '绝不可给被替换的同 ID 新记录写 finalize_failed:');
   assert.equal(dbIdSwapApply.state.offsets[0].status, 'pending');
+
+  // 6. 钉钉明确拒绝后释放预占时数据库故障 -> 向上返回 409 late_offset_pending 保持前端未决锁定，不返回可重试的普通业务错误
+  const dbReleaseFail = createFakeDb({
+    order: {
+      exchange_id: 'MALL_REL_FAIL',
+      userid: 'u_emp',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      bob_amount: 100,
+      fulfilled_at: null,
+      late_offset_enabled: 1,
+      late_offset_max_minutes: 10,
+      is_listed: 0,
+    },
+  });
+  const origRun = dbReleaseFail.run.bind(dbReleaseFail);
+  dbReleaseFail.run = async (sql, params) => {
+    if (String(sql).includes("SET status = 'failed'")) {
+      throw new Error('db_release_unavailable');
+    }
+    return origRun(sql, params);
+  };
+  await assert.rejects(
+    () => applyLateOffsetWithOrder(dbReleaseFail, {}, {
+      userid: 'u_emp',
+      exchangeId: 'MALL_REL_FAIL',
+      workDate: '2026-12-21',
+      punchId: '4001',
+      now: ts('2026-12-26T10:00:00+08:00'),
+      fetchAttendanceFn: async () => lateRec,
+      approveCheckFn: async () => {
+        throw new LateOffsetError('dingtalk_approve_check_failed', '该日期考勤已封账，无法抵扣', 502, { definitive: true });
+      },
+      notifyFn: null,
+    }),
+    (err) => err instanceof LateOffsetError && err.code === 'late_offset_pending' && err.status === 409,
+  );
+  assert.equal(dbReleaseFail.state.offsets[0].status, 'pending');
 });
 
 test('打卡奖励与迟到抵扣串行协调：pending 期间暂缓发奖，明确失败后重判可正常发奖，成功则永久跳过', async () => {
@@ -1515,11 +1643,18 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
     ['MALL_OK1', { exchange_id: 'MALL_OK1', userid: 'u1', fulfilled_at: 1700000100 }],
   ]);
   let seqId = 1;
+  const listedExchanges = new Set(['MALL_LISTED']);
+  redeemsInDb.set('MALL_LISTED', { exchange_id: 'MALL_LISTED', userid: 'u1', fulfilled_at: null });
+  const mergeSqlLog = [];
   const mergeTx = {
     async get(sql, params = []) {
       const s = String(sql);
+      mergeSqlLog.push(s);
       if (s.includes('FROM redeems WHERE exchange_id')) {
         return redeemsInDb.get(String(params[0])) || null;
+      }
+      if (s.includes('FROM mall_order_listings')) {
+        return listedExchanges.has(String(params[0])) ? { listing_id: 'L1' } : null;
       }
       if (s.includes('INSERT INTO attendance_late_offsets')) {
         const row = {
@@ -1548,6 +1683,7 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
       return [];
     },
     async run() { return { changes: 1 }; },
+    async exec() {},
   };
 
   const twoIdenticalFailed = [
@@ -1603,6 +1739,19 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
     validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: 'not-a-num', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
     /punch_id 必须为正整数/,
   );
+  // 拒绝前导零、首尾空格等非规范日期/打卡 ID
+  assert.match(
+    validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: ' 2026-12-21', punch_id: '123', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
+    /work_date 非法/,
+  );
+  assert.match(
+    validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '000123', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
+    /punch_id 必须为正整数/,
+  );
+  assert.match(
+    validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: ' 123 ', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
+    /punch_id 必须为正整数/,
+  );
   assert.match(
     validateLateOffsetRowPreflight({ exchange_id: 'MALL_OK1', userid: 'u1', work_date: '2026-12-21', punch_id: '1', status: 'pending' }, { mode: 'overwrite', redeemMap: redeemsInDb }),
     /pending 迟到抵扣必须关联同一用户的未核销订单/,
@@ -1628,9 +1777,15 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
     /work_date 非法/,
   );
   await assert.rejects(
-    () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: 'bad_punch', status: 'pending', created_at: 1700000000 }], { mode: 'merge', nowTs: () => 1700000100 }),
-    /punch_id 必须为正整数/,
+    () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '000123', status: 'pending', created_at: 1700000000 }], { mode: 'merge', nowTs: () => 1700000100 }),
+    /punch_id 必须为规范正整数/,
   );
+  // merge 模式插入 pending 记录前必须对关联 redeems 加 FOR UPDATE 并拒绝正在上架的订单
+  await assert.rejects(
+    () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_LISTED', userid: 'u1', work_date: '2026-12-21', punch_id: '7003', status: 'pending', created_at: 1700000000 }], { mode: 'merge', nowTs: () => 1700000100 }),
+    /正在市场上架/,
+  );
+  assert.ok(mergeSqlLog.some((s) => s.includes('FROM redeems WHERE exchange_id') && s.includes('FOR UPDATE')), 'merge 活跃抵扣必须锁关联 redeems 行');
   await assert.rejects(
     () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_OK1', userid: 'u1', work_date: '2026-12-21', punch_id: '7002', status: 'pending' }], { mode: 'merge' }),
     /pending 迟到抵扣必须关联同一用户的未核销订单/,
@@ -1786,9 +1941,14 @@ test('路由、备份与前端静态安全约束：时间预算对账、备份�
   assert.match(backupRoute, /迟到券抵扣记录冲突/);
   assert.match(backupRoute, /bumpSerial\(tx, 'attendance_late_offsets'\)/);
 
-  // 前端：按订单持久化未决锁、单调递增请求序号防旧响应覆盖、动态同步 max_minutes 胶囊、终态（含已上架）统一关闭并刷新
+  // 备份：旧备份省略两列直接保留目标库列、部分列提供时加 FOR UPDATE 锁行
+  assert.match(backupRoute, /SELECT late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = \$1 LIMIT 1 FOR UPDATE/);
+  assert.match(backupRoute, /if \(mode !== 'overwrite' && !hasLateEnabled && !hasLateMax\)/);
+
+  // 前端：按订单持久化未决锁、单调递增请求序号防旧响应覆盖、动态同步 max_minutes 胶囊、终态（含已上架/关闭抵扣）关闭并刷新、资格失效刷新候选
   assert.match(mallJs, /UNRESOLVED_LATE_OFFSET_CODES/);
-  assert.match(mallJs, /TERMINAL_LATE_OFFSET_CODES = new Set\(\[[\s\S]*?'order_listed_in_market'/);
+  assert.match(mallJs, /TERMINAL_LATE_OFFSET_CODES = new Set\(\[[\s\S]*?'order_listed_in_market'[\s\S]*?'product_not_late_offset'/);
+  assert.match(mallJs, /STALE_ELIGIBILITY_CODES = new Set\(\[/);
   assert.match(mallJs, /handleTerminalLateOffsetError/);
   assert.match(mallJs, /lateOffsetUnresolvedIds = new Set\(\)/);
   assert.match(mallJs, /let lateOffsetLoadSeq = 0;/);

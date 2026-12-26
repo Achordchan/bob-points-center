@@ -1553,6 +1553,12 @@
     'order_already_fulfilled',
     'order_not_found',
     'order_listed_in_market',
+    'product_not_late_offset',
+  ]);
+  const STALE_ELIGIBILITY_CODES = new Set([
+    'exceeds_voucher_limit',
+    'date_out_of_window',
+    'late_record_not_found',
   ]);
 
   function isUnresolvedLateOffsetCode(code) {
@@ -1570,6 +1576,7 @@
       order_already_fulfilled: ['该迟到券已完成核销', 'success'],
       order_not_found: ['该订单不存在或已变更', 'info'],
       order_listed_in_market: ['该订单正在市场上架，请先下架后再抵扣', 'info'],
+      product_not_late_offset: ['该商品已关闭迟到自动抵扣', 'info'],
     };
     const [msg, level] = noticeMap[code] || ['该订单状态已变更', 'info'];
     showNotice(msg, level);
@@ -1685,7 +1692,7 @@
     }
   }
 
-  async function loadLateOffsetRecords(orderRow, { refresh = false } = {}) {
+  async function loadLateOffsetRecords(orderRow, { refresh = false, preserveError = '' } = {}) {
     const reqSeq = ++lateOffsetLoadSeq;
     const targetExchangeId = String(orderRow.exchange_id);
     const isCurrentReq = () => (
@@ -1698,7 +1705,7 @@
     const winBox = document.getElementById('lateOffsetWindowText');
     const pillBox = document.getElementById('lateOffsetLimitPill');
     const refreshBtn = document.getElementById('btnLateOffsetRefresh');
-    if (errBox) errBox.textContent = '';
+    if (errBox) errBox.textContent = preserveError ? String(preserveError) : '';
     if (list) list.innerHTML = '<div class="listLoading">正在查询近期迟到记录…</div>';
     if (refreshBtn) refreshBtn.disabled = true;
     state.lateOffsetSelected = null;
@@ -1812,8 +1819,15 @@
           setOrderLateOffsetUnresolved(submittedExchangeId, true);
         }
         if (isSameOrder()) {
-          if (errBox) errBox.textContent = msg;
           state.lateOffsetBusy = false;
+          if (STALE_ELIGIBILITY_CODES.has(String(errCode))) {
+            // 规则/窗口/记录状态变化导致原候选已失效：清空旧选择并重新拉取最新候选，禁止重复提交旧项。
+            state.lateOffsetSelected = null;
+            syncLateOffsetActionDisabled();
+            await loadLateOffsetRecords(order, { refresh: true, preserveError: msg });
+            return;
+          }
+          if (errBox) errBox.textContent = msg;
           syncLateOffsetActionDisabled();
           renderLateOffsetRecords();
         }

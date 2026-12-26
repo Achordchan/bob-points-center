@@ -26,6 +26,7 @@ import {
   isOperableGalaUserid,
 } from '../../services/galaService.js';
 import { GALA_PAYOUT_REASON_PREFIX, galaPayoutWinnerId } from '../../services/ledgerService.js';
+import { lockAttendanceRewardSlot } from '../../services/attendanceRewardService.js';
 
 // 年会表按外键依赖排列（父表在前）。导入时按此顺序插入，overwrite 按逆序清空。
 export const GALA_BACKUP_TABLES = [
@@ -41,7 +42,8 @@ export const VALID_LATE_OFFSET_STATUSES = new Set(['pending', 'succeeded', 'fail
 const PENDING_CREATED_AT_MAX_FUTURE_SKEW_SEC = 300;
 
 function isValidCalendarDate(dateStr) {
-  const m = String(dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (typeof dateStr !== 'string') return false;
+  const m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return false;
   const year = Number(m[1]);
   const month = Number(m[2]);
@@ -52,9 +54,12 @@ function isValidCalendarDate(dateStr) {
 }
 
 function isValidNumericPunchId(punchId) {
-  const s = String(punchId ?? '').trim();
-  if (!/^\d+$/.test(s)) return false;
-  const n = Number(s);
+  if (typeof punchId === 'number') {
+    return Number.isSafeInteger(punchId) && punchId > 0;
+  }
+  if (typeof punchId !== 'string') return false;
+  if (!/^[1-9]\d*$/.test(punchId)) return false;
+  const n = Number(punchId);
   return Number.isSafeInteger(n) && n > 0;
 }
 
@@ -191,11 +196,11 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
       }
       const curNowSec = nowTs();
       if (rowStatus === 'pending') {
-        if (!isValidCalendarDate(rowWorkDate)) {
+        if (!isValidCalendarDate(row.work_date)) {
           throw new Error(`pending 迟到抵扣的 work_date 非法: ${rowWorkDate}`);
         }
-        if (!isValidNumericPunchId(rowPunchId)) {
-          throw new Error(`pending 迟到抵扣的 punch_id 必须为正整数: ${rowPunchId}`);
+        if (!isValidNumericPunchId(row.punch_id)) {
+          throw new Error(`pending 迟到抵扣的 punch_id 必须为规范正整数: ${rowPunchId}`);
         }
       }
       const createdCheck = parseExplicitPendingCreatedAt(row.created_at, curNowSec);
@@ -205,16 +210,29 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
       const effectiveCreatedAt = createdCheck.provided && createdCheck.valid
         ? createdCheck.value
         : (row.created_at === null || row.created_at === undefined ? curNowSec : row.created_at);
-      // 针对落库后的 redeems 结果校验活跃记录（overwrite 与 merge 均生效）。
+      // 针对落库后的 redeems 结果校验活跃记录（overwrite 与 merge 均生效）；
+      // merge 模式下对关联 redeems 加 FOR UPDATE 行锁并复查活跃挂单、锁定考勤槽位，与线上抵扣预约锁序一致。
       if (rowStatus === 'pending' || (rowStatus === 'succeeded' && !String(rowErrorMsg || '').startsWith('order_conflict:'))) {
+        const redeemSql = mode === 'overwrite'
+          ? `SELECT exchange_id, userid, fulfilled_at FROM redeems WHERE exchange_id = $1 LIMIT 1`
+          : `SELECT exchange_id, userid, fulfilled_at FROM redeems WHERE exchange_id = $1 LIMIT 1 FOR UPDATE`;
         // eslint-disable-next-line no-await-in-loop
-        const linkedRedeem = await tx.get(
-          `SELECT exchange_id, userid, fulfilled_at FROM redeems WHERE exchange_id = $1 LIMIT 1`,
-          [rowExchangeId],
-        );
+        const linkedRedeem = await tx.get(redeemSql, [rowExchangeId]);
         if (rowStatus === 'pending') {
           if (!linkedRedeem || String(linkedRedeem.userid || '') !== rowUserid || linkedRedeem.fulfilled_at != null) {
             throw new Error('pending 迟到抵扣必须关联同一用户的未核销订单');
+          }
+          if (mode !== 'overwrite') {
+            // eslint-disable-next-line no-await-in-loop
+            const activeListing = await tx.get(
+              `SELECT listing_id FROM mall_order_listings WHERE exchange_id = $1 AND status = 'active' LIMIT 1`,
+              [rowExchangeId],
+            );
+            if (activeListing) {
+              throw new Error('pending 迟到抵扣关联的订单当前正在市场上架，拒绝合并导入');
+            }
+            // eslint-disable-next-line no-await-in-loop
+            await lockAttendanceRewardSlot(tx, { userid: rowUserid, work_date: rowWorkDate });
           }
         } else if (!linkedRedeem || String(linkedRedeem.userid || '') !== rowUserid || linkedRedeem.fulfilled_at == null) {
           throw new Error('succeeded 迟到抵扣必须关联同一用户的已核销订单');
@@ -2432,49 +2450,85 @@ export function registerAdminBackupRoutes(router) {
             const row = rows[i];
             if (!row?.product_id) continue;
             try {
-              // 兼容旧版备份合并导入：若旧备份省略迟到抵扣列，结合数据库现有配置做 1..240 分钟约束校验并保留原配置。
-              const existingProd = mode === 'overwrite'
-                ? null
+              const hasLateEnabled = Object.prototype.hasOwnProperty.call(row, 'late_offset_enabled')
+                && row.late_offset_enabled !== undefined;
+              const hasLateMax = Object.prototype.hasOwnProperty.call(row, 'late_offset_max_minutes')
+                && row.late_offset_max_minutes !== undefined;
+              if (mode !== 'overwrite' && !hasLateEnabled && !hasLateMax) {
+                // 旧版备份两列均省略：ON CONFLICT 直接保留数据库现存迟到抵扣配置，避免与管理员并发修改产生覆盖竞态。
                 // eslint-disable-next-line no-await-in-loop
-                : await tx.get(
-                  'SELECT late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = $1 LIMIT 1',
-                  [row.product_id],
+                await execOrThrow(
+                  tx,
+                  `INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,0,NULL,$8,$9,$10,$11,$12,$13)
+                   ON CONFLICT(product_id) DO UPDATE SET
+                     product_name=excluded.product_name, bob_amount=excluded.bob_amount, stock=excluded.stock,
+                     limit_per_user=excluded.limit_per_user, limit_round=excluded.limit_round, cdk_enabled=excluded.cdk_enabled,
+                     status=excluded.status, sort=excluded.sort,
+                     image_url=excluded.image_url, remark=excluded.remark, updated_at=excluded.updated_at`,
+                  [
+                    row.product_id,
+                    row.product_name,
+                    row.bob_amount,
+                    row.stock ?? null,
+                    row.limit_per_user ?? 0,
+                    row.limit_round ?? 1,
+                    row.cdk_enabled ?? 0,
+                    row.status ?? 'on',
+                    row.sort ?? null,
+                    row.image_url ?? null,
+                    row.remark ?? null,
+                    row.created_at ?? nowTs(),
+                    row.updated_at ?? nowTs(),
+                  ],
+                  `mall_products[${i}]`,
                 );
-              const validatedOffset = validateBackupProductLateOffset(row, existingProd);
-              if (validatedOffset.error) {
-                throw new Error(validatedOffset.error);
+              } else {
+                // 部分提供列时先 FOR UPDATE 锁现存商品行再计算并校验有效配置，确保与管理端并发编辑串行。
+                const needsExisting = mode !== 'overwrite' && !(hasLateEnabled && hasLateMax);
+                const existingProd = needsExisting
+                  // eslint-disable-next-line no-await-in-loop
+                  ? await tx.get(
+                    'SELECT late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = $1 LIMIT 1 FOR UPDATE',
+                    [row.product_id],
+                  )
+                  : null;
+                const validatedOffset = validateBackupProductLateOffset(row, existingProd);
+                if (validatedOffset.error) {
+                  throw new Error(validatedOffset.error);
+                }
+                // eslint-disable-next-line no-await-in-loop
+                await execOrThrow(
+                  tx,
+                  `INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+                   ON CONFLICT(product_id) DO UPDATE SET
+                     product_name=excluded.product_name, bob_amount=excluded.bob_amount, stock=excluded.stock,
+                     limit_per_user=excluded.limit_per_user, limit_round=excluded.limit_round, cdk_enabled=excluded.cdk_enabled,
+                     late_offset_enabled=excluded.late_offset_enabled,
+                     late_offset_max_minutes=excluded.late_offset_max_minutes,
+                     status=excluded.status, sort=excluded.sort,
+                     image_url=excluded.image_url, remark=excluded.remark, updated_at=excluded.updated_at`,
+                  [
+                    row.product_id,
+                    row.product_name,
+                    row.bob_amount,
+                    row.stock ?? null,
+                    row.limit_per_user ?? 0,
+                    row.limit_round ?? 1,
+                    row.cdk_enabled ?? 0,
+                    validatedOffset.late_offset_enabled,
+                    validatedOffset.late_offset_max_minutes,
+                    row.status ?? 'on',
+                    row.sort ?? null,
+                    row.image_url ?? null,
+                    row.remark ?? null,
+                    row.created_at ?? nowTs(),
+                    row.updated_at ?? nowTs(),
+                  ],
+                  `mall_products[${i}]`,
+                );
               }
-              // eslint-disable-next-line no-await-in-loop
-              await execOrThrow(
-                tx,
-                `INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at)
-                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-                 ON CONFLICT(product_id) DO UPDATE SET
-                   product_name=excluded.product_name, bob_amount=excluded.bob_amount, stock=excluded.stock,
-                   limit_per_user=excluded.limit_per_user, limit_round=excluded.limit_round, cdk_enabled=excluded.cdk_enabled,
-                   late_offset_enabled=excluded.late_offset_enabled,
-                   late_offset_max_minutes=excluded.late_offset_max_minutes,
-                   status=excluded.status, sort=excluded.sort,
-                   image_url=excluded.image_url, remark=excluded.remark, updated_at=excluded.updated_at`,
-                [
-                  row.product_id,
-                  row.product_name,
-                  row.bob_amount,
-                  row.stock ?? null,
-                  row.limit_per_user ?? 0,
-                  row.limit_round ?? 1,
-                  row.cdk_enabled ?? 0,
-                  validatedOffset.late_offset_enabled,
-                  validatedOffset.late_offset_max_minutes,
-                  row.status ?? 'on',
-                  row.sort ?? null,
-                  row.image_url ?? null,
-                  row.remark ?? null,
-                  row.created_at ?? nowTs(),
-                  row.updated_at ?? nowTs(),
-                ],
-                `mall_products[${i}]`,
-              );
               count++;
             } catch (err) {
               markAndThrow('mall_products', i, err);

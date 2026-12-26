@@ -108,6 +108,20 @@ function parsePositiveTimestamp(raw) {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+// 统一校验规范的正安全整数 punch_id（拒绝 0、负数、前导零、超出安全整数范围及非数字）。
+export function parseCanonicalPunchId(raw) {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? String(raw) : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? String(n) : null;
+  }
+  return null;
+}
+
 export function computeLateMinutes(baseCheckTimeMs, userCheckTimeMs) {
   const base = parsePositiveTimestamp(baseCheckTimeMs);
   const actual = parsePositiveTimestamp(userCheckTimeMs);
@@ -319,15 +333,15 @@ export async function defaultFetchDingtalkAttendance(
     let offset = 0;
     const limit = 50;
     while (offset < 200) {
-      await raceWithDeadline(() => paceFn({ deadlineMs: effectiveDeadline }), effectiveDeadline, makeQueryTimeoutError);
-      const remaining = effectiveDeadline - Date.now();
-      if (remaining <= 50) {
-        throw makeQueryTimeoutError();
-      }
-      const fetchTimeout = Math.max(50, Math.min(Number(timeoutMs) || DINGTALK_QUERY_TIMEOUT_MS, remaining));
       let resp;
       let text;
       try {
+        await raceWithDeadline(() => paceFn({ deadlineMs: effectiveDeadline }), effectiveDeadline, makeQueryTimeoutError);
+        const remaining = effectiveDeadline - Date.now();
+        if (remaining <= 50) {
+          throw makeQueryTimeoutError();
+        }
+        const fetchTimeout = Math.max(50, Math.min(Number(timeoutMs) || DINGTALK_QUERY_TIMEOUT_MS, remaining));
         resp = await fetch(`https://oapi.dingtalk.com/attendance/list?access_token=${encodeURIComponent(token)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -463,16 +477,16 @@ export async function defaultFetchDingtalkUpdateData(
   // 配置读取、token 获取与共享 QPS 限速槽位同样纳入对账预算截止时间，避免慢鉴权拖垮弹窗与订单列表响应。
   const effCfg = await raceWithDeadline(() => resolveEffectiveDingtalkCfg(db, cfg), effectiveDeadline, makeBudgetError);
   const token = await raceWithDeadline(() => getAccessTokenFn(effCfg), effectiveDeadline, makeBudgetError);
-  await raceWithDeadline(() => paceFn({ deadlineMs: effectiveDeadline }), effectiveDeadline, makeBudgetError);
-  const remaining = effectiveDeadline - Date.now();
-  if (remaining <= 50) {
-    throw makeBudgetError();
-  }
-  const fetchTimeout = Math.max(50, Math.min(Number(timeoutMs) || DINGTALK_RECONCILE_TIMEOUT_MS, remaining));
 
   let resp;
   let text;
   try {
+    await raceWithDeadline(() => paceFn({ deadlineMs: effectiveDeadline }), effectiveDeadline, makeBudgetError);
+    const remaining = effectiveDeadline - Date.now();
+    if (remaining <= 50) {
+      throw makeBudgetError();
+    }
+    const fetchTimeout = Math.max(50, Math.min(Number(timeoutMs) || DINGTALK_RECONCILE_TIMEOUT_MS, remaining));
     resp = await fetch(`https://oapi.dingtalk.com/topapi/attendance/getupdatedata?access_token=${encodeURIComponent(token)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -516,11 +530,11 @@ function normalizeLateCandidates(rawRecords = [], { fromDate, toDate }) {
     if (!ELIGIBLE_LATE_RESULTS.has(timeResult)) continue;
     if (String(r.sourceType || '').trim().toUpperCase() === 'APPROVE') continue;
 
-    // 严格要求三项时间戳均为正整数毫秒且实际打卡晚于计划打卡，拒绝缺失/0/早于计划时间的畸形记录。
+    // 严格要求三项时间戳均为正整数毫秒、实际打卡晚于计划打卡，且 planId 为规范正安全整数。
     const workDateMs = parsePositiveTimestamp(r.workDate);
     const baseMs = parsePositiveTimestamp(r.baseCheckTime);
     const userMs = parsePositiveTimestamp(r.userCheckTime);
-    const punchId = r.planId !== undefined && r.planId !== null ? String(r.planId).trim() : '';
+    const punchId = parseCanonicalPunchId(r.planId);
     if (workDateMs === null || baseMs === null || userMs === null || userMs <= baseMs || !punchId) continue;
 
     const lateMinutes = computeLateMinutes(baseMs, userMs);
@@ -855,30 +869,44 @@ async function finalizeConfirmedLateOffset(
   };
 }
 
-async function releasePendingLateOffset(db, claim, errorCode) {
+async function releasePendingLateOffset(db, claim, errorCode, { expectedErrorMessage } = {}) {
   let released = false;
   await db.transaction(async (tx) => {
     await lockAttendanceRewardSlot(tx, { userid: claim.userid, work_date: claim.work_date });
-    const res = await tx.run(
-      `UPDATE attendance_late_offsets
-          SET status = 'failed', error_message = ?
-        WHERE id = ?
-          AND exchange_id = ?
-          AND userid = ?
-          AND work_date = ?
-          AND punch_id = ?
-          AND dingtalk_approve_id = ?
-          AND status = 'pending'`,
-      [
-        String(errorCode || 'failed').slice(0, 120),
-        claim.id,
-        claim.exchange_id,
-        claim.userid,
-        claim.work_date,
-        claim.punch_id,
-        claim.dingtalk_approve_id,
-      ],
-    );
+    const hasExpectedErr = expectedErrorMessage !== undefined;
+    const sql = hasExpectedErr
+      ? `UPDATE attendance_late_offsets
+            SET status = 'failed', error_message = ?
+          WHERE id = ?
+            AND exchange_id = ?
+            AND userid = ?
+            AND work_date = ?
+            AND punch_id = ?
+            AND dingtalk_approve_id = ?
+            AND status = 'pending'
+            AND COALESCE(error_message, '') NOT LIKE 'finalize_failed:%'
+            AND COALESCE(error_message, '') = ?`
+      : `UPDATE attendance_late_offsets
+            SET status = 'failed', error_message = ?
+          WHERE id = ?
+            AND exchange_id = ?
+            AND userid = ?
+            AND work_date = ?
+            AND punch_id = ?
+            AND dingtalk_approve_id = ?
+            AND status = 'pending'
+            AND COALESCE(error_message, '') NOT LIKE 'finalize_failed:%'`;
+    const params = [
+      String(errorCode || 'failed').slice(0, 120),
+      claim.id,
+      claim.exchange_id,
+      claim.userid,
+      claim.work_date,
+      claim.punch_id,
+      claim.dingtalk_approve_id,
+    ];
+    if (hasExpectedErr) params.push(String(expectedErrorMessage || ''));
+    const res = await tx.run(sql, params);
     released = Number(res?.changes || 0) === 1;
   });
   clearReconcileAttempt(claim.id);
@@ -1028,7 +1056,10 @@ export async function reconcilePendingLateOffsets(
     );
 
     if (leaseExpired && hasApproveList && !approvedById && punchRow && punchSource && punchSource !== 'APPROVE' && matchesOriginalLate) {
-      const released = await releasePendingLateOffset(db, claim, 'reconciled_not_applied');
+      // 要求释放时错误态与查询前观察到的一致，且绝不释放已被落盘确认标记 finalize_failed: 的记录。
+      const released = await releasePendingLateOffset(db, claim, 'reconciled_not_applied', {
+        expectedErrorMessage: errText,
+      });
       reconciled.push({ id: claim.id, exchange_id: claim.exchange_id, outcome: released ? 'released' : 'stale_skipped' });
     } else {
       reconciled.push({ id: claim.id, exchange_id: claim.exchange_id, outcome: 'still_pending' });
@@ -1076,6 +1107,9 @@ export async function listEligibleLateRecordsForOrder(
     now: nowMs,
   });
 
+  // 拉取钉钉考勤后复查订单可用状态与最新商品上限，防止查询期间订单已被另一设备预占/核销/上架或改价限额。
+  const freshOrder = await loadOrderWithLateConfig(db, { userid, exchangeId });
+
   const existingRows = await db.all(
     `SELECT work_date, punch_id, status FROM attendance_late_offsets
       WHERE userid = ? AND work_date >= ? AND status IN ('pending', 'succeeded')`,
@@ -1085,7 +1119,7 @@ export async function listEligibleLateRecordsForOrder(
 
   const records = candidates.map((rec) => {
     const alreadyOffset = usedKeys.has(`${rec.work_date}:${rec.punch_id}`);
-    const exceedsLimit = rec.late_minutes > order.maxMinutes;
+    const exceedsLimit = rec.late_minutes > freshOrder.maxMinutes;
     return {
       ...rec,
       already_offset: alreadyOffset,
@@ -1095,10 +1129,10 @@ export async function listEligibleLateRecordsForOrder(
   });
 
   return {
-    exchange_id: order.exchangeId,
-    product_id: order.productId,
-    product_name: order.productName,
-    max_minutes: order.maxMinutes,
+    exchange_id: freshOrder.exchangeId,
+    product_id: freshOrder.productId,
+    product_name: freshOrder.productName,
+    max_minutes: freshOrder.maxMinutes,
     window_from: win.fromDate,
     window_to: win.toDate,
     lookback_days: win.lookbackDays,
@@ -1126,8 +1160,8 @@ export async function applyLateOffsetWithOrder(
     throw new LateOffsetError('external_user_not_supported', '外部活动账号暂不支持钉钉考勤自动抵扣', 403);
   }
   const targetDate = String(workDate || '').trim();
-  const targetPunchId = String(punchId || '').trim();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate) || !/^\d+$/.test(targetPunchId)) {
+  const targetPunchId = parseCanonicalPunchId(punchId);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate) || !targetPunchId) {
     throw new LateOffsetError('invalid_punch_target', '请选择有效的迟到记录', 400);
   }
 
@@ -1350,7 +1384,20 @@ export async function applyLateOffsetWithOrder(
     }
     if (err instanceof LateOffsetError && (err.definitive === true || err.preDispatch === true)) {
       if (claim?.id != null) {
-        await releasePendingLateOffset(db, claim, sanitizePersistedOffsetError(err)).catch(() => {});
+        let released = false;
+        try {
+          released = await releasePendingLateOffset(db, claim, sanitizePersistedOffsetError(err));
+        } catch {
+          released = false;
+        }
+        if (!released) {
+          throw new LateOffsetError(
+            'late_offset_pending',
+            '该订单抵扣状态正在确认中，请稍后刷新查看',
+            409,
+            { definitive: false },
+          );
+        }
       }
       throw err;
     }
