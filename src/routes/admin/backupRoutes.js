@@ -39,6 +39,78 @@ export const GALA_BACKUP_TABLES = [
 
 export const VALID_LATE_OFFSET_STATUSES = new Set(['pending', 'succeeded', 'failed']);
 
+function parseExplicitPositiveTimestamp(value) {
+  if (value === null || value === undefined) return { provided: false, valid: true, value: null };
+  if (typeof value === 'boolean' || value === '' || (typeof value === 'string' && !/^\d+$/.test(value.trim()))) {
+    return { provided: true, valid: false, value: null };
+  }
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    return { provided: true, valid: false, value: null };
+  }
+  return { provided: true, valid: true, value: n };
+}
+
+export function validateBackupProductLateOffset(row, existing = null) {
+  const hasLateEnabled = Boolean(
+    row && Object.prototype.hasOwnProperty.call(row, 'late_offset_enabled') && row.late_offset_enabled !== undefined,
+  );
+  const hasLateMax = Boolean(
+    row && Object.prototype.hasOwnProperty.call(row, 'late_offset_max_minutes') && row.late_offset_max_minutes !== undefined,
+  );
+  const parseFlag = (v) => {
+    if (v === true || v === 1 || v === '1' || v === 'true' || v === 'on') return 1;
+    if (v === false || v === 0 || v === '0' || v === 'false' || v === 'off' || v === null || v === '') return 0;
+    return null;
+  };
+  let effectiveEnabled;
+  if (hasLateEnabled) {
+    effectiveEnabled = parseFlag(row.late_offset_enabled);
+    if (effectiveEnabled === null) {
+      return { error: 'invalid late_offset_enabled' };
+    }
+  } else {
+    effectiveEnabled = existing ? (parseFlag(existing.late_offset_enabled) ?? 0) : 0;
+  }
+
+  let effectiveMaxRaw;
+  if (hasLateMax) {
+    effectiveMaxRaw = row.late_offset_max_minutes;
+  } else if (hasLateEnabled && effectiveEnabled === 0) {
+    effectiveMaxRaw = null;
+  } else {
+    effectiveMaxRaw = existing ? existing.late_offset_max_minutes : null;
+  }
+
+  let effectiveMax = null;
+  if (effectiveMaxRaw !== null && effectiveMaxRaw !== undefined && String(effectiveMaxRaw).trim() !== '') {
+    if (typeof effectiveMaxRaw === 'boolean') {
+      return { error: 'invalid late_offset_max_minutes' };
+    }
+    const n = Number(effectiveMaxRaw);
+    if (!Number.isSafeInteger(n)) {
+      return { error: 'invalid late_offset_max_minutes' };
+    }
+    effectiveMax = n;
+  }
+
+  if (effectiveEnabled === 1) {
+    if (effectiveMax === null || effectiveMax < 1 || effectiveMax > 240) {
+      return { error: 'late_offset_max_minutes must be 1..240 when late_offset_enabled' };
+    }
+  } else if (effectiveMax !== null && (effectiveMax < 1 || effectiveMax > 240)) {
+    return { error: 'invalid late_offset_max_minutes' };
+  }
+
+  return {
+    error: null,
+    hasLateEnabled,
+    hasLateMax,
+    late_offset_enabled: effectiveEnabled,
+    late_offset_max_minutes: effectiveEnabled === 1 ? effectiveMax : null,
+  };
+}
+
 export function validateLateOffsetRowPreflight(row, { mode, redeemMap } = {}) {
   if (!row?.exchange_id || !row?.userid || !row?.work_date || !row?.punch_id) {
     return '缺少 exchange_id/userid/work_date/punch_id';
@@ -46,6 +118,12 @@ export function validateLateOffsetRowPreflight(row, { mode, redeemMap } = {}) {
   const st = row.status === null || row.status === undefined ? '' : String(row.status);
   if (!VALID_LATE_OFFSET_STATUSES.has(st)) {
     return `不支持的 status: ${st || '(空)'}`;
+  }
+  if (st === 'pending') {
+    const tsCheck = parseExplicitPositiveTimestamp(row.created_at);
+    if (tsCheck.provided && !tsCheck.valid) {
+      return 'pending 迟到抵扣的 created_at 必须为正整数时间戳';
+    }
   }
   if (mode === 'overwrite' && redeemMap) {
     const linked = redeemMap.get(String(row.exchange_id));
@@ -83,6 +161,13 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
       if (!VALID_LATE_OFFSET_STATUSES.has(rowStatus)) {
         throw new Error(`不支持的迟到抵扣状态: ${rowStatus || '(空)'}`);
       }
+      const createdCheck = parseExplicitPositiveTimestamp(row.created_at);
+      if (rowStatus === 'pending' && createdCheck.provided && !createdCheck.valid) {
+        throw new Error('pending 迟到抵扣的 created_at 必须为正整数时间戳');
+      }
+      const effectiveCreatedAt = createdCheck.provided && createdCheck.valid
+        ? createdCheck.value
+        : (row.created_at === null || row.created_at === undefined ? nowTs() : row.created_at);
       // 针对落库后的 redeems 结果校验活跃记录（overwrite 与 merge 均生效）。
       if (rowStatus === 'pending' || (rowStatus === 'succeeded' && !String(rowErrorMsg || '').startsWith('order_conflict:'))) {
         // eslint-disable-next-line no-await-in-loop
@@ -120,43 +205,43 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
               row.original_time_result ?? 'Late',
               rowApproveId,
               row.dingtalk_request_id ?? null,
-              rowStatus,
-              rowErrorMsg,
-              row.created_at ?? nowTs(),
-              row.completed_at ?? null,
-            ],
-          );
-        } else {
-          // eslint-disable-next-line no-await-in-loop
-          insRes = await tx.run(
-            `INSERT INTO attendance_late_offsets(exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
-            [
-              rowExchangeId,
-              rowUserid,
-              row.product_id ?? '',
-              row.product_name ?? '',
-              row.max_minutes ?? 0,
-              rowWorkDate,
-              rowPunchId,
-              row.plan_check_time ?? '',
-              row.original_check_time ?? '',
-              row.late_minutes ?? 0,
-              row.original_time_result ?? 'Late',
-              rowApproveId,
-              row.dingtalk_request_id ?? null,
-              rowStatus,
-              rowErrorMsg,
-              row.created_at ?? nowTs(),
-              row.completed_at ?? null,
-            ],
-          );
-        }
-        count += Number(insRes?.changes || 0);
-      } else {
-        // 合并导入不沿用来源自增 id，按业务键去重与冲突检测，避免 id 碰撞静默丢弃不同抵扣记录；
-        // 对 failed 历史记录按「一对一消费已存在等价行」保留同秒多次失败的重数，并保持重复导入幂等。
-        const rowCreatedAt = row.created_at ?? nowTs();
+                        rowStatus,
+                        rowErrorMsg,
+                        effectiveCreatedAt,
+                        row.completed_at ?? null,
+                      ],
+                    );
+                  } else {
+                    // eslint-disable-next-line no-await-in-loop
+                    insRes = await tx.run(
+                      `INSERT INTO attendance_late_offsets(exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+                      [
+                        rowExchangeId,
+                        rowUserid,
+                        row.product_id ?? '',
+                        row.product_name ?? '',
+                        row.max_minutes ?? 0,
+                        rowWorkDate,
+                        rowPunchId,
+                        row.plan_check_time ?? '',
+                        row.original_check_time ?? '',
+                        row.late_minutes ?? 0,
+                        row.original_time_result ?? 'Late',
+                        rowApproveId,
+                        row.dingtalk_request_id ?? null,
+                        rowStatus,
+                        rowErrorMsg,
+                        effectiveCreatedAt,
+                        row.completed_at ?? null,
+                      ],
+                    );
+                  }
+                  count += Number(insRes?.changes || 0);
+                } else {
+                  // 合并导入不沿用来源自增 id，按业务键去重与冲突检测，避免 id 碰撞静默丢弃不同抵扣记录；
+                  // 对 failed 历史记录按「一对一消费已存在等价行」保留同秒多次失败的重数，并保持重复导入幂等。
+                  const rowCreatedAt = effectiveCreatedAt;
         // eslint-disable-next-line no-await-in-loop
         const existingMatches = await tx.all(
           `SELECT id, exchange_id, userid, work_date, punch_id, status, dingtalk_approve_id, created_at, error_message
@@ -1646,7 +1731,19 @@ export function registerAdminBackupRoutes(router) {
 
       const mallProducts = requireArray('mall_products') || [];
       mallProducts.forEach((row, index) => {
-        if (!row?.product_id) pushPreflight('mall_products', index, '缺少 product_id');
+        if (!row?.product_id) {
+          pushPreflight('mall_products', index, '缺少 product_id');
+          return;
+        }
+        // 预检校验显式提供的迟到抵扣配置（1..240 分钟约束）；merge 时省略字段的最终有效值在事务内结合现存行再核验。
+        if (mode === 'overwrite' || Object.prototype.hasOwnProperty.call(row, 'late_offset_enabled') || Object.prototype.hasOwnProperty.call(row, 'late_offset_max_minutes')) {
+          const hasEnabled = Object.prototype.hasOwnProperty.call(row, 'late_offset_enabled') && row.late_offset_enabled !== undefined;
+          const hasMax = Object.prototype.hasOwnProperty.call(row, 'late_offset_max_minutes') && row.late_offset_max_minutes !== undefined;
+          if (mode === 'overwrite' || (hasEnabled && hasMax) || (hasEnabled && !hasMax && !row.late_offset_enabled) || (!hasEnabled && hasMax)) {
+            const check = validateBackupProductLateOffset(row, null);
+            if (check.error) pushPreflight('mall_products', index, check.error);
+          }
+        }
       });
 
       const charityProjects = requireArray('charity_projects') || [];
@@ -2298,12 +2395,18 @@ export function registerAdminBackupRoutes(router) {
             const row = rows[i];
             if (!row?.product_id) continue;
             try {
-              // 兼容旧版备份合并导入：若旧备份省略迟到抵扣列，ON CONFLICT 时保留现有商品配置；
-              // 仅在显式提供该列或插入新商品时采用传入值/默认值。
-              const hasLateEnabled = Object.prototype.hasOwnProperty.call(row, 'late_offset_enabled')
-                && row.late_offset_enabled !== undefined;
-              const hasLateMax = Object.prototype.hasOwnProperty.call(row, 'late_offset_max_minutes')
-                && row.late_offset_max_minutes !== undefined;
+              // 兼容旧版备份合并导入：若旧备份省略迟到抵扣列，结合数据库现有配置做 1..240 分钟约束校验并保留原配置。
+              const existingProd = mode === 'overwrite'
+                ? null
+                // eslint-disable-next-line no-await-in-loop
+                : await tx.get(
+                  'SELECT late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = $1 LIMIT 1',
+                  [row.product_id],
+                );
+              const validatedOffset = validateBackupProductLateOffset(row, existingProd);
+              if (validatedOffset.error) {
+                throw new Error(validatedOffset.error);
+              }
               // eslint-disable-next-line no-await-in-loop
               await execOrThrow(
                 tx,
@@ -2312,12 +2415,8 @@ export function registerAdminBackupRoutes(router) {
                  ON CONFLICT(product_id) DO UPDATE SET
                    product_name=excluded.product_name, bob_amount=excluded.bob_amount, stock=excluded.stock,
                    limit_per_user=excluded.limit_per_user, limit_round=excluded.limit_round, cdk_enabled=excluded.cdk_enabled,
-                   late_offset_enabled=CASE WHEN $16 THEN excluded.late_offset_enabled ELSE mall_products.late_offset_enabled END,
-                   late_offset_max_minutes=CASE
-                     WHEN $17 THEN excluded.late_offset_max_minutes
-                     WHEN $16 AND excluded.late_offset_enabled = 0 THEN NULL
-                     ELSE mall_products.late_offset_max_minutes
-                   END,
+                   late_offset_enabled=excluded.late_offset_enabled,
+                   late_offset_max_minutes=excluded.late_offset_max_minutes,
                    status=excluded.status, sort=excluded.sort,
                    image_url=excluded.image_url, remark=excluded.remark, updated_at=excluded.updated_at`,
                 [
@@ -2328,16 +2427,14 @@ export function registerAdminBackupRoutes(router) {
                   row.limit_per_user ?? 0,
                   row.limit_round ?? 1,
                   row.cdk_enabled ?? 0,
-                  row.late_offset_enabled ?? 0,
-                  row.late_offset_max_minutes ?? null,
+                  validatedOffset.late_offset_enabled,
+                  validatedOffset.late_offset_max_minutes,
                   row.status ?? 'on',
                   row.sort ?? null,
                   row.image_url ?? null,
                   row.remark ?? null,
                   row.created_at ?? nowTs(),
                   row.updated_at ?? nowTs(),
-                  hasLateEnabled,
-                  hasLateMax,
                 ],
                 `mall_products[${i}]`,
               );

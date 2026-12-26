@@ -492,6 +492,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_late_offsets_exchange_active
 CREATE UNIQUE INDEX IF NOT EXISTS idx_late_offsets_user_punch_active
   ON attendance_late_offsets(userid, work_date, punch_id)
   WHERE status IN ('pending', 'succeeded');
+CREATE INDEX IF NOT EXISTS idx_late_offsets_exchange_id
+  ON attendance_late_offsets(exchange_id);
 CREATE INDEX IF NOT EXISTS idx_late_offsets_user_date
   ON attendance_late_offsets(userid, work_date, status);
 

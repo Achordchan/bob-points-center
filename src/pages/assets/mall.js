@@ -1549,8 +1549,28 @@
   const lateOffsetUnresolvedIds = new Set();
   let lateOffsetLoadSeq = 0;
 
+  const TERMINAL_LATE_OFFSET_CODES = new Set([
+    'order_already_fulfilled',
+    'order_not_found',
+  ]);
+
   function isUnresolvedLateOffsetCode(code) {
     return UNRESOLVED_LATE_OFFSET_CODES.has(String(code || ''));
+  }
+
+  async function handleTerminalLateOffsetError(exchangeId, errCode) {
+    const code = String(errCode || '');
+    if (!TERMINAL_LATE_OFFSET_CODES.has(code)) return false;
+    setOrderLateOffsetUnresolved(exchangeId, false);
+    if (state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === String(exchangeId)) {
+      closeLateOffsetModal({ force: true });
+    }
+    showNotice(
+      code === 'order_already_fulfilled' ? '该迟到券已完成核销' : '该订单不存在或已变更',
+      code === 'order_already_fulfilled' ? 'success' : 'info',
+    );
+    await loadOrders();
+    return true;
   }
 
   function setOrderLateOffsetUnresolved(exchangeId, unresolved) {
@@ -1688,11 +1708,7 @@
       if (!resp?.data?.ok) {
         const errCode = resp?.data?.error || '';
         const msg = resp?.data?.message || errCode || '查询钉钉考勤失败，请稍后重试或使用核销二维码';
-        if (errCode === 'order_already_fulfilled') {
-          setOrderLateOffsetUnresolved(targetExchangeId, false);
-          closeLateOffsetModal({ force: true });
-          showNotice('该迟到券已完成核销', 'success');
-          await loadOrders();
+        if (await handleTerminalLateOffsetError(targetExchangeId, errCode)) {
           return;
         }
         // 未决态下若刷新遇到限流/服务端异常等非确定结果，必须保持按订单持久化的禁用锁，仅在服务端明确确认可用时才解除。
@@ -1784,11 +1800,12 @@
       if (!resp?.data?.ok) {
         const errCode = resp?.data?.error || '';
         const msg = resp?.data?.message || errCode || '抵扣失败，请稍后重试';
+        if (await handleTerminalLateOffsetError(submittedExchangeId, errCode)) {
+          return;
+        }
         const isUnresolved = isUnresolvedLateOffsetCode(errCode);
         if (isUnresolved) {
           setOrderLateOffsetUnresolved(submittedExchangeId, true);
-        } else if (errCode === 'order_already_fulfilled' || errCode === 'order_not_found') {
-          setOrderLateOffsetUnresolved(submittedExchangeId, false);
         }
         if (isSameOrder()) {
           if (errBox) errBox.textContent = msg;
