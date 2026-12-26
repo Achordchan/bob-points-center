@@ -1271,12 +1271,35 @@ export function registerAdminBackupRoutes(router) {
           backupMode,
         });
       }
+      // 独立校验：无论备份是否包含年会表，只要省略了 attendance_late_offsets 且在线库存在抵扣历史/未决预占，
+      // 覆盖导入会清空本地迟到抵扣记录（钉钉侧考勤不会回滚），必须显式 confirm_clear_late_offsets=true 才能继续。
+      const omitsLateOffsets = !Object.prototype.hasOwnProperty.call(backupData, 'attendance_late_offsets')
+        || backupData.attendance_late_offsets == null;
+      if (omitsLateOffsets && req.body?.confirm_clear_late_offsets !== true) {
+        const existingOffsets = await db.get('SELECT COUNT(*) AS cnt FROM attendance_late_offsets');
+        const existingOffsetCount = Number(existingOffsets?.cnt || 0);
+        if (existingOffsetCount > 0) {
+          const extraClearedTables = ['attendance_late_offsets'];
+          await failHistory('失败', { reason: 'confirm_clear_late_offsets_required', extraClearedTables, existingOffsetCount, backupMode });
+          return res.status(400).json({
+            error: `该旧版全量备份不含迟到券抵扣记录表（attendance_late_offsets），覆盖导入将清空在线库现有的 ${existingOffsetCount} 条抵扣/预占记录（已生效的钉钉考勤不会回滚）；请确认后传 confirm_clear_late_offsets=true 再导入`,
+            reason: 'confirm_clear_late_offsets_required',
+            extraClearedTables,
+            existing_late_offset_count: existingOffsetCount,
+            backupMode,
+          });
+        }
+      }
       // 当前格式的覆盖导入：各表行数必须与导出时记在 _meta.tables 里的一致（见 findGalaRowCountErrors）。
       // 被截短的数组（例如名单变成 []、中奖记录变成 []）在没有其他引用时校验发现不了：覆盖会恢复出残缺的活动，
       // 随后的完成状态补齐还会把原本待发的发币轮当成已发完。当前格式只有整库导出，没有按活动的部分备份。
       {
+        const metaTables = backup?._meta?.tables && typeof backup._meta.tables === 'object' ? backup._meta.tables : {};
+        const allowOmittedLateOffsets = omitsLateOffsets && !Object.hasOwn(metaTables, 'attendance_late_offsets');
+        const requiredTables = [...new Set([...FULL_TABLES, ...GALA_BACKUP_TABLES.map((t) => t.name)])]
+          .filter((name) => !(allowOmittedLateOffsets && name === 'attendance_late_offsets'));
         const countErrors = findGalaRowCountErrors(backupData, backup?._meta, {
-          required: [...new Set([...FULL_TABLES, ...GALA_BACKUP_TABLES.map((t) => t.name)])],
+          required: requiredTables,
         });
         if (countErrors.length) {
           await failHistory('失败', { reason: 'gala_row_count_mismatch', errors: countErrors, backupMode });
@@ -2046,6 +2069,12 @@ export function registerAdminBackupRoutes(router) {
             const row = rows[i];
             if (!row?.product_id) continue;
             try {
+              // 兼容旧版备份合并导入：若旧备份省略迟到抵扣列，ON CONFLICT 时保留现有商品配置；
+              // 仅在显式提供该列或插入新商品时采用传入值/默认值。
+              const hasLateEnabled = Object.prototype.hasOwnProperty.call(row, 'late_offset_enabled')
+                && row.late_offset_enabled !== undefined;
+              const hasLateMax = Object.prototype.hasOwnProperty.call(row, 'late_offset_max_minutes')
+                && row.late_offset_max_minutes !== undefined;
               // eslint-disable-next-line no-await-in-loop
               await execOrThrow(
                 tx,
@@ -2054,7 +2083,12 @@ export function registerAdminBackupRoutes(router) {
                  ON CONFLICT(product_id) DO UPDATE SET
                    product_name=excluded.product_name, bob_amount=excluded.bob_amount, stock=excluded.stock,
                    limit_per_user=excluded.limit_per_user, limit_round=excluded.limit_round, cdk_enabled=excluded.cdk_enabled,
-                   late_offset_enabled=excluded.late_offset_enabled, late_offset_max_minutes=excluded.late_offset_max_minutes,
+                   late_offset_enabled=CASE WHEN $16 THEN excluded.late_offset_enabled ELSE mall_products.late_offset_enabled END,
+                   late_offset_max_minutes=CASE
+                     WHEN $17 THEN excluded.late_offset_max_minutes
+                     WHEN $16 AND excluded.late_offset_enabled = 0 THEN NULL
+                     ELSE mall_products.late_offset_max_minutes
+                   END,
                    status=excluded.status, sort=excluded.sort,
                    image_url=excluded.image_url, remark=excluded.remark, updated_at=excluded.updated_at`,
                 [
@@ -2073,6 +2107,8 @@ export function registerAdminBackupRoutes(router) {
                   row.remark ?? null,
                   row.created_at ?? nowTs(),
                   row.updated_at ?? nowTs(),
+                  hasLateEnabled,
+                  hasLateMax,
                 ],
                 `mall_products[${i}]`,
               );
@@ -3048,71 +3084,130 @@ export function registerAdminBackupRoutes(router) {
 
           // attendance_late_offsets
           {
-            const rows = requireArray('attendance_late_offsets') || [];
+            const rowsRaw = requireArray('attendance_late_offsets');
+            const rows = rowsRaw || [];
             let count = 0;
             for (let i = 0; i < rows.length; i++) {
               const row = rows[i];
               if (!row?.exchange_id || !row?.userid || !row?.work_date || !row?.punch_id) continue;
+              const rowExchangeId = String(row.exchange_id);
+              const rowUserid = String(row.userid);
+              const rowWorkDate = String(row.work_date);
+              const rowPunchId = String(row.punch_id);
+              const rowStatus = String(row.status ?? 'pending');
+              const rowApproveId = String(row.dingtalk_approve_id ?? row.exchange_id);
               try {
-                if (row.id !== null && row.id !== undefined) {
-                  // eslint-disable-next-line no-await-in-loop
-                  await execOrThrow(
-                    tx,
-                    `INSERT INTO attendance_late_offsets(id, exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
-                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-                     ON CONFLICT DO NOTHING`,
-                    [
-                      row.id,
-                      row.exchange_id,
-                      row.userid,
-                      row.product_id ?? '',
-                      row.product_name ?? '',
-                      row.max_minutes ?? 0,
-                      row.work_date,
-                      String(row.punch_id),
-                      row.plan_check_time ?? '',
-                      row.original_check_time ?? '',
-                      row.late_minutes ?? 0,
-                      row.original_time_result ?? 'Late',
-                      row.dingtalk_approve_id ?? row.exchange_id,
-                      row.dingtalk_request_id ?? null,
-                      row.status ?? 'pending',
-                      row.error_message ?? null,
-                      row.created_at ?? nowTs(),
-                      row.completed_at ?? null,
-                    ],
-                    `attendance_late_offsets[${i}]`,
-                  );
+                if (mode === 'overwrite') {
+                  let insRes;
+                  if (row.id !== null && row.id !== undefined) {
+                    // eslint-disable-next-line no-await-in-loop
+                    insRes = await tx.run(
+                      `INSERT INTO attendance_late_offsets(id, exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+                      [
+                        row.id,
+                        rowExchangeId,
+                        rowUserid,
+                        row.product_id ?? '',
+                        row.product_name ?? '',
+                        row.max_minutes ?? 0,
+                        rowWorkDate,
+                        rowPunchId,
+                        row.plan_check_time ?? '',
+                        row.original_check_time ?? '',
+                        row.late_minutes ?? 0,
+                        row.original_time_result ?? 'Late',
+                        rowApproveId,
+                        row.dingtalk_request_id ?? null,
+                        rowStatus,
+                        row.error_message ?? null,
+                        row.created_at ?? nowTs(),
+                        row.completed_at ?? null,
+                      ],
+                    );
+                  } else {
+                    // eslint-disable-next-line no-await-in-loop
+                    insRes = await tx.run(
+                      `INSERT INTO attendance_late_offsets(exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+                      [
+                        rowExchangeId,
+                        rowUserid,
+                        row.product_id ?? '',
+                        row.product_name ?? '',
+                        row.max_minutes ?? 0,
+                        rowWorkDate,
+                        rowPunchId,
+                        row.plan_check_time ?? '',
+                        row.original_check_time ?? '',
+                        row.late_minutes ?? 0,
+                        row.original_time_result ?? 'Late',
+                        rowApproveId,
+                        row.dingtalk_request_id ?? null,
+                        rowStatus,
+                        row.error_message ?? null,
+                        row.created_at ?? nowTs(),
+                        row.completed_at ?? null,
+                      ],
+                    );
+                  }
+                  count += Number(insRes?.changes || 0);
                 } else {
+                  // 合并导入不沿用来源自增 id，按业务键去重与冲突检测，避免 id 碰撞静默丢弃不同抵扣记录。
                   // eslint-disable-next-line no-await-in-loop
-                  await execOrThrow(
-                    tx,
+                  const existingMatches = await tx.all(
+                    `SELECT id, exchange_id, userid, work_date, punch_id, status, dingtalk_approve_id
+                       FROM attendance_late_offsets
+                      WHERE exchange_id = $1
+                         OR (userid = $2 AND work_date = $3 AND punch_id = $4)`,
+                    [rowExchangeId, rowUserid, rowWorkDate, rowPunchId],
+                  );
+                  const equivalent = (existingMatches || []).find(
+                    (e) => String(e.exchange_id) === rowExchangeId
+                      && String(e.userid) === rowUserid
+                      && String(e.work_date) === rowWorkDate
+                      && String(e.punch_id) === rowPunchId
+                      && String(e.status) === rowStatus
+                      && String(e.dingtalk_approve_id || '') === rowApproveId,
+                  );
+                  if (equivalent) {
+                    continue;
+                  }
+                  const incomingActive = rowStatus === 'pending' || rowStatus === 'succeeded';
+                  const conflictingActive = incomingActive
+                    ? (existingMatches || []).find((e) => e.status === 'pending' || e.status === 'succeeded')
+                    : null;
+                  if (conflictingActive) {
+                    throw new Error(
+                      `迟到券抵扣记录冲突（exchange_id=${rowExchangeId}, userid=${rowUserid}, work_date=${rowWorkDate}, punch_id=${rowPunchId} 与现有记录 id=${conflictingActive.id} 不一致）`,
+                    );
+                  }
+                  // eslint-disable-next-line no-await-in-loop
+                  const insRes = await tx.run(
                     `INSERT INTO attendance_late_offsets(exchange_id, userid, product_id, product_name, max_minutes, work_date, punch_id, plan_check_time, original_check_time, late_minutes, original_time_result, dingtalk_approve_id, dingtalk_request_id, status, error_message, created_at, completed_at)
-                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
-                     ON CONFLICT DO NOTHING`,
+                     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
                     [
-                      row.exchange_id,
-                      row.userid,
+                      rowExchangeId,
+                      rowUserid,
                       row.product_id ?? '',
                       row.product_name ?? '',
                       row.max_minutes ?? 0,
-                      row.work_date,
-                      String(row.punch_id),
+                      rowWorkDate,
+                      rowPunchId,
                       row.plan_check_time ?? '',
                       row.original_check_time ?? '',
                       row.late_minutes ?? 0,
                       row.original_time_result ?? 'Late',
-                      row.dingtalk_approve_id ?? row.exchange_id,
+                      rowApproveId,
                       row.dingtalk_request_id ?? null,
-                      row.status ?? 'pending',
+                      rowStatus,
                       row.error_message ?? null,
                       row.created_at ?? nowTs(),
                       row.completed_at ?? null,
                     ],
-                    `attendance_late_offsets[${i}]`,
                   );
+                  count += Number(insRes?.changes || 0);
                 }
-                count++;
               } catch (err) {
                 markAndThrow('attendance_late_offsets', i, err);
               }

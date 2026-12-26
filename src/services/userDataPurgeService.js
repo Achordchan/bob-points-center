@@ -92,10 +92,18 @@ export async function purgeUserBusinessData(tx, userids, { protectUserids = [] }
     // eslint-disable-next-line no-await-in-loop
     await lockAttendanceRewardSlot(tx, { userid: slot.userid, work_date: slot.work_date });
   }
-  await tx.all(
-    `SELECT id FROM attendance_late_offsets WHERE userid IN (${placeholders}) ORDER BY id FOR UPDATE`,
+  const lockedOffsets = await tx.all(
+    `SELECT id, status FROM attendance_late_offsets WHERE userid IN (${placeholders}) ORDER BY id FOR UPDATE`,
     targets,
   );
+  // 存在未决(pending)迟到券抵扣时拒绝清理，避免在钉钉外部审批执行期间删除订单/预占导致无法对账和防刷失效。
+  const pendingOffsets = (lockedOffsets || []).filter((r) => String(r?.status || '') === 'pending');
+  if (pendingOffsets.length > 0) {
+    const err = new Error('存在进行中或待确认的迟到券抵扣，请等待对账完成后再清理用户数据');
+    err.code = 'pending_late_offset';
+    err.status = 409;
+    throw err;
+  }
   await tx.all(
     `SELECT userid FROM accounts WHERE userid IN (${placeholders}) ORDER BY userid FOR UPDATE`,
     targets,

@@ -1541,18 +1541,33 @@
     updateModalScrollLock();
   }
 
+  const UNRESOLVED_LATE_OFFSET_CODES = new Set([
+    'dingtalk_approve_check_uncertain',
+    'late_offset_finalize_pending',
+    'late_offset_pending',
+  ]);
+
+  function isUnresolvedLateOffsetCode(code) {
+    return UNRESOLVED_LATE_OFFSET_CODES.has(String(code || ''));
+  }
+
   function syncLateOffsetActionDisabled() {
     const busy = Boolean(state.lateOffsetBusy);
-    const ids = [
-      'btnLateOffsetClose',
-      'btnLateOffsetRefresh',
+    const unresolved = Boolean(state.lateOffsetUnresolved);
+    const closeBtn = document.getElementById('btnLateOffsetClose');
+    const refreshBtn = document.getElementById('btnLateOffsetRefresh');
+    if (closeBtn) closeBtn.disabled = busy;
+    if (refreshBtn) refreshBtn.disabled = busy;
+
+    const blockedIds = [
       'btnLateOffsetShowQr',
       'btnLateOffsetMarket',
       'btnLateOffsetRefund',
+      'btnLateOffsetConfirm',
     ];
-    ids.forEach((id) => {
+    blockedIds.forEach((id) => {
       const el = document.getElementById(id);
-      if (el) el.disabled = busy;
+      if (el) el.disabled = busy || unresolved;
     });
   }
 
@@ -1562,6 +1577,7 @@
     state.lateOffsetRecords = [];
     state.lateOffsetSelected = null;
     state.lateOffsetBusy = false;
+    state.lateOffsetUnresolved = false;
     syncLateOffsetActionDisabled();
     setLateOffsetModalVisible(false);
   }
@@ -1592,7 +1608,7 @@
     list.innerHTML = rows.map((r) => {
       const key = `${r.work_date}:${r.punch_id}`;
       const selected = selKey && key === selKey;
-      const disabled = !r.eligible || state.lateOffsetBusy;
+      const disabled = !r.eligible || state.lateOffsetBusy || state.lateOffsetUnresolved;
       const origT = String(r.user_check_time || '').slice(11, 16) || '-';
       const planT = String(r.plan_check_time || '').slice(11, 16) || '-';
       let badgeHtml = `<span class="lateOffsetBadge">迟到 ${Number(r.late_minutes || 0)} 分钟</span>`;
@@ -1616,10 +1632,12 @@
     if (actionWrap && confirmBtn) {
       if (state.lateOffsetSelected) {
         actionWrap.classList.remove('hidden');
-        confirmBtn.disabled = state.lateOffsetBusy;
+        confirmBtn.disabled = Boolean(state.lateOffsetBusy || state.lateOffsetUnresolved);
         confirmBtn.textContent = state.lateOffsetBusy
           ? '正在同步钉钉考勤…'
-          : `确认抵扣 ${state.lateOffsetSelected.work_date}（迟到 ${Number(state.lateOffsetSelected.late_minutes || 0)} 分钟）`;
+          : (state.lateOffsetUnresolved
+              ? '状态待确认，请点击刷新查看'
+              : `确认抵扣 ${state.lateOffsetSelected.work_date}（迟到 ${Number(state.lateOffsetSelected.late_minutes || 0)} 分钟）`);
       } else {
         actionWrap.classList.add('hidden');
       }
@@ -1643,11 +1661,16 @@
       const resp = await safeFetchJson(`/mall/orders/${encodeURIComponent(orderRow.exchange_id)}/late-records${qs}`);
       if (!state.lateOffsetOrder || String(state.lateOffsetOrder.exchange_id) !== String(orderRow.exchange_id)) return;
       if (!resp?.data?.ok) {
-        const msg = resp?.data?.message || resp?.data?.error || '查询钉钉考勤失败，请稍后重试或使用核销二维码';
+        const errCode = resp?.data?.error || '';
+        const msg = resp?.data?.message || errCode || '查询钉钉考勤失败，请稍后重试或使用核销二维码';
+        state.lateOffsetUnresolved = isUnresolvedLateOffsetCode(errCode);
+        syncLateOffsetActionDisabled();
         if (errBox) errBox.textContent = msg;
         if (list) list.innerHTML = '';
         return;
       }
+      state.lateOffsetUnresolved = false;
+      syncLateOffsetActionDisabled();
       const d = resp.data.data || {};
       if (winBox && d.window_from && d.window_to) {
         winBox.textContent = `${d.window_from} 至 ${d.window_to}`;
@@ -1665,6 +1688,7 @@
     state.lateOffsetRecords = [];
     state.lateOffsetSelected = null;
     state.lateOffsetBusy = false;
+    state.lateOffsetUnresolved = false;
     syncLateOffsetActionDisabled();
 
     const titleBox = document.getElementById('lateOffsetTitle');
@@ -1689,7 +1713,7 @@
   async function submitLateOffset() {
     const order = state.lateOffsetOrder;
     const selected = state.lateOffsetSelected;
-    if (!order?.exchange_id || !selected || state.lateOffsetBusy) return;
+    if (!order?.exchange_id || !selected || state.lateOffsetBusy || state.lateOffsetUnresolved) return;
     const submittedExchangeId = String(order.exchange_id);
     const isSameOrder = () => Boolean(state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === submittedExchangeId);
     const errBox = document.getElementById('lateOffsetErr');
@@ -1707,9 +1731,11 @@
         }),
       });
       if (!resp?.data?.ok) {
-        const msg = resp?.data?.message || resp?.data?.error || '抵扣失败，请稍后重试';
+        const errCode = resp?.data?.error || '';
+        const msg = resp?.data?.message || errCode || '抵扣失败，请稍后重试';
         if (isSameOrder()) {
           if (errBox) errBox.textContent = msg;
+          state.lateOffsetUnresolved = isUnresolvedLateOffsetCode(errCode);
           state.lateOffsetBusy = false;
           syncLateOffsetActionDisabled();
           renderLateOffsetRecords();
@@ -1724,6 +1750,7 @@
     } catch (err) {
       if (isSameOrder()) {
         if (errBox) errBox.textContent = String(err?.message || err || '网络异常，请重试');
+        state.lateOffsetUnresolved = true;
         state.lateOffsetBusy = false;
         syncLateOffsetActionDisabled();
         renderLateOffsetRecords();
@@ -6545,7 +6572,7 @@
             }
           });
           document.getElementById('lateOffsetList')?.addEventListener('click', (ev) => {
-            if (state.lateOffsetBusy) return;
+            if (state.lateOffsetBusy || state.lateOffsetUnresolved) return;
             const btn = ev?.target?.closest ? ev.target.closest('.lateOffsetItem') : null;
             if (!btn || btn.disabled) return;
             const wd = btn.getAttribute('data-late-work-date') || '';
@@ -6558,7 +6585,7 @@
           });
           document.getElementById('btnLateOffsetConfirm')?.addEventListener('click', submitLateOffset);
           document.getElementById('btnLateOffsetShowQr')?.addEventListener('click', () => {
-            if (state.lateOffsetBusy) return;
+            if (state.lateOffsetBusy || state.lateOffsetUnresolved) return;
             const row = state.lateOffsetOrder;
             if (!row) return;
             closeLateOffsetModal();
@@ -6581,14 +6608,14 @@
             });
           });
           document.getElementById('btnLateOffsetMarket')?.addEventListener('click', () => {
-            if (state.lateOffsetBusy) return;
+            if (state.lateOffsetBusy || state.lateOffsetUnresolved) return;
             const row = state.lateOffsetOrder;
             if (!row) return;
             closeLateOffsetModal();
             listMarketOrder(row.exchange_id);
           });
           document.getElementById('btnLateOffsetRefund')?.addEventListener('click', () => {
-            if (state.lateOffsetBusy) return;
+            if (state.lateOffsetBusy || state.lateOffsetUnresolved) return;
             closeLateOffsetModal();
             showNotice('不退，哈哈哈', 'info');
           });

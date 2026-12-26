@@ -1938,6 +1938,9 @@ export function adminRouter() {
       publishMallRealtimeResetForUser(userid, 'reset_user');
       return res.json({ ok: true, counts: result.counts || {} });
     } catch (err) {
+      if (err?.code === 'pending_late_offset' || err?.status === 409) {
+        return res.status(409).json({ error: String(err?.message || err), code: err?.code || 'pending_late_offset' });
+      }
       return res.status(500).json({ error: String(err?.message || err) });
     }
   });
@@ -1970,6 +1973,9 @@ export function adminRouter() {
       publishMallRealtimeFullRefresh('reset_all');
       return res.json({ ok: true, protected_admins: fixedAdminIds.length, counts: result.counts || {}, targets: targets.length });
     } catch (err) {
+      if (err?.code === 'pending_late_offset' || err?.status === 409) {
+        return res.status(409).json({ error: String(err?.message || err), code: err?.code || 'pending_late_offset' });
+      }
       return res.status(500).json({ error: String(err?.message || err) });
     }
   });
@@ -2040,6 +2046,9 @@ export function adminRouter() {
       }
       return res.json({ ok: true, deleted: result?.deleted_users ?? 0, counts: result?.counts || {} });
     } catch (err) {
+      if (err?.code === 'pending_late_offset' || err?.status === 409) {
+        return res.status(409).json({ error: String(err?.message || err), code: err?.code || 'pending_late_offset' });
+      }
       return res.status(500).json({ error: String(err?.message || err) });
     }
   });

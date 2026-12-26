@@ -756,6 +756,9 @@ export function registerAdminSettingsRoutes(router) {
         counts: result?.counts || {},
       });
     } catch (err) {
+      if (err?.code === 'pending_late_offset' || err?.status === 409) {
+        return res.status(409).json({ error: String(err?.message || err), code: err?.code || 'pending_late_offset' });
+      }
       return res.status(500).json({ error: String(err?.message || err) });
     }
   });

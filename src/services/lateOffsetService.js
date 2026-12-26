@@ -2,7 +2,7 @@
 // 流程：校验待核销迟到券 → 对账未决预占 → 查询钉钉近期迟到上班卡（仅 Late/SeriousLate，不含缺卡）→
 // 预占防重记录（参与考勤奖励槽位锁）→ 调用钉钉 topapi/attendance/approve/check 写回准点打卡 →
 // 明确确认成功后原子核销订单、写审计日志、发送 BOB 币机器人私聊回执；
-// 遇不确定网络/响应失败保留预占，由 getupdatedata 对账收口。
+// 遇不确定网络/响应失败保留预占，由 getupdatedata 按 approve_id 关联对账收口。
 import { getAccessToken } from './dingtalkService.js';
 import { getDingtalkConnectionSettings, applyDingtalkConnectionSettings, getLateOffsetSettings } from './systemSettings.js';
 import { getUserName, sendOrQueueNotify } from './notifyOpsService.js';
@@ -14,10 +14,16 @@ const CST_OFFSET_MS = 8 * 3600 * 1000;
 const DAY_MS = 24 * 3600 * 1000;
 const LIST_CACHE_TTL_MS = 60 * 1000;
 const LIST_CACHE_MAX_ENTRIES = 500;
-const DEFAULT_STALE_PENDING_SECONDS = 15;
+// 钉钉补卡请求硬超时 15 秒；租约/陈旧阈值 60 秒（远大于请求超时），避免对账释放仍在执行的请求。
+const DINGTALK_APPROVE_TIMEOUT_MS = 15 * 1000;
+const DINGTALK_QUERY_TIMEOUT_MS = 10 * 1000;
+const DINGTALK_RECONCILE_TIMEOUT_MS = 5 * 1000;
+const DEFAULT_STALE_PENDING_SECONDS = 60;
 const ELIGIBLE_LATE_RESULTS = new Set(['Late', 'SeriousLate']);
 
 const userLateListCache = new Map();
+// 记录本进程正在执行外部 approve/check 的 claim id，防止并发对账误释放进行中的预占。
+const inFlightClaimIds = new Set();
 
 export class LateOffsetError extends Error {
   constructor(code, message, status = 400, { definitive = false } = {}) {
@@ -126,16 +132,19 @@ async function resolveEffectiveDingtalkCfg(db, cfg) {
   return applyDingtalkConnectionSettings(cfg, dtSettings);
 }
 
-function hasExplicitErrcode(data) {
-  return Boolean(
-    data
-    && typeof data === 'object'
-    && !Array.isArray(data)
-    && Object.prototype.hasOwnProperty.call(data, 'errcode')
-    && data.errcode !== null
-    && data.errcode !== ''
-    && Number.isInteger(Number(data.errcode)),
-  );
+// 严格解析钉钉 errcode：仅接受安全整数或纯整数字符串，拒绝 false / [] / 空白字符串 / null 等隐式转为 0 的畸形值。
+export function parseExplicitErrcode(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  if (!Object.prototype.hasOwnProperty.call(data, 'errcode')) return null;
+  const raw = data.errcode;
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) ? raw : null;
+  }
+  if (typeof raw === 'string' && /^-?\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 export function parseDingtalkApproveCheckResponse(respOk, status, rawText) {
@@ -158,18 +167,17 @@ export function parseDingtalkApproveCheckResponse(respOk, status, rawText) {
       { definitive: false },
     );
   }
-  const hasCode = hasExplicitErrcode(data);
-  if (hasCode && Number(data.errcode) !== 0) {
-    const code = Number(data.errcode);
+  const errcode = parseExplicitErrcode(data);
+  if (errcode !== null && errcode !== 0) {
     const rawMsg = String(data.errmsg || `HTTP ${status}`);
     throw new LateOffsetError(
       'dingtalk_approve_check_failed',
-      humanizeDingtalkError(code, rawMsg, '钉钉考勤修正失败'),
+      humanizeDingtalkError(errcode, rawMsg, '钉钉考勤修正失败'),
       502,
       { definitive: true },
     );
   }
-  if (!respOk || !hasCode || Number(data.errcode) !== 0) {
+  if (!respOk || errcode !== 0) {
     throw new LateOffsetError(
       'dingtalk_approve_check_ambiguous',
       '钉钉考勤未返回明确确认，状态待确认，请稍后刷新查看',
@@ -181,6 +189,13 @@ export function parseDingtalkApproveCheckResponse(respOk, status, rawText) {
     ok: true,
     requestId: data.request_id ? String(data.request_id) : '',
   };
+}
+
+function buildTimeoutSignal(timeoutMs) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && Number(timeoutMs) > 0) {
+    return AbortSignal.timeout(Number(timeoutMs));
+  }
+  return undefined;
 }
 
 async function defaultFetchDingtalkAttendance(db, cfg, { userid, fromDate, toDate }) {
@@ -195,6 +210,7 @@ async function defaultFetchDingtalkAttendance(db, cfg, { userid, fromDate, toDat
       const resp = await fetch(`https://oapi.dingtalk.com/attendance/list?access_token=${encodeURIComponent(token)}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: buildTimeoutSignal(DINGTALK_QUERY_TIMEOUT_MS),
         body: JSON.stringify({
           workDateFrom: chunk.from,
           workDateTo: chunk.to,
@@ -206,8 +222,9 @@ async function defaultFetchDingtalkAttendance(db, cfg, { userid, fromDate, toDat
       const text = await resp.text();
       let data = null;
       try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-      if (!resp.ok || !hasExplicitErrcode(data) || Number(data.errcode) !== 0) {
-        const code = hasExplicitErrcode(data) ? Number(data.errcode) : 0;
+      const errcode = parseExplicitErrcode(data);
+      if (!resp.ok || errcode !== 0) {
+        const code = errcode !== null ? errcode : 0;
         const rawMsg = String(data?.errmsg || `HTTP ${resp.status}`);
         throw new LateOffsetError('dingtalk_attendance_query_failed', humanizeDingtalkError(code, rawMsg, '查询钉钉考勤失败'), 502);
       }
@@ -220,24 +237,26 @@ async function defaultFetchDingtalkAttendance(db, cfg, { userid, fromDate, toDat
   return all;
 }
 
-export async function defaultCallDingtalkApproveCheck(db, cfg, payload) {
+export async function defaultCallDingtalkApproveCheck(db, cfg, payload, { timeoutMs = DINGTALK_APPROVE_TIMEOUT_MS } = {}) {
   const effCfg = await resolveEffectiveDingtalkCfg(db, cfg);
   const token = await getAccessToken(effCfg);
   const resp = await fetch(`https://oapi.dingtalk.com/topapi/attendance/approve/check?access_token=${encodeURIComponent(token)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: buildTimeoutSignal(timeoutMs),
     body: JSON.stringify(payload),
   });
   const text = await resp.text();
   return parseDingtalkApproveCheckResponse(resp.ok, resp.status, text);
 }
 
-async function defaultFetchDingtalkUpdateData(db, cfg, { userid, workDate }) {
+async function defaultFetchDingtalkUpdateData(db, cfg, { userid, workDate, timeoutMs = DINGTALK_RECONCILE_TIMEOUT_MS }) {
   const effCfg = await resolveEffectiveDingtalkCfg(db, cfg);
   const token = await getAccessToken(effCfg);
   const resp = await fetch(`https://oapi.dingtalk.com/topapi/attendance/getupdatedata?access_token=${encodeURIComponent(token)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: buildTimeoutSignal(timeoutMs),
     body: JSON.stringify({
       userid: String(userid),
       work_date: `${String(workDate).slice(0, 10)} 00:00:00`,
@@ -246,8 +265,9 @@ async function defaultFetchDingtalkUpdateData(db, cfg, { userid, workDate }) {
   const text = await resp.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-  if (!resp.ok || !hasExplicitErrcode(data) || Number(data.errcode) !== 0 || !data.result || typeof data.result !== 'object') {
-    const code = hasExplicitErrcode(data) ? Number(data.errcode) : 0;
+  const errcode = parseExplicitErrcode(data);
+  if (!resp.ok || errcode !== 0 || !data?.result || typeof data.result !== 'object') {
+    const code = errcode !== null ? errcode : 0;
     const rawMsg = String(data?.errmsg || `HTTP ${resp.status}`);
     throw new LateOffsetError('dingtalk_reconcile_query_failed', humanizeDingtalkError(code, rawMsg, '对账钉钉考勤状态失败'), 502);
   }
@@ -371,17 +391,21 @@ async function finalizeConfirmedLateOffset(
 ) {
   const completedAt = Math.floor(Number(now) / 1000);
   const txResult = await db.transaction(async (tx) => {
-    // 加锁顺序与预约/清理一致：redeems → attendance_reward_slot → attendance_late_offsets
+    // 加锁顺序与预约/清理一致：先单独锁 redeems，再另起语句查上架状态，确保 READ COMMITTED 看到等锁期间新提交的挂单。
     const lockedOrder = await tx.get(
-      `SELECT r.exchange_id, r.userid, r.fulfilled_at, r.fulfilled_by,
-              CASE WHEN l.listing_id IS NOT NULL THEN 1 ELSE 0 END AS is_listed
-         FROM redeems r
-         LEFT JOIN mall_order_listings l ON l.exchange_id = r.exchange_id AND l.status = 'active'
-        WHERE r.exchange_id = ?
+      `SELECT exchange_id, userid, fulfilled_at, fulfilled_by
+         FROM redeems
+        WHERE exchange_id = ?
         LIMIT 1
-        FOR UPDATE OF r`,
+        FOR UPDATE`,
       [claim.exchange_id],
     );
+    const activeListing = lockedOrder
+      ? await tx.get(
+          `SELECT listing_id FROM mall_order_listings WHERE exchange_id = ? AND status = 'active' LIMIT 1`,
+          [claim.exchange_id],
+        )
+      : null;
     await lockAttendanceRewardSlot(tx, { userid: claim.userid, work_date: claim.work_date });
     const lockedClaim = await tx.get(
       `SELECT * FROM attendance_late_offsets WHERE id = ? LIMIT 1 FOR UPDATE`,
@@ -390,13 +414,24 @@ async function finalizeConfirmedLateOffset(
     if (!lockedClaim) {
       throw new LateOffsetError('claim_not_found', '抵扣记录不存在', 404);
     }
-    if (String(lockedClaim.status || '') === 'succeeded') {
+    const currentStatus = String(lockedClaim.status || '');
+    if (currentStatus === 'succeeded') {
       return {
         alreadySucceeded: true,
+        releasedConflict: false,
         conflictReason: lockedClaim.error_message && String(lockedClaim.error_message).startsWith('order_conflict:')
           ? String(lockedClaim.error_message)
           : null,
         completedAt: Number(lockedClaim.completed_at || completedAt),
+      };
+    }
+    // 只允许 pending -> succeeded；若预占已被释放(failed)，绝不复活或二次消费订单。
+    if (currentStatus !== 'pending') {
+      return {
+        alreadySucceeded: false,
+        releasedConflict: true,
+        conflictReason: `claim_status_${currentStatus || 'unknown'}`,
+        completedAt,
       };
     }
 
@@ -405,7 +440,7 @@ async function finalizeConfirmedLateOffset(
       conflictReason = 'order_conflict:order_missing';
     } else if (String(lockedOrder.userid || '') !== String(claim.userid || '')) {
       conflictReason = 'order_conflict:owner_changed';
-    } else if (Number(lockedOrder.is_listed || 0) === 1) {
+    } else if (activeListing) {
       conflictReason = 'order_conflict:order_listed';
     } else if (lockedOrder.fulfilled_at !== null && lockedOrder.fulfilled_at !== undefined) {
       if (String(lockedOrder.fulfilled_by || '') !== 'system:late_offset') {
@@ -431,14 +466,42 @@ async function finalizeConfirmedLateOffset(
               dingtalk_request_id = COALESCE(?, dingtalk_request_id),
               completed_at = ?,
               error_message = ?
-        WHERE id = ?`,
+        WHERE id = ? AND status = 'pending'`,
       [requestId || claim.dingtalk_request_id || null, completedAt, conflictReason, claim.id],
     );
 
-    return { alreadySucceeded: false, conflictReason, completedAt };
+    return { alreadySucceeded: false, releasedConflict: false, conflictReason, completedAt };
   });
 
   clearLateOffsetCache(claim.userid);
+
+  if (txResult.releasedConflict) {
+    const userName = await getUserName(db, claim.userid).catch(() => claim.userid);
+    await safeAppendAuditLog(db, {
+      eventType: 'late_offset_conflict',
+      actorType: source === 'reconcile' ? 'system' : 'web',
+      actorId: claim.userid,
+      actorName: userName,
+      method: 'POST',
+      path: `/mall/orders/${claim.exchange_id}/late-offset`,
+      statusCode: 409,
+      message: `迟到券抵扣对账冲突（${txResult.conflictReason}）：原预占已释放，拒绝覆盖或消费订单`,
+      payload: {
+        exchange_id: claim.exchange_id,
+        claim_id: claim.id,
+        userid: claim.userid,
+        work_date: claim.work_date,
+        punch_id: claim.punch_id,
+        conflict_reason: txResult.conflictReason,
+        source,
+      },
+    });
+    throw new LateOffsetError(
+      'claim_already_released',
+      '该抵扣预占已释放，无法继续落盘，请联系管理员核对或重新发起',
+      409,
+    );
+  }
 
   if (txResult.conflictReason) {
     const userName = await getUserName(db, claim.userid).catch(() => claim.userid);
@@ -559,11 +622,15 @@ export async function reconcilePendingLateOffsets(
     notifyFn = sendOrQueueNotify,
     now = Date.now(),
     staleSeconds = DEFAULT_STALE_PENDING_SECONDS,
+    maxLookups = Infinity,
+    timeoutMs = DINGTALK_RECONCILE_TIMEOUT_MS,
+    budgetMs = Infinity,
   } = {},
 ) {
   const uid = String(userid || '').trim();
   if (!uid) return { reconciled: [] };
   const nowSec = Math.floor(Number(now) / 1000);
+  const startWall = Date.now();
   const params = [uid];
   let where = `WHERE userid = ? AND status = 'pending'`;
   if (exchangeId) {
@@ -576,15 +643,25 @@ export async function reconcilePendingLateOffsets(
   );
   if (!pendingRows || !pendingRows.length) return { reconciled: [] };
 
-  const fetcher = getUpdateDataFn || ((args) => defaultFetchDingtalkUpdateData(db, cfg, args));
+  const fetcher = getUpdateDataFn || ((args) => defaultFetchDingtalkUpdateData(db, cfg, { ...args, timeoutMs }));
   const reconciled = [];
+  let externalLookups = 0;
 
   for (const claim of pendingRows) {
+    if (Number.isFinite(budgetMs) && Date.now() - startWall >= budgetMs) {
+      break;
+    }
+    // 仍在当前进程执行 approve/check 的预占绝不允许对账释放或提前干预。
+    if (claim.id != null && inFlightClaimIds.has(claim.id)) {
+      reconciled.push({ id: claim.id, exchange_id: claim.exchange_id, outcome: 'in_flight' });
+      continue;
+    }
+
     const errText = String(claim.error_message || '');
     const createdAt = Number(claim.created_at || 0);
     const isMarkedError = Boolean(errText);
-    const isStale = createdAt > 0 && nowSec - createdAt >= staleSeconds;
-    if (!isMarkedError && !isStale) {
+    const leaseExpired = createdAt > 0 && nowSec - createdAt >= staleSeconds;
+    if (!isMarkedError && !leaseExpired) {
       continue;
     }
 
@@ -605,6 +682,11 @@ export async function reconcilePendingLateOffsets(
       continue;
     }
 
+    if (externalLookups >= maxLookups) {
+      break;
+    }
+    externalLookups += 1;
+
     let updateData;
     try {
       updateData = await fetcher({ userid: claim.userid, workDate: claim.work_date });
@@ -613,19 +695,18 @@ export async function reconcilePendingLateOffsets(
       continue;
     }
 
-    const approveList = Array.isArray(updateData?.approve_list) ? updateData.approve_list : [];
+    // 必须通过持久化的 dingtalk_approve_id (procInst_id) 关联本次券抵扣，
+    // 绝不把员工自行发起的其他手工补卡审批 (source_type=APPROVE) 误算成本次迟到券生效。
+    const hasApproveList = Array.isArray(updateData?.approve_list);
+    const approveList = hasApproveList ? updateData.approve_list : [];
     const attendanceList = Array.isArray(updateData?.attendance_result_list) ? updateData.attendance_result_list : null;
-    const approvedById = approveList.some((a) => String(a?.procInst_id || '') === String(claim.dingtalk_approve_id || ''));
-    const punchRow = Array.isArray(attendanceList)
-      ? attendanceList.find((r) => String(r?.plan_id ?? '') === String(claim.punch_id))
-      : null;
-    const punchApproved = Boolean(
-      punchRow
-      && String(punchRow.source_type || '').trim().toUpperCase() === 'APPROVE'
-      && String(punchRow.time_result || '').trim() === 'Normal',
+    const expectedApproveId = String(claim.dingtalk_approve_id || '').trim();
+    const approvedById = Boolean(
+      expectedApproveId
+      && approveList.some((a) => String(a?.procInst_id || '').trim() === expectedApproveId),
     );
 
-    if (approvedById || punchApproved) {
+    if (approvedById) {
       try {
         const res = await finalizeConfirmedLateOffset(db, cfg, {
           claim,
@@ -641,16 +722,21 @@ export async function reconcilePendingLateOffsets(
       continue;
     }
 
-    const punchConfirmedUnchanged = Boolean(
-      punchRow && String(punchRow.source_type || '').trim().toUpperCase() !== 'APPROVE',
+    // 仅当租约已到期（远超请求超时与钉钉生效窗口）、目标打卡记录明确存在、来源非空且非 APPROVE、
+    // 且考勤结果仍与原迟到结果一致时，才确信本次补卡未生效并释放预占；其余情况一律保留 pending。
+    const punchRow = Array.isArray(attendanceList)
+      ? attendanceList.find((r) => String(r?.plan_id ?? '') === String(claim.punch_id))
+      : null;
+    const punchSource = punchRow ? String(punchRow.source_type || '').trim().toUpperCase() : '';
+    const punchResult = punchRow ? String(punchRow.time_result || '').trim() : '';
+    const expectedOriginalResult = String(claim.original_time_result || '').trim();
+    const matchesOriginalLate = Boolean(
+      punchResult
+      && ELIGIBLE_LATE_RESULTS.has(punchResult)
+      && (!expectedOriginalResult || punchResult === expectedOriginalResult),
     );
-    const listAuthoritativelyClean = Boolean(
-      Array.isArray(attendanceList)
-      && attendanceList.length > 0
-      && !punchRow
-      && isStale,
-    );
-    if (punchConfirmedUnchanged || listAuthoritativelyClean) {
+
+    if (leaseExpired && hasApproveList && punchRow && punchSource && punchSource !== 'APPROVE' && matchesOriginalLate) {
       await releasePendingLateOffset(db, claim, 'reconciled_not_applied');
       reconciled.push({ id: claim.id, exchange_id: claim.exchange_id, outcome: 'released' });
     } else {
@@ -745,7 +831,7 @@ export async function applyLateOffsetWithOrder(
   }
 
   const nowMs = now ?? Date.now();
-  // 先对账可能存在的陈旧/未决抵扣，若之前已实际生效则直接幂等返回或释放失败预占。
+  // 先对账可能存在的陈旧/未决抵扣，若之前已实际生效则直接幂等返回或释放已证实未生效的预占。
   const recOut = await reconcilePendingLateOffsets(db, cfg, {
     userid,
     exchangeId,
@@ -796,18 +882,15 @@ export async function applyLateOffsetWithOrder(
     );
   }
 
-  // 第一阶段事务：按「redeems → attendance_reward_slot」顺序加锁并预占 pending 记录，
-  // 防止与扫码核销、二手转售或早起打卡奖励并发竞态。
+  // 第一阶段事务：先单独锁 redeems，再另起语句复查活跃挂单，最后锁考勤奖励槽位并预占 pending 记录。
   let claim = null;
   await db.transaction(async (tx) => {
     const locked = await tx.get(
-      `SELECT r.exchange_id, r.userid, r.fulfilled_at,
-              CASE WHEN l.listing_id IS NOT NULL THEN 1 ELSE 0 END AS is_listed
-         FROM redeems r
-         LEFT JOIN mall_order_listings l ON l.exchange_id = r.exchange_id AND l.status = 'active'
-        WHERE r.exchange_id = ?
+      `SELECT exchange_id, userid, fulfilled_at
+         FROM redeems
+        WHERE exchange_id = ?
         LIMIT 1
-        FOR UPDATE OF r`,
+        FOR UPDATE`,
       [order.exchangeId],
     );
     if (!locked || String(locked.userid) !== String(userid)) {
@@ -816,7 +899,11 @@ export async function applyLateOffsetWithOrder(
     if (locked.fulfilled_at !== null && locked.fulfilled_at !== undefined) {
       throw new LateOffsetError('order_already_fulfilled', '该订单已核销', 409);
     }
-    if (Number(locked.is_listed || 0) === 1) {
+    const activeListing = await tx.get(
+      `SELECT listing_id FROM mall_order_listings WHERE exchange_id = ? AND status = 'active' LIMIT 1`,
+      [order.exchangeId],
+    );
+    if (activeListing) {
       throw new LateOffsetError('order_listed_in_market', '该订单正在市场上架，请先下架后再抵扣', 409);
     }
 
@@ -857,6 +944,7 @@ export async function applyLateOffsetWithOrder(
         plan_check_time: matched.plan_check_time,
         original_check_time: matched.user_check_time,
         late_minutes: matched.late_minutes,
+        original_time_result: matched.time_result,
         dingtalk_approve_id: order.exchangeId,
         dingtalk_request_id: null,
       };
@@ -868,9 +956,9 @@ export async function applyLateOffsetWithOrder(
     }
   });
 
-  // 第二阶段：调用钉钉通知补卡通过。
+  // 第二阶段：调用钉钉通知补卡通过（带硬超时与进程内在途登记）。
   // 仅当钉钉返回明确业务拒绝（definitive=true）时才释放预占；
-  // 网络断开、超时、解析异常或缺少明确 errcode 时保留 pending 预占，等待 getupdatedata 对账。
+  // 网络断开、超时、解析异常或缺少明确整型 errcode 时保留 pending 预占，等待 getupdatedata 对账。
   const baseUrl = String(cfg?.serverBaseUrl || 'https://b.achord.cn').replace(/\/+$/, '');
   const dingtalkPayload = {
     userid,
@@ -884,6 +972,7 @@ export async function applyLateOffsetWithOrder(
   };
 
   let dtResult;
+  if (claim?.id != null) inFlightClaimIds.add(claim.id);
   try {
     const caller = approveCheckFn || ((p) => defaultCallDingtalkApproveCheck(db, cfg, p));
     dtResult = await caller(dingtalkPayload);
@@ -914,6 +1003,8 @@ export async function applyLateOffsetWithOrder(
       503,
       { definitive: false },
     );
+  } finally {
+    if (claim?.id != null) inFlightClaimIds.delete(claim.id);
   }
 
   // 第三阶段事务：钉钉明确确认成功后原子完成核销与抵扣落盘。
@@ -926,7 +1017,7 @@ export async function applyLateOffsetWithOrder(
       source: 'apply',
     });
   } catch (err) {
-    if (err instanceof LateOffsetError && err.code === 'order_state_conflict') {
+    if (err instanceof LateOffsetError && (err.code === 'order_state_conflict' || err.code === 'claim_already_released')) {
       throw err;
     }
     if (claim?.id != null) {

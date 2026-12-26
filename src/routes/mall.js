@@ -1833,13 +1833,29 @@ export function mallRouter() {
 
     try {
       res.setHeader('Cache-Control', 'no-store');
-      // 若当前用户存在未决迟到抵扣（例如前次请求超时或备份恢复后），刷新订单时自动与钉钉对账收口。
+      // 若当前用户存在未决迟到抵扣，在严格时间预算（1.5 秒 / 最多 3 次查询）内尝试对账；
+      // 钉钉不可用或超时时立即放行返回本地订单列表，避免阻塞其他订单与核销码访问。
       const hasPendingOffset = await db.get(
         `SELECT 1 AS ok FROM attendance_late_offsets WHERE userid = ? AND status = 'pending' LIMIT 1`,
         [userid],
       );
       if (hasPendingOffset?.ok) {
-        await reconcilePendingLateOffsets(db, req.app?.locals?.cfg, { userid }).catch(() => {});
+        let timerId = null;
+        try {
+          await Promise.race([
+            reconcilePendingLateOffsets(db, req.app?.locals?.cfg, {
+              userid,
+              maxLookups: 3,
+              timeoutMs: 1200,
+              budgetMs: 1500,
+            }).catch(() => {}),
+            new Promise((resolve) => {
+              timerId = setTimeout(resolve, 1500);
+            }),
+          ]);
+        } finally {
+          if (timerId) clearTimeout(timerId);
+        }
       }
       const rows = await db.all(
         `SELECT r.exchange_id, r.product_id, r.product_name, r.bob_amount, r.fulfilled_at, r.created_at,
