@@ -740,7 +740,7 @@ async function finalizeConfirmedLateOffset(
     await tx.run(
       `UPDATE attendance_late_offsets
           SET status = 'succeeded',
-              dingtalk_request_id = COALESCE(?, dingtalk_request_id),
+              dingtalk_request_id = COALESCE(NULLIF(dingtalk_request_id, ''), ?),
               completed_at = ?,
               error_message = ?
         WHERE id = ?
@@ -892,6 +892,85 @@ async function finalizeConfirmedLateOffset(
     completed_at: txResult.completedAt,
     status: 'fulfilled',
   };
+}
+
+// 在进入可能等待订单锁的核销落盘事务前，带有限次重试持久写入确认标记（confirmed:），
+// 并显式校验更新结果，防止瞬时写失败或跨实例陈旧对账误释放已获钉钉确认的预占。
+async function persistConfirmedMarker(
+  db,
+  claim,
+  { requestId = null, marker = 'confirmed:dingtalk_approved', maxAttempts = 3 } = {},
+) {
+  if (claim?.id === null || claim?.id === undefined) {
+    return { persisted: false, alreadySucceeded: false };
+  }
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await db.run(
+        `UPDATE attendance_late_offsets
+            SET dingtalk_request_id = COALESCE(NULLIF(dingtalk_request_id, ''), ?),
+                error_message = CASE
+                  WHEN COALESCE(error_message, '') LIKE 'finalize_failed:%' THEN error_message
+                  ELSE ?
+                END
+          WHERE id = ?
+            AND exchange_id = ?
+            AND userid = ?
+            AND work_date = ?
+            AND punch_id = ?
+            AND dingtalk_approve_id = ?
+            AND status = 'pending'`,
+        [
+          requestId || claim.dingtalk_request_id || null,
+          marker,
+          claim.id,
+          claim.exchange_id,
+          claim.userid,
+          claim.work_date,
+          claim.punch_id,
+          claim.dingtalk_approve_id,
+        ],
+      );
+      if (Number(res?.changes || 0) === 1) {
+        return { persisted: true, alreadySucceeded: false };
+      }
+      // 更新影响 0 行：检查该记录当前状态以区分并发已完成、已释放或被替换。
+      const live = await db.get(
+        `SELECT id, exchange_id, userid, work_date, punch_id, dingtalk_approve_id, status
+           FROM attendance_late_offsets
+          WHERE id = ?
+          LIMIT 1`,
+        [claim.id],
+      );
+      if (!live) {
+        throw new LateOffsetError('claim_not_found', '抵扣记录不存在', 404);
+      }
+      const sameIdentity = String(live.exchange_id || '') === String(claim.exchange_id || '')
+        && String(live.userid || '') === String(claim.userid || '')
+        && String(live.work_date || '') === String(claim.work_date || '')
+        && String(live.punch_id || '') === String(claim.punch_id || '')
+        && String(live.dingtalk_approve_id || '') === String(claim.dingtalk_approve_id || '');
+      if (!sameIdentity) {
+        throw new LateOffsetError('claim_identity_mismatch', '该抵扣记录已变更，已放弃过期写入', 409);
+      }
+      const st = String(live.status || '');
+      if (st === 'succeeded') {
+        return { persisted: true, alreadySucceeded: true };
+      }
+      if (st !== 'pending') {
+        throw new LateOffsetError('claim_already_released', '该抵扣预占已释放，无法继续落盘，请联系管理员核对或重新发起', 409);
+      }
+    } catch (err) {
+      if (err instanceof LateOffsetError) throw err;
+      lastErr = err;
+    }
+    if (attempt < maxAttempts) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
+    }
+  }
+  return { persisted: false, alreadySucceeded: false, error: lastErr };
 }
 
 async function releasePendingLateOffset(db, claim, errorCode, { expectedErrorMessage } = {}) {
@@ -1059,6 +1138,15 @@ export async function reconcilePendingLateOffsets(
 
     if (approvedById && punchConfirmedNormal) {
       try {
+        // 先持久写入确认标记再获取订单锁，防止并发另一条陈旧对账在等锁期间将其误释放。
+        const mark = await persistConfirmedMarker(db, claim, {
+          requestId: claim.dingtalk_request_id || null,
+          marker: 'confirmed:reconciled',
+        });
+        if (!mark.persisted && !mark.alreadySucceeded) {
+          reconciled.push({ id: claim.id, exchange_id: claim.exchange_id, outcome: 'still_pending', error: sanitizePersistedOffsetError(mark.error) });
+          continue;
+        }
         const res = await finalizeConfirmedLateOffset(db, cfg, {
           claim,
           requestId: claim.dingtalk_request_id || null,
@@ -1125,7 +1213,7 @@ export async function listEligibleLateRecordsForOrder(
     currentMonthOnly: settings.currentMonthOnly,
   });
 
-  const candidates = await fetchCachedUserLateRecords(db, cfg, {
+  let candidates = await fetchCachedUserLateRecords(db, cfg, {
     userid,
     fromDate: win.fromDate,
     toDate: win.toDate,
@@ -1134,15 +1222,32 @@ export async function listEligibleLateRecordsForOrder(
     now: nowMs,
   });
 
-  // 拉取钉钉考勤后复查订单可用状态、最新商品上限与当前日期窗口，
-  // 防止查询期间订单被预占/核销/上架、限额下调、窗口缩窄或跨越 CST 月边界后仍返回过期候选。
-  const freshOrder = await loadOrderWithLateConfig(db, { userid, exchangeId });
-  const freshSettings = await getLateOffsetSettings(db);
-  const freshWin = computeLateOffsetWindow({
+  // 拉取钉钉考勤后复查最新日期窗口：若窗口扩大或跨日覆盖了未查询日期，按新窗口补拉；若窗口缩窄则过滤过期记录。
+  let freshSettings = await getLateOffsetSettings(db);
+  let freshWin = computeLateOffsetWindow({
     now: now ?? Date.now(),
     lookbackDays: freshSettings.lookbackDays,
     currentMonthOnly: freshSettings.currentMonthOnly,
   });
+  if (freshWin.fromDate < win.fromDate || freshWin.toDate > win.toDate) {
+    candidates = await fetchCachedUserLateRecords(db, cfg, {
+      userid,
+      fromDate: freshWin.fromDate,
+      toDate: freshWin.toDate,
+      forceRefresh: true,
+      fetchAttendanceFn,
+      now: now ?? Date.now(),
+    });
+    freshSettings = await getLateOffsetSettings(db);
+    freshWin = computeLateOffsetWindow({
+      now: now ?? Date.now(),
+      lookbackDays: freshSettings.lookbackDays,
+      currentMonthOnly: freshSettings.currentMonthOnly,
+    });
+  }
+
+  // 复查订单可用状态与最新商品上限，防止查询期间订单被预占/核销/上架或限额下调。
+  const freshOrder = await loadOrderWithLateConfig(db, { userid, exchangeId });
   const scopedCandidates = candidates.filter(
     (rec) => rec.work_date >= freshWin.fromDate && rec.work_date <= freshWin.toDate,
   );
@@ -1449,7 +1554,9 @@ export async function applyLateOffsetWithOrder(
               AND work_date = ?
               AND punch_id = ?
               AND dingtalk_approve_id = ?
-              AND status = 'pending'`,
+              AND status = 'pending'
+              AND COALESCE(error_message, '') NOT LIKE 'confirmed:%'
+              AND COALESCE(error_message, '') NOT LIKE 'finalize_failed:%'`,
           [
             sanitizePersistedOffsetError(err, 'ambiguous:'),
             claim.id,
@@ -1469,30 +1576,21 @@ export async function applyLateOffsetWithOrder(
       );
     }
 
-    // 钉钉明确返回成功后、进入可能等待订单锁的阶段 3 事务之前，立即持久化 confirmed: 标记与 request_id，
-    // 并保持进程内 inFlightClaimIds 保护直到落盘结束，防止任何跨实例或本进程陈旧对账将其释放。
+    // 钉钉明确返回成功后、进入可能等待订单锁的阶段 3 事务之前，带有限次重试持久写入 confirmed: 标记与 request_id；
+    // 若持久化确认失败则直接返回 503，避免在无跨实例确认保护下进入阻塞等锁。
     if (claim?.id != null) {
-      await db.run(
-        `UPDATE attendance_late_offsets
-            SET dingtalk_request_id = COALESCE(?, dingtalk_request_id),
-                error_message = 'confirmed:dingtalk_approved'
-          WHERE id = ?
-            AND exchange_id = ?
-            AND userid = ?
-            AND work_date = ?
-            AND punch_id = ?
-            AND dingtalk_approve_id = ?
-            AND status = 'pending'`,
-        [
-          dtResult?.requestId || null,
-          claim.id,
-          claim.exchange_id,
-          claim.userid,
-          claim.work_date,
-          claim.punch_id,
-          claim.dingtalk_approve_id,
-        ],
-      ).catch(() => {});
+      const mark = await persistConfirmedMarker(db, claim, {
+        requestId: dtResult?.requestId || null,
+        marker: 'confirmed:dingtalk_approved',
+      });
+      if (!mark.persisted && !mark.alreadySucceeded) {
+        throw new LateOffsetError(
+          'late_offset_finalize_pending',
+          '钉钉考勤已修正，订单核销同步中，请稍后刷新订单查看结果',
+          503,
+          { definitive: false },
+        );
+      }
     }
 
     // 第三阶段事务：钉钉明确确认成功后原子完成核销与抵扣落盘。
@@ -1514,7 +1612,7 @@ export async function applyLateOffsetWithOrder(
       if (claim?.id != null) {
         await db.run(
           `UPDATE attendance_late_offsets
-              SET dingtalk_request_id = COALESCE(?, dingtalk_request_id),
+              SET dingtalk_request_id = COALESCE(NULLIF(dingtalk_request_id, ''), ?),
                   error_message = ?
             WHERE id = ?
               AND exchange_id = ?

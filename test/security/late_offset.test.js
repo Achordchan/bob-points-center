@@ -111,7 +111,7 @@ function createFakeDb({
           late_offset_max_minutes: state.order.late_offset_max_minutes,
         };
       }
-      if (s.includes('FROM attendance_late_offsets WHERE id = ?')) {
+      if (s.includes('FROM attendance_late_offsets') && s.includes('WHERE id = ?')) {
         return state.offsets.find((x) => x.id === params[0]) || null;
       }
       if (s.includes('FROM attendance_late_offsets') && s.includes('WHERE exchange_id = ?')) {
@@ -191,26 +191,26 @@ function createFakeDb({
       }
       if (s.includes('SET error_message = ?') && s.includes('WHERE id = ?')) {
         const [errMsg, id, exId, uid, wd, pid, approveId] = params;
-        const row = state.offsets.find((x) => (
-          x.id === id
-          && x.status === 'pending'
-          && (exId === undefined || (
+        const row = state.offsets.find((x) => {
+          if (x.id !== id || x.status !== 'pending') return false;
+          const curErr = String(x.error_message || '');
+          if (s.includes("NOT LIKE 'confirmed:%'") && curErr.startsWith('confirmed:')) return false;
+          if (s.includes("NOT LIKE 'finalize_failed:%'") && curErr.startsWith('finalize_failed:')) return false;
+          return exId === undefined || (
             String(x.exchange_id) === String(exId)
             && String(x.userid) === String(uid)
             && String(x.work_date) === String(wd)
             && String(x.punch_id) === String(pid)
             && String(x.dingtalk_approve_id) === String(approveId)
-          ))
-        ));
+          );
+        });
         if (row) { row.error_message = errMsg; }
         return { changes: row ? 1 : 0 };
       }
       if (s.includes('SET dingtalk_request_id = COALESCE')) {
-        const isConfirmedLiteral = s.includes("error_message = 'confirmed:dingtalk_approved'");
         const reqId = params[0];
-        const errMsg = isConfirmedLiteral ? 'confirmed:dingtalk_approved' : params[1];
-        const offset = isConfirmedLiteral ? 1 : 2;
-        const [id, exId, uid, wd, pid, approveId] = params.slice(offset);
+        const errMsg = params[1];
+        const [id, exId, uid, wd, pid, approveId] = params.slice(2);
         const row = state.offsets.find((x) => (
           x.id === id
           && x.status === 'pending'
@@ -223,8 +223,11 @@ function createFakeDb({
           ))
         ));
         if (row) {
-          if (reqId) row.dingtalk_request_id = reqId;
-          row.error_message = errMsg;
+          const usesNullIf = s.includes("NULLIF(dingtalk_request_id, '')");
+          const curReq = usesNullIf && row.dingtalk_request_id === '' ? null : row.dingtalk_request_id;
+          if (curReq == null && reqId != null) row.dingtalk_request_id = reqId;
+          const preserveFinalizeFailed = s.includes("LIKE 'finalize_failed:%'") && String(row.error_message || '').startsWith('finalize_failed:');
+          if (!preserveFinalizeFailed) row.error_message = errMsg;
         }
         return { changes: row ? 1 : 0 };
       }
@@ -474,6 +477,29 @@ test('可抵扣迟到列表：只含 Late/SeriousLate，过滤缺卡/APPROVE，�
   });
   assert.equal(resShrunk.window_from, '2026-12-24');
   assert.equal(resShrunk.records.length, 0, '窗口缩窄后不应再向前端返回已超期候选');
+
+  // 拉取考勤期间管理员扩大窗口（3 天 -> 14 天）：必须补拉新覆盖日期范围并返回 12-21 候选
+  const dbWinExpand = createFakeDb({
+    order: { ...db.state.order },
+    settings: { lookbackDays: 3, currentMonthOnly: true },
+  });
+  const fetchedRanges = [];
+  const resExpanded = await listEligibleLateRecordsForOrder(dbWinExpand, {}, {
+    userid: 'u_emp',
+    exchangeId: 'MALL_PLUS_1',
+    now: ts('2026-12-26T10:00:00+08:00'),
+    fetchAttendanceFn: async ({ fromDate, toDate }) => {
+      fetchedRanges.push([fromDate, toDate]);
+      if (fetchedRanges.length === 1) {
+        dbWinExpand.state.settings.lookbackDays = 14;
+        return [];
+      }
+      return rawRecords;
+    },
+  });
+  assert.equal(fetchedRanges.length, 2, '窗口扩大后必须触发二次按新窗口拉取');
+  assert.equal(resExpanded.window_from, '2026-12-13');
+  assert.ok(resExpanded.records.some((r) => r.work_date === '2026-12-21' && r.eligible), '窗口扩大后应返回新包含日期的候选');
 
   // 拉取考勤期间另一设备把订单置为 pending -> 拉取后复查必须拒绝返回成功，防止清除前端未决锁
   await assert.rejects(
@@ -1000,6 +1026,67 @@ test('对账严谨性：在途不释放、仅凭 approve_id 确认、无确凿�
   });
   assert.equal(rConfRec.reconciled[0].outcome, 'succeeded');
   assert.ok(dbConfirmedRec.state.order.fulfilled_at > 0);
+
+  // 场景 4e：两条对账并发交错——正向对账在锁订单前先落盘 confirmed:reconciled，
+  // 期间另一条陈旧负向对账收到 Late 快照并尝试释放，必须返回 stale_skipped 且正向对账成功核销
+  const dbReconcileOverlap = createFakeDb({
+    order: { ...baseOrder, exchange_id: 'MALL_REC_OVL' },
+    offsets: [{
+      id: 81,
+      exchange_id: 'MALL_REC_OVL',
+      userid: 'u_rec',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      max_minutes: 10,
+      work_date: '2026-12-21',
+      punch_id: '3011',
+      plan_check_time: '2026-12-21 08:30:00',
+      original_check_time: '2026-12-21 08:36:00',
+      late_minutes: 6,
+      original_time_result: 'Late',
+      dingtalk_approve_id: 'MALL_REC_OVL',
+      status: 'pending',
+      error_message: null,
+      created_at: createdSec,
+    }],
+  });
+  let releaseNegativeLookup;
+  const negativePromise = reconcilePendingLateOffsets(dbReconcileOverlap, {}, {
+    userid: 'u_rec',
+    now: (createdSec + 120) * 1000,
+    getUpdateDataFn: () => new Promise((resolve) => {
+      releaseNegativeLookup = () => resolve({
+        approve_list: [],
+        attendance_result_list: [{ plan_id: 3011, source_type: 'AUTO_CHECK', time_result: 'Late' }],
+      });
+    }),
+    notifyFn: null,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  // 正向对账到达，在锁订单瞬间触发负向对账收尾（此时 confirmed:reconciled 必须已经持久化）
+  let negativeDoneWhilePositiveWaiting = null;
+  const origGetOvl = dbReconcileOverlap.get.bind(dbReconcileOverlap);
+  dbReconcileOverlap.get = async (sql, params) => {
+    if (String(sql).includes('FROM redeems') && String(sql).includes('FOR UPDATE') && releaseNegativeLookup) {
+      const trigger = releaseNegativeLookup;
+      releaseNegativeLookup = null;
+      trigger();
+      negativeDoneWhilePositiveWaiting = await negativePromise;
+    }
+    return origGetOvl(sql, params);
+  };
+  const positiveDone = await reconcilePendingLateOffsets(dbReconcileOverlap, {}, {
+    userid: 'u_rec',
+    now: (createdSec + 120) * 1000,
+    getUpdateDataFn: async () => ({
+      approve_list: [{ procInst_id: 'MALL_REC_OVL', biz_type: 4 }],
+      attendance_result_list: [{ plan_id: 3011, source_type: 'APPROVE', time_result: 'Normal' }],
+    }),
+    notifyFn: null,
+  });
+  assert.equal(negativeDoneWhilePositiveWaiting.reconciled[0].outcome, 'stale_skipped', '正向对账写 confirmed: 后陈旧负向对账绝不可释放');
+  assert.equal(positiveDone.reconciled[0].outcome, 'succeeded');
+  assert.ok(dbReconcileOverlap.state.order.fulfilled_at > 0);
 
   // 场景 5：maxLookups 限流与轮转防饥饿，且 listEligibleLateRecordsForOrder 仅对账当前请求的券
   resetReconcileAttemptOrder();
@@ -1552,6 +1639,78 @@ test('防并发双花与转售冲突：锁订单后独立复查挂单、pending 
     (err) => err instanceof LateOffsetError && err.code === 'late_offset_pending' && err.status === 409,
   );
   assert.equal(dbReleaseFail.state.offsets[0].status, 'pending');
+
+  // 7. 确认标记持久化持续失败（3次重试皆 DB 错）时绝不进入阻塞的阶段 3 落盘，直接返 503；瞬时失败 1 次后重试成功则正常核销
+  const dbMarkFail = createFakeDb({
+    order: {
+      exchange_id: 'MALL_MARK_FAIL',
+      userid: 'u_emp',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      bob_amount: 100,
+      fulfilled_at: null,
+      late_offset_enabled: 1,
+      late_offset_max_minutes: 10,
+      is_listed: 0,
+    },
+  });
+  let finalizeTouched = false;
+  const origRunMF = dbMarkFail.run.bind(dbMarkFail);
+  dbMarkFail.run = async (sql, params) => {
+    if (String(sql).includes('SET dingtalk_request_id = COALESCE')) {
+      throw new Error('transient_db_down');
+    }
+    if (String(sql).includes("SET status = 'succeeded'")) {
+      finalizeTouched = true;
+    }
+    return origRunMF(sql, params);
+  };
+  await assert.rejects(
+    () => applyLateOffsetWithOrder(dbMarkFail, {}, {
+      userid: 'u_emp',
+      exchangeId: 'MALL_MARK_FAIL',
+      workDate: '2026-12-21',
+      punchId: '4001',
+      now: ts('2026-12-26T10:00:00+08:00'),
+      fetchAttendanceFn: async () => lateRec,
+      approveCheckFn: async () => ({ ok: true, requestId: 'req_mf' }),
+      notifyFn: null,
+    }),
+    (err) => err instanceof LateOffsetError && err.code === 'late_offset_finalize_pending' && err.status === 503,
+  );
+  assert.equal(finalizeTouched, false, '确认标记未持久化前绝不可进入可能阻塞等锁的阶段 3 落盘');
+
+  // 8. 请求在途期间外部合并写入 confirmed: 标记后，请求超时写 ambiguous: 绝不降级已确认标记
+  const dbNoDowngrade = createFakeDb({
+    order: {
+      exchange_id: 'MALL_NO_DG',
+      userid: 'u_emp',
+      product_id: 'P_MINI',
+      product_name: '迟到券-Mini',
+      bob_amount: 100,
+      fulfilled_at: null,
+      late_offset_enabled: 1,
+      late_offset_max_minutes: 10,
+      is_listed: 0,
+    },
+  });
+  await assert.rejects(
+    () => applyLateOffsetWithOrder(dbNoDowngrade, {}, {
+      userid: 'u_emp',
+      exchangeId: 'MALL_NO_DG',
+      workDate: '2026-12-21',
+      punchId: '4001',
+      now: ts('2026-12-26T10:00:00+08:00'),
+      fetchAttendanceFn: async () => lateRec,
+      approveCheckFn: async () => {
+        dbNoDowngrade.state.offsets[0].error_message = 'confirmed:merged_backup';
+        throw new Error('socket timeout');
+      },
+      notifyFn: null,
+    }),
+    (err) => err instanceof LateOffsetError && err.code === 'dingtalk_approve_check_uncertain',
+  );
+  assert.equal(dbNoDowngrade.state.offsets[0].error_message, 'confirmed:merged_backup', '超时写 ambiguous: 绝不可覆盖已确认标记');
 });
 
 test('打卡奖励与迟到抵扣串行协调：pending 期间暂缓发奖，明确失败后重判可正常发奖，成功则永久跳过', async () => {
@@ -1795,7 +1954,10 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
         const target = rowsInDb.find((r) => r.id === id && r.status === 'pending');
         if (target) {
           if (upgradeMarker) target.error_message = newMarker;
-          if (!target.dingtalk_request_id && incomingReqId) target.dingtalk_request_id = incomingReqId;
+          // 严格模拟 PostgreSQL：仅在 SQL 使用 NULLIF(dingtalk_request_id, '') 时空字符串才被替换，否则保留空串
+          const usesNullIf = String(sql).includes("NULLIF(dingtalk_request_id, '')");
+          const currentReq = usesNullIf && target.dingtalk_request_id === '' ? null : target.dingtalk_request_id;
+          if (currentReq == null && incomingReqId != null) target.dingtalk_request_id = incomingReqId;
           return { changes: 1 };
         }
         return { changes: 0 };
@@ -1837,6 +1999,15 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
   assert.equal(secondCount, 0, '重复合并同一备份应完全幂等');
   assert.equal(rowsInDb.length, 2);
 
+  // 1b. 无 created_at 的两条相同 failed 记录在不同秒数下重复合并依然保持 2 条不重复
+  const twoTimelessFailed = [
+    { exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-22', punch_id: '7002', dingtalk_approve_id: 'MALL_F1', status: 'failed', error_message: 'dingtalk_approve_check_failed' },
+    { exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-22', punch_id: '7002', dingtalk_approve_id: 'MALL_F1', status: 'failed', error_message: 'dingtalk_approve_check_failed' },
+  ];
+  assert.equal(await restoreLateOffsetsInTx(mergeTx, twoTimelessFailed, { mode: 'merge', nowTs: () => 1700000100 }), 2);
+  assert.equal(await restoreLateOffsetsInTx(mergeTx, twoTimelessFailed, { mode: 'merge', nowTs: () => 1700000999 }), 0, '跨秒重复合并无时间戳 failed 记录必须幂等');
+  assert.equal(rowsInDb.filter((r) => r.punch_id === '7002').length, 2);
+
   // 2. 预检与落库校验拒绝非法 status、pending 的非正 created_at（如 0）、以及订单状态不匹配的活跃记录
   assert.match(
     validateLateOffsetRowPreflight({ exchange_id: 'M1', userid: 'u1', work_date: '2026-12-21', punch_id: '1', status: 'suceeded' }, { mode: 'overwrite', redeemMap: redeemsInDb }),
@@ -1875,6 +2046,10 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
   assert.match(
     validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '123', dingtalk_approve_id: '   ', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
     /dingtalk_approve_id 不得为空白/,
+  );
+  assert.match(
+    validateLateOffsetRowPreflight({ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '123', original_time_result: 'Normal', status: 'pending', created_at: 1700000000 }, { mode: 'overwrite', redeemMap: redeemsInDb, nowSec: 1700000100 }),
+    /original_time_result 必须为 Late 或 SeriousLate/,
   );
   assert.match(
     validateLateOffsetRowPreflight(
@@ -1926,19 +2101,25 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
   );
   assert.ok(mergeSqlLog.some((s) => s.includes('FROM redeems WHERE exchange_id') && s.includes('FOR UPDATE')), 'merge 活跃抵扣必须锁关联 redeems 行');
 
-  // merge 合并等价 pending 时升级保留更强确认证据（finalize_failed: + dingtalk_request_id），且反向合并不降级
+  // merge 合并等价 pending 时升级保留更强确认证据并替换空字符串 dingtalk_request_id，且反向合并不降级
+  await assert.rejects(
+    () => restoreLateOffsetsInTx(mergeTx, [{ exchange_id: 'MALL_F1', userid: 'u1', work_date: '2026-12-21', punch_id: '7011', original_time_result: 'Normal', status: 'pending', created_at: 1700000000 }], { mode: 'merge', nowTs: () => 1700000100 }),
+    /original_time_result 必须为 Late 或 SeriousLate/,
+  );
   await restoreLateOffsetsInTx(mergeTx, [{
     exchange_id: 'MALL_F1',
     userid: 'u1',
     work_date: '2026-12-21',
     punch_id: '7010',
     dingtalk_approve_id: 'MALL_F1',
+    dingtalk_request_id: '',
     status: 'pending',
     error_message: null,
     created_at: 1700000000,
   }], { mode: 'merge', nowTs: () => 1700000100 });
   const pendingMergedRow = rowsInDb.find((r) => r.punch_id === '7010');
   assert.equal(pendingMergedRow.error_message, null);
+  assert.equal(pendingMergedRow.dingtalk_request_id, '');
   await restoreLateOffsetsInTx(mergeTx, [{
     exchange_id: 'MALL_F1',
     userid: 'u1',
@@ -1951,7 +2132,7 @@ test('备份恢复行为验证：同秒同错误多次 failed 保留重数且重
     created_at: 1700000000,
   }], { mode: 'merge', nowTs: () => 1700000100 });
   assert.equal(pendingMergedRow.error_message, 'finalize_failed:40001', '应升级保留确认标记');
-  assert.equal(pendingMergedRow.dingtalk_request_id, 'req_upgrade_1', '应保留 request_id');
+  assert.equal(pendingMergedRow.dingtalk_request_id, 'req_upgrade_1', '应通过 NULLIF 替换空字符串 request_id');
   // 再次用旧的无标记 pending 合并不得降级已确认记录
   await restoreLateOffsetsInTx(mergeTx, [{
     exchange_id: 'MALL_F1',

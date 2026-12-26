@@ -39,6 +39,7 @@ export const GALA_BACKUP_TABLES = [
 ];
 
 export const VALID_LATE_OFFSET_STATUSES = new Set(['pending', 'succeeded', 'failed']);
+const VALID_LATE_TIME_RESULTS = new Set(['Late', 'SeriousLate']);
 const PENDING_CREATED_AT_MAX_FUTURE_SKEW_SEC = 300;
 
 function isValidCalendarDate(dateStr) {
@@ -143,6 +144,32 @@ function isConfirmedPendingErrorMarker(msg) {
   return s.startsWith('confirmed:') || s.startsWith('finalize_failed:');
 }
 
+function validatePendingOriginalTimeResult(rawValue) {
+  if (rawValue === null || rawValue === undefined || rawValue === '') {
+    // 缺失时保留未知空串，由对账按 Late/SeriousLate 兼容校验，不错误假设为 Late。
+    return { valid: true, value: '' };
+  }
+  if (typeof rawValue !== 'string' || !VALID_LATE_TIME_RESULTS.has(rawValue)) {
+    return { valid: false, value: '' };
+  }
+  return { valid: true, value: rawValue };
+}
+
+function parseFailedCreatedAt(value) {
+  if (value === null || value === undefined) {
+    // 无时间戳的 failed 记录使用确定性哨兵 0，确保跨秒重复合并幂等且不随当前时钟产生重复副本。
+    return { valid: true, value: 0 };
+  }
+  if (typeof value === 'boolean' || value === '' || (typeof value === 'string' && !/^\d+$/.test(value.trim()))) {
+    return { valid: false, value: 0 };
+  }
+  const n = Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    return { valid: false, value: 0 };
+  }
+  return { valid: true, value: n };
+}
+
 function validatePendingApproveId(rawApproveId) {
   if (rawApproveId === null || rawApproveId === undefined) return { valid: true, provided: false };
   if (typeof rawApproveId !== 'string' || rawApproveId.trim() === '' || rawApproveId !== rawApproveId.trim()) {
@@ -169,9 +196,16 @@ export function validateLateOffsetRowPreflight(row, { mode, redeemMap, activeLis
     if (!validatePendingApproveId(row.dingtalk_approve_id).valid) {
       return 'pending 迟到抵扣的 dingtalk_approve_id 不得为空白';
     }
+    if (!validatePendingOriginalTimeResult(row.original_time_result).valid) {
+      return `pending 迟到抵扣的 original_time_result 必须为 Late 或 SeriousLate: ${String(row.original_time_result)}`;
+    }
     const tsCheck = parseExplicitPendingCreatedAt(row.created_at, nowSec);
     if (tsCheck.provided && !tsCheck.valid) {
       return tsCheck.reason;
+    }
+  } else if (st === 'failed') {
+    if (!parseFailedCreatedAt(row.created_at).valid) {
+      return 'failed 迟到抵扣的 created_at 必须为非负整数时间戳';
     }
   }
   if (mode === 'overwrite' && redeemMap) {
@@ -214,6 +248,7 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
         throw new Error(`不支持的迟到抵扣状态: ${rowStatus || '(空)'}`);
       }
       const curNowSec = nowTs();
+      let effectiveOriginalTimeResult = row.original_time_result ?? 'Late';
       if (rowStatus === 'pending') {
         if (!isValidCalendarDate(row.work_date)) {
           throw new Error(`pending 迟到抵扣的 work_date 非法: ${rowWorkDate}`);
@@ -224,14 +259,28 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
         if (!validatePendingApproveId(row.dingtalk_approve_id).valid) {
           throw new Error('pending 迟到抵扣的 dingtalk_approve_id 不得为空白');
         }
+        const origCheck = validatePendingOriginalTimeResult(row.original_time_result);
+        if (!origCheck.valid) {
+          throw new Error(`pending 迟到抵扣的 original_time_result 必须为 Late 或 SeriousLate: ${String(row.original_time_result)}`);
+        }
+        effectiveOriginalTimeResult = origCheck.value;
       }
-      const createdCheck = parseExplicitPendingCreatedAt(row.created_at, curNowSec);
-      if (rowStatus === 'pending' && createdCheck.provided && !createdCheck.valid) {
-        throw new Error(createdCheck.reason);
+      let effectiveCreatedAt;
+      if (rowStatus === 'pending') {
+        const createdCheck = parseExplicitPendingCreatedAt(row.created_at, curNowSec);
+        if (createdCheck.provided && !createdCheck.valid) {
+          throw new Error(createdCheck.reason);
+        }
+        effectiveCreatedAt = createdCheck.provided && createdCheck.valid ? createdCheck.value : curNowSec;
+      } else if (rowStatus === 'failed') {
+        const failedTs = parseFailedCreatedAt(row.created_at);
+        if (!failedTs.valid) {
+          throw new Error('failed 迟到抵扣的 created_at 必须为非负整数时间戳');
+        }
+        effectiveCreatedAt = failedTs.value;
+      } else {
+        effectiveCreatedAt = row.created_at ?? curNowSec;
       }
-      const effectiveCreatedAt = createdCheck.provided && createdCheck.valid
-        ? createdCheck.value
-        : (row.created_at === null || row.created_at === undefined ? curNowSec : row.created_at);
       // 针对落库后的 redeems 与活跃挂单校验活跃记录（overwrite 与 merge 均生效）；
       // merge 模式下对关联 redeems 加 FOR UPDATE 行锁并锁定考勤槽位，与线上抵扣预约锁序一致。
       if (rowStatus === 'pending' || (rowStatus === 'succeeded' && !String(rowErrorMsg || '').startsWith('order_conflict:'))) {
@@ -280,7 +329,7 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
               row.plan_check_time ?? '',
               row.original_check_time ?? '',
               row.late_minutes ?? 0,
-              row.original_time_result ?? 'Late',
+              effectiveOriginalTimeResult,
               rowApproveId,
               row.dingtalk_request_id ?? null,
                         rowStatus,
@@ -305,7 +354,7 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
                         row.plan_check_time ?? '',
                         row.original_check_time ?? '',
                         row.late_minutes ?? 0,
-                        row.original_time_result ?? 'Late',
+                        effectiveOriginalTimeResult,
                         rowApproveId,
                         row.dingtalk_request_id ?? null,
                         rowStatus,
@@ -353,8 +402,9 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
             const existingConfirmed = isConfirmedPendingErrorMarker(equivalent.error_message);
             const incomingConfirmed = isConfirmedPendingErrorMarker(rowErrorMsg);
             const shouldUpgradeMarker = !existingConfirmed && incomingConfirmed;
-            const incomingReqId = row.dingtalk_request_id ? String(row.dingtalk_request_id) : null;
-            const shouldUpgradeReqId = Boolean(incomingReqId && !equivalent.dingtalk_request_id);
+            const incomingReqId = row.dingtalk_request_id ? String(row.dingtalk_request_id).trim() : '';
+            const existingReqId = equivalent.dingtalk_request_id ? String(equivalent.dingtalk_request_id).trim() : '';
+            const shouldUpgradeReqId = Boolean(incomingReqId && !existingReqId);
             if (shouldUpgradeMarker || shouldUpgradeReqId) {
               // eslint-disable-next-line no-await-in-loop
               await tx.run(
@@ -363,9 +413,9 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
                           WHEN $1 THEN $2
                           ELSE error_message
                         END,
-                        dingtalk_request_id = COALESCE(dingtalk_request_id, $3)
+                        dingtalk_request_id = COALESCE(NULLIF(dingtalk_request_id, ''), $3)
                   WHERE id = $4 AND status = 'pending'`,
-                [shouldUpgradeMarker, rowErrorMsg, incomingReqId, equivalent.id],
+                [shouldUpgradeMarker, rowErrorMsg, incomingReqId || null, equivalent.id],
               );
             }
           }
@@ -396,7 +446,7 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
             row.plan_check_time ?? '',
             row.original_check_time ?? '',
             row.late_minutes ?? 0,
-            row.original_time_result ?? 'Late',
+            effectiveOriginalTimeResult,
             rowApproveId,
             row.dingtalk_request_id ?? null,
             rowStatus,
