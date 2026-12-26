@@ -1663,7 +1663,16 @@
       if (!resp?.data?.ok) {
         const errCode = resp?.data?.error || '';
         const msg = resp?.data?.message || errCode || '查询钉钉考勤失败，请稍后重试或使用核销二维码';
-        state.lateOffsetUnresolved = isUnresolvedLateOffsetCode(errCode);
+        if (errCode === 'order_already_fulfilled') {
+          closeLateOffsetModal({ force: true });
+          showNotice('该迟到券已完成核销', 'success');
+          await loadOrders();
+          return;
+        }
+        // 未决态下若刷新遇到限流/服务端异常等非确定结果，必须保持禁用锁，仅在服务端明确确认可用时才解除。
+        if (isUnresolvedLateOffsetCode(errCode)) {
+          state.lateOffsetUnresolved = true;
+        }
         syncLateOffsetActionDisabled();
         if (errBox) errBox.textContent = msg;
         if (list) list.innerHTML = '';
@@ -1677,6 +1686,12 @@
       }
       state.lateOffsetRecords = Array.isArray(d.records) ? d.records : [];
       renderLateOffsetRecords();
+    } catch (err) {
+      if (state.lateOffsetOrder && String(state.lateOffsetOrder.exchange_id) === String(orderRow.exchange_id)) {
+        syncLateOffsetActionDisabled();
+        if (errBox) errBox.textContent = String(err?.message || err || '网络异常，请稍后重试');
+        if (list) list.innerHTML = '';
+      }
     } finally {
       if (refreshBtn) refreshBtn.disabled = Boolean(state.lateOffsetBusy);
     }

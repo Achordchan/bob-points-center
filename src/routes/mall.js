@@ -2007,7 +2007,9 @@ export function mallRouter() {
       if (err instanceof LateOffsetError) {
         return res.status(err.status).json({ error: err.code, message: err.message });
       }
-      return res.status(500).json({ error: 'internal_error', message: String(err?.message || err) });
+      // eslint-disable-next-line no-console
+      console.error('[LateOffset] list late records unexpected error:', err?.code || err?.name || 'Error');
+      return res.status(500).json({ error: 'internal_error', message: '查询钉钉考勤失败，请稍后重试或使用核销二维码' });
     }
   });
 
@@ -2027,7 +2029,9 @@ export function mallRouter() {
       if (err instanceof LateOffsetError) {
         return res.status(err.status).json({ error: err.code, message: err.message });
       }
-      return res.status(500).json({ error: 'internal_error', message: String(err?.message || err) });
+      // eslint-disable-next-line no-console
+      console.error('[LateOffset] apply late offset unexpected error:', err?.code || err?.name || 'Error');
+      return res.status(500).json({ error: 'internal_error', message: '迟到抵扣服务暂时不可用，请稍后重试或使用核销二维码' });
     }
   });
 

@@ -1891,6 +1891,18 @@ export function registerAdminBackupRoutes(router) {
           await busy(() => bumpGalaRestoreGeneration(tx));
           await busy(() => tx.exec(`LOCK TABLE ${FULL_TABLES.join(', ')} IN EXCLUSIVE MODE`));
           await tx.exec('SET LOCAL lock_timeout = DEFAULT');
+          // 无论备份是否包含 attendance_late_offsets 或管理员是否确认清空，
+          // 只要在线库仍有进行中/待确认的迟到券预占，一律中止覆盖导入，避免丢失在途审批对账锚点或复用冲突自增 id。
+          const livePendingOffsets = await tx.get(
+            "SELECT COUNT(*) AS cnt FROM attendance_late_offsets WHERE status = 'pending'",
+          );
+          const pendingOffsetCount = Number(livePendingOffsets?.cnt || 0);
+          if (pendingOffsetCount > 0) {
+            throw Object.assign(new Error('pending_late_offsets_active'), {
+              pendingLateOffsetsActive: true,
+              pendingOffsetCount,
+            });
+          }
           // 表已全部锁住：此刻的数据就是覆盖前最后的已提交状态，在这里生成恢复点。
           let snapshotData;
           try {
@@ -3153,23 +3165,32 @@ export function registerAdminBackupRoutes(router) {
                   }
                   count += Number(insRes?.changes || 0);
                 } else {
-                  // 合并导入不沿用来源自增 id，按业务键去重与冲突检测，避免 id 碰撞静默丢弃不同抵扣记录。
+                  // 合并导入不沿用来源自增 id，按业务键去重与冲突检测，避免 id 碰撞静默丢弃不同抵扣记录；
+                  // 对 failed 历史记录同时比对 created_at 与 error_message，保留同券不同次数的失败诊断历史。
+                  const rowCreatedAt = row.created_at ?? nowTs();
+                  const rowErrorMsg = row.error_message ?? null;
                   // eslint-disable-next-line no-await-in-loop
                   const existingMatches = await tx.all(
-                    `SELECT id, exchange_id, userid, work_date, punch_id, status, dingtalk_approve_id
+                    `SELECT id, exchange_id, userid, work_date, punch_id, status, dingtalk_approve_id, created_at, error_message
                        FROM attendance_late_offsets
                       WHERE exchange_id = $1
                          OR (userid = $2 AND work_date = $3 AND punch_id = $4)`,
                     [rowExchangeId, rowUserid, rowWorkDate, rowPunchId],
                   );
-                  const equivalent = (existingMatches || []).find(
-                    (e) => String(e.exchange_id) === rowExchangeId
+                  const equivalent = (existingMatches || []).find((e) => {
+                    const baseSame = String(e.exchange_id) === rowExchangeId
                       && String(e.userid) === rowUserid
                       && String(e.work_date) === rowWorkDate
                       && String(e.punch_id) === rowPunchId
                       && String(e.status) === rowStatus
-                      && String(e.dingtalk_approve_id || '') === rowApproveId,
-                  );
+                      && String(e.dingtalk_approve_id || '') === rowApproveId;
+                    if (!baseSame) return false;
+                    if (rowStatus === 'failed') {
+                      return Number(e.created_at || 0) === Number(rowCreatedAt)
+                        && String(e.error_message || '') === String(rowErrorMsg || '');
+                    }
+                    return true;
+                  });
                   if (equivalent) {
                     continue;
                   }
@@ -3201,8 +3222,8 @@ export function registerAdminBackupRoutes(router) {
                       rowApproveId,
                       row.dingtalk_request_id ?? null,
                       rowStatus,
-                      row.error_message ?? null,
-                      row.created_at ?? nowTs(),
+                      rowErrorMsg,
+                      rowCreatedAt,
                       row.completed_at ?? null,
                     ],
                   );
@@ -3702,6 +3723,16 @@ export function registerAdminBackupRoutes(router) {
       });
     } catch (err) {
       if (err?.recoveryPointFailed) return await recoveryPointFailed(err.cause || err);
+      if (err?.pendingLateOffsetsActive) {
+        const count = Number(err.pendingOffsetCount || 0);
+        await failHistory('失败', { reason: 'pending_late_offsets_active', pendingOffsetCount: count, backupMode, mode });
+        return res.status(409).json({
+          error: `当前存在 ${count} 条进行中或待确认的迟到券抵扣，已中止覆盖导入（在线数据未改动），请等待对账完成后再试`,
+          reason: 'pending_late_offsets_active',
+          pending_late_offset_count: count,
+          backupMode,
+        });
+      }
       if (err?.recoveryPointInvalid) {
         const errors = err.errors.slice(0, 20);
         await failHistory('失败', { reason: 'recovery_point_not_importable', errors, backupMode, mode });
