@@ -1559,6 +1559,7 @@
     'exceeds_voucher_limit',
     'date_out_of_window',
     'late_record_not_found',
+    'duplicate_offset',
   ]);
 
   function isUnresolvedLateOffsetCode(code) {

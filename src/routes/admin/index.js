@@ -647,65 +647,108 @@ export function adminRouter() {
   router.post('/mall/self/products', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const publishToGroup = toBool(req.body?.publish_to_group);
+    const body = req.body || {};
+    const rawProductId = body?.product_id ? String(body.product_id).trim() : '';
+    const hasLateEnabled = Object.prototype.hasOwnProperty.call(body, 'late_offset_enabled')
+      && body.late_offset_enabled !== undefined;
+    const hasLateMax = Object.prototype.hasOwnProperty.call(body, 'late_offset_max_minutes')
+      && body.late_offset_max_minutes !== undefined;
 
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const rawProductId = req.body?.product_id ? String(req.body.product_id).trim() : '';
-      const exists = rawProductId
-        ? await db.get(
-          'SELECT id, late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = ? LIMIT 1',
-          [rawProductId],
-        )
-        : null;
       let input;
+      let isCreate = false;
+      let row;
       try {
-        input = normalizeMallProductInput(req.body || {}, exists || null);
+        const saved = await runInTransaction(db, async (tx) => {
+          const exists = rawProductId
+            ? await tx.get(
+              'SELECT id, late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = ? LIMIT 1 FOR UPDATE',
+              [rawProductId],
+            )
+            : null;
+          const creating = !exists?.id;
+          const normalized = normalizeMallProductInput(body, exists || null);
+          if (!creating && !hasLateEnabled && !hasLateMax) {
+            // 旧版管理端省略迟到抵扣两列时直接不改写对应列，避免并发编辑商品时覆写新配置。
+            await tx.run(
+              'UPDATE mall_products SET product_name = ?, bob_amount = ?, stock = ?, limit_per_user = ?, cdk_enabled = ?, status = ?, sort = ?, image_url = ?, remark = ?, updated_at = unixepoch() WHERE product_id = ?',
+              [
+                normalized.product_name,
+                normalized.bob_amount,
+                normalized.stock,
+                normalized.limit_per_user,
+                normalized.cdk_enabled,
+                normalized.status,
+                normalized.sort,
+                normalized.image_url || null,
+                normalized.remark || null,
+                normalized.product_id,
+              ],
+            );
+          } else if (!creating) {
+            await tx.run(
+              'UPDATE mall_products SET product_name = ?, bob_amount = ?, stock = ?, limit_per_user = ?, cdk_enabled = ?, late_offset_enabled = ?, late_offset_max_minutes = ?, status = ?, sort = ?, image_url = ?, remark = ?, updated_at = unixepoch() WHERE product_id = ?',
+              [
+                normalized.product_name,
+                normalized.bob_amount,
+                normalized.stock,
+                normalized.limit_per_user,
+                normalized.cdk_enabled,
+                normalized.late_offset_enabled,
+                normalized.late_offset_max_minutes,
+                normalized.status,
+                normalized.sort,
+                normalized.image_url || null,
+                normalized.remark || null,
+                normalized.product_id,
+              ],
+            );
+          } else {
+            await tx.run(
+              'INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              [
+                normalized.product_id,
+                normalized.product_name,
+                normalized.bob_amount,
+                normalized.stock,
+                normalized.limit_per_user,
+                normalized.cdk_enabled,
+                normalized.late_offset_enabled,
+                normalized.late_offset_max_minutes,
+                normalized.status,
+                normalized.sort,
+                normalized.image_url || null,
+                normalized.remark || null,
+              ],
+            );
+          }
+          const current = await tx.get(
+            'SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at FROM mall_products WHERE product_id = ? LIMIT 1',
+            [normalized.product_id],
+          );
+          return { input: normalized, isCreate: creating, row: current };
+        });
+        input = saved.input;
+        isCreate = saved.isCreate;
+        row = saved.row;
       } catch (err) {
-        return res.status(400).json({ error: String(err?.message || err) });
-      }
-      const isCreate = !exists?.id;
-      if (exists?.id) {
-        await db.run(
-          'UPDATE mall_products SET product_name = ?, bob_amount = ?, stock = ?, limit_per_user = ?, cdk_enabled = ?, late_offset_enabled = ?, late_offset_max_minutes = ?, status = ?, sort = ?, image_url = ?, remark = ?, updated_at = unixepoch() WHERE product_id = ?',
+        const msg = String(err?.message || err);
+        if (
           [
-            input.product_name,
-            input.bob_amount,
-            input.stock,
-            input.limit_per_user,
-            input.cdk_enabled,
-            input.late_offset_enabled,
-            input.late_offset_max_minutes,
-            input.status,
-            input.sort,
-            input.image_url || null,
-            input.remark || null,
-            input.product_id,
-          ],
-        );
-      } else {
-        await db.run(
-          'INSERT INTO mall_products(product_id, product_name, bob_amount, stock, limit_per_user, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [
-            input.product_id,
-            input.product_name,
-            input.bob_amount,
-            input.stock,
-            input.limit_per_user,
-            input.cdk_enabled,
-            input.late_offset_enabled,
-            input.late_offset_max_minutes,
-            input.status,
-            input.sort,
-            input.image_url || null,
-            input.remark || null,
-          ],
-        );
+            'missing product_id',
+            'missing product_name',
+            'bob_amount must be positive integer',
+            'invalid stock',
+            'limit_per_user must be >= 0',
+            'late_offset_max_minutes must be 1..240 when late_offset_enabled',
+            'invalid late_offset_max_minutes',
+          ].includes(msg)
+        ) {
+          return res.status(400).json({ error: msg });
+        }
+        throw err;
       }
-
-      const row = await db.get(
-        'SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at FROM mall_products WHERE product_id = ? LIMIT 1',
-        [input.product_id],
-      );
 
       if (publishToGroup && row) {
         const name = row?.product_name ? String(row.product_name) : String(row?.product_id || input.product_id);

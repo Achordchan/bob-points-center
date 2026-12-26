@@ -138,7 +138,20 @@ export function validateBackupProductLateOffset(row, existing = null) {
   };
 }
 
-export function validateLateOffsetRowPreflight(row, { mode, redeemMap, nowSec = Math.floor(Date.now() / 1000) } = {}) {
+function isConfirmedPendingErrorMarker(msg) {
+  const s = String(msg || '');
+  return s.startsWith('confirmed:') || s.startsWith('finalize_failed:');
+}
+
+function validatePendingApproveId(rawApproveId) {
+  if (rawApproveId === null || rawApproveId === undefined) return { valid: true, provided: false };
+  if (typeof rawApproveId !== 'string' || rawApproveId.trim() === '' || rawApproveId !== rawApproveId.trim()) {
+    return { valid: false, provided: true };
+  }
+  return { valid: true, provided: true };
+}
+
+export function validateLateOffsetRowPreflight(row, { mode, redeemMap, activeListingExchangeIds, nowSec = Math.floor(Date.now() / 1000) } = {}) {
   if (!row?.exchange_id || !row?.userid || !row?.work_date || !row?.punch_id) {
     return '缺少 exchange_id/userid/work_date/punch_id';
   }
@@ -153,6 +166,9 @@ export function validateLateOffsetRowPreflight(row, { mode, redeemMap, nowSec = 
     if (!isValidNumericPunchId(row.punch_id)) {
       return `pending 迟到抵扣的 punch_id 必须为正整数: ${String(row.punch_id)}`;
     }
+    if (!validatePendingApproveId(row.dingtalk_approve_id).valid) {
+      return 'pending 迟到抵扣的 dingtalk_approve_id 不得为空白';
+    }
     const tsCheck = parseExplicitPendingCreatedAt(row.created_at, nowSec);
     if (tsCheck.provided && !tsCheck.valid) {
       return tsCheck.reason;
@@ -164,6 +180,9 @@ export function validateLateOffsetRowPreflight(row, { mode, redeemMap, nowSec = 
     if (st === 'pending') {
       if (!linked || String(linked.userid || '') !== String(row.userid) || linked.fulfilled_at != null) {
         return 'pending 迟到抵扣必须关联同一用户的未核销订单';
+      }
+      if (activeListingExchangeIds && activeListingExchangeIds.has(String(row.exchange_id))) {
+        return 'pending 迟到抵扣关联的订单当前正在市场上架，拒绝恢复';
       }
     } else if (st === 'succeeded' && !isOrderConflict) {
       if (!linked || String(linked.userid || '') !== String(row.userid) || linked.fulfilled_at == null) {
@@ -202,6 +221,9 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
         if (!isValidNumericPunchId(row.punch_id)) {
           throw new Error(`pending 迟到抵扣的 punch_id 必须为规范正整数: ${rowPunchId}`);
         }
+        if (!validatePendingApproveId(row.dingtalk_approve_id).valid) {
+          throw new Error('pending 迟到抵扣的 dingtalk_approve_id 不得为空白');
+        }
       }
       const createdCheck = parseExplicitPendingCreatedAt(row.created_at, curNowSec);
       if (rowStatus === 'pending' && createdCheck.provided && !createdCheck.valid) {
@@ -210,8 +232,8 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
       const effectiveCreatedAt = createdCheck.provided && createdCheck.valid
         ? createdCheck.value
         : (row.created_at === null || row.created_at === undefined ? curNowSec : row.created_at);
-      // 针对落库后的 redeems 结果校验活跃记录（overwrite 与 merge 均生效）；
-      // merge 模式下对关联 redeems 加 FOR UPDATE 行锁并复查活跃挂单、锁定考勤槽位，与线上抵扣预约锁序一致。
+      // 针对落库后的 redeems 与活跃挂单校验活跃记录（overwrite 与 merge 均生效）；
+      // merge 模式下对关联 redeems 加 FOR UPDATE 行锁并锁定考勤槽位，与线上抵扣预约锁序一致。
       if (rowStatus === 'pending' || (rowStatus === 'succeeded' && !String(rowErrorMsg || '').startsWith('order_conflict:'))) {
         const redeemSql = mode === 'overwrite'
           ? `SELECT exchange_id, userid, fulfilled_at FROM redeems WHERE exchange_id = $1 LIMIT 1`
@@ -222,15 +244,16 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
           if (!linkedRedeem || String(linkedRedeem.userid || '') !== rowUserid || linkedRedeem.fulfilled_at != null) {
             throw new Error('pending 迟到抵扣必须关联同一用户的未核销订单');
           }
+          // overwrite 与 merge 均拒绝关联活跃挂单的 pending 迟到抵扣，防止恢复后产生无法购买的挂单冲突。
+          // eslint-disable-next-line no-await-in-loop
+          const activeListing = await tx.get(
+            `SELECT listing_id FROM mall_order_listings WHERE exchange_id = $1 AND status = 'active' LIMIT 1`,
+            [rowExchangeId],
+          );
+          if (activeListing) {
+            throw new Error('pending 迟到抵扣关联的订单当前正在市场上架，拒绝恢复');
+          }
           if (mode !== 'overwrite') {
-            // eslint-disable-next-line no-await-in-loop
-            const activeListing = await tx.get(
-              `SELECT listing_id FROM mall_order_listings WHERE exchange_id = $1 AND status = 'active' LIMIT 1`,
-              [rowExchangeId],
-            );
-            if (activeListing) {
-              throw new Error('pending 迟到抵扣关联的订单当前正在市场上架，拒绝合并导入');
-            }
             // eslint-disable-next-line no-await-in-loop
             await lockAttendanceRewardSlot(tx, { userid: rowUserid, work_date: rowWorkDate });
           }
@@ -299,7 +322,7 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
                   const rowCreatedAt = effectiveCreatedAt;
         // eslint-disable-next-line no-await-in-loop
         const existingMatches = await tx.all(
-          `SELECT id, exchange_id, userid, work_date, punch_id, status, dingtalk_approve_id, created_at, error_message
+          `SELECT id, exchange_id, userid, work_date, punch_id, status, dingtalk_approve_id, dingtalk_request_id, created_at, error_message
              FROM attendance_late_offsets
             WHERE exchange_id = $1
                OR (userid = $2 AND work_date = $3 AND punch_id = $4)
@@ -325,6 +348,26 @@ export async function restoreLateOffsetsInTx(tx, rows, { mode = 'merge', nowTs =
         if (equivalent) {
           if (rowStatus === 'failed') {
             matchedExistingFailedIds.add(String(equivalent.id));
+          } else if (rowStatus === 'pending') {
+            // 合并等价 pending 时绝不降级已有确认证据；若导入行带有更强的确认标记(confirmed:/finalize_failed:)或 request_id，则原子升级保留。
+            const existingConfirmed = isConfirmedPendingErrorMarker(equivalent.error_message);
+            const incomingConfirmed = isConfirmedPendingErrorMarker(rowErrorMsg);
+            const shouldUpgradeMarker = !existingConfirmed && incomingConfirmed;
+            const incomingReqId = row.dingtalk_request_id ? String(row.dingtalk_request_id) : null;
+            const shouldUpgradeReqId = Boolean(incomingReqId && !equivalent.dingtalk_request_id);
+            if (shouldUpgradeMarker || shouldUpgradeReqId) {
+              // eslint-disable-next-line no-await-in-loop
+              await tx.run(
+                `UPDATE attendance_late_offsets
+                    SET error_message = CASE
+                          WHEN $1 THEN $2
+                          ELSE error_message
+                        END,
+                        dingtalk_request_id = COALESCE(dingtalk_request_id, $3)
+                  WHERE id = $4 AND status = 'pending'`,
+                [shouldUpgradeMarker, rowErrorMsg, incomingReqId, equivalent.id],
+              );
+            }
           }
           continue;
         }
@@ -2079,8 +2122,17 @@ export function registerAdminBackupRoutes(router) {
             .filter((r) => r?.exchange_id)
             .map((r) => [String(r.exchange_id), r]),
         );
+        const preflightActiveListingExchangeIds = new Set(
+          (requireArray('mall_order_listings') || [])
+            .filter((l) => l?.exchange_id && String(l.status || '') === 'active')
+            .map((l) => String(l.exchange_id)),
+        );
         lateOffsets.forEach((row, index) => {
-          const errMsg = validateLateOffsetRowPreflight(row, { mode, redeemMap: preflightRedeemMap });
+          const errMsg = validateLateOffsetRowPreflight(row, {
+            mode,
+            redeemMap: preflightRedeemMap,
+            activeListingExchangeIds: preflightActiveListingExchangeIds,
+          });
           if (errMsg) pushPreflight('attendance_late_offsets', index, errMsg);
         });
 
