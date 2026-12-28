@@ -81,12 +81,15 @@ function AttendanceRewardTab({ dingtalk, me }) {
   const [departments, setDepartments] = useState([]);
   const [mode, setMode] = useState('all');
   const [days, setDays] = useState(7);
+  const daysRef = useRef(7);
   const [summaryRows, setSummaryRows] = useState([]);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const statusReqIdRef = useRef(0);
+  const detailReqIdRef = useRef(0);
 
   const loadSettings = async () => {
     const data = await api('/admin/settings/attendance-reward');
@@ -105,11 +108,18 @@ function AttendanceRewardTab({ dingtalk, me }) {
     if (selectedSettings) form.setFieldValue('departmentIds', selectedSettings.departmentIds || []);
   };
 
-  const loadStatus = async (nextDays = days) => {
+  const loadStatus = async (nextDays = daysRef.current) => {
     const reqId = ++statusReqIdRef.current;
-    const data = await api(`/admin/settings/attendance-reward/status?days=${nextDays}`);
-    if (reqId === statusReqIdRef.current) {
-      setSummaryRows(data.data || []);
+    try {
+      const data = await api(`/admin/settings/attendance-reward/status?days=${nextDays}`);
+      if (reqId === statusReqIdRef.current) {
+        setSummaryRows(data.data || []);
+      }
+    } catch (err) {
+      if (reqId === statusReqIdRef.current) {
+        setSummaryRows([]);
+        message.error(err?.message || '打卡奖励历史加载失败');
+      }
     }
   };
 
@@ -117,15 +127,20 @@ function AttendanceRewardTab({ dingtalk, me }) {
     setLoading(true);
     try {
       const settings = await loadSettings();
-      await Promise.all([loadDepartments(settings), loadStatus(days)]);
+      setLoaded(true);
+      await Promise.all([loadDepartments(settings), loadStatus(daysRef.current)]);
+    } catch (err) {
+      setLoaded(false);
+      message.error(err?.message || '打卡奖励配置加载失败');
     } finally {
       setLoading(false);
     }
   };
 
-  useEffect(() => { loadAll().catch((e) => message.error(e.message)); }, [dingtalk?.connected]);
+  useEffect(() => { loadAll(); }, [dingtalk?.connected]);
 
   const save = async (values) => {
+    if (loading || !loaded) return;
     setSaving(true);
     try {
       const result = await api('/admin/settings/attendance-reward', {
@@ -136,7 +151,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
       form.setFieldsValue(saved);
       setMode(saved.departmentMode || 'all');
       message.success('打卡奖励已保存');
-      await loadStatus(days);
+      await loadStatus(daysRef.current);
     } catch (err) {
       message.error(err.message || '保存失败');
     } finally {
@@ -163,13 +178,28 @@ function AttendanceRewardTab({ dingtalk, me }) {
 
   const changeDays = async (value) => {
     const next = Number(value || 7);
+    daysRef.current = next;
     setDays(next);
-    await loadStatus(next).catch((e) => message.error(e.message));
+    await loadStatus(next);
   };
 
   const openDetail = async (date) => {
-    const data = await api(`/admin/settings/attendance-reward/detail?date=${date}`);
-    setDetail({ date: data.work_date || date, rows: data.rows || [] });
+    const reqId = ++detailReqIdRef.current;
+    try {
+      const data = await api(`/admin/settings/attendance-reward/detail?date=${date}`);
+      if (reqId === detailReqIdRef.current) {
+        setDetail({ date: data.work_date || date, rows: data.rows || [] });
+      }
+    } catch (err) {
+      if (reqId === detailReqIdRef.current) {
+        message.error(err?.message || '打卡明细加载失败');
+      }
+    }
+  };
+
+  const closeDetail = () => {
+    detailReqIdRef.current += 1;
+    setDetail(null);
   };
 
   const reconcile = (date) => modal.confirm({
@@ -182,7 +212,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
       try {
         await api('/admin/settings/attendance-reward/reconcile', { method: 'POST', body: { date, notify: false } });
         message.success('打卡对账已完成');
-        await loadStatus(days);
+        await loadStatus(daysRef.current);
         await openDetail(date);
       } finally {
         setReconciling(false);
@@ -196,7 +226,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
 
   return <Space direction="vertical" style={{ width: '100%' }} size={12}>
     {!dingtalk?.connected && <Alert type="warning" showIcon message="钉钉未连接，部门选择和实时打卡奖励不可用" />}
-    <Card title="打卡奖励规则" extra={canEdit ? <Space><Button danger loading={saving} onClick={resetSettings}>恢复默认</Button><Button type="primary" loading={saving} onClick={() => form.submit()}>保存</Button></Space> : null} loading={loading}>
+    <Card title="打卡奖励规则" extra={canEdit ? <Space><Button danger loading={saving} disabled={loading} onClick={resetSettings}>恢复默认</Button><Button type="primary" loading={saving} disabled={loading || !loaded} onClick={() => form.submit()}>保存</Button></Space> : null} loading={loading}>
       <Form form={form} layout="vertical" onFinish={save} className="attendance-settings-form">
         <Row gutter={[16, 8]} align="middle">
           <Col xs={24} md={8} lg={6}><Form.Item name="enabled" label="启用打卡奖励" valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item></Col>
@@ -243,7 +273,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
       </Form>
     </Card>
 
-    <Card title="今日摘要" extra={<Button onClick={() => loadStatus(days)}>刷新</Button>}>
+    <Card title="今日摘要" extra={<Button onClick={() => loadStatus(daysRef.current)}>刷新</Button>}>
       <Row gutter={[16, 16]}>
         <Col xs={12} md={5}><Statistic title="已奖励" value={Number(today?.rewarded_count || 0)} /></Col>
         <Col xs={12} md={5}><Statistic title="自动补发" value={Number(today?.auto_compensated_count || 0)} /></Col>
@@ -253,7 +283,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
       </Row>
     </Card>
 
-    <Card title="打卡奖励历史" extra={<Space><Select value={days} onChange={changeDays} style={{ width: 120 }} options={[{ value: 7, label: '近 7 天' }, { value: 14, label: '近 14 天' }]} /><Button onClick={() => loadStatus(days)}>刷新</Button></Space>}>
+    <Card title="打卡奖励历史" extra={<Space><Select value={days} onChange={changeDays} style={{ width: 120 }} options={[{ value: 7, label: '近 7 天' }, { value: 14, label: '近 14 天' }]} /><Button onClick={() => loadStatus(daysRef.current)}>刷新</Button></Space>}>
       <Table rowKey="work_date" dataSource={summaryRows} pagination={localTablePagination('天')} columns={[
         { title: '日期', dataIndex: 'work_date' },
         { title: '总记录', dataIndex: 'total_records' },
@@ -267,7 +297,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
       ]} />
     </Card>
 
-    <Drawer title="打卡奖励明细" open={Boolean(detail)} onClose={() => setDetail(null)} width={920} extra={detail && canEdit ? <Button loading={reconciling} onClick={() => reconcile(detail.date)}>对账补发</Button> : null}>
+    <Drawer title="打卡奖励明细" open={Boolean(detail)} onClose={closeDetail} width={920} extra={detail && canEdit ? <Button loading={reconciling} onClick={() => reconcile(detail.date)}>对账补发</Button> : null}>
       {detail && <Space direction="vertical" style={{ width: '100%' }} size={12}>
         <Descriptions bordered size="small" column={2} items={[
           { key: 'date', label: '日期', children: detail.date },
@@ -293,10 +323,11 @@ function LateOffsetTab({ me, onNavigate }) {
   const canManageProducts = hasPermission(me, 'commerce:view');
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [records, setRecords] = useState([]);
-  const [summary, setSummary] = useState({ pending: 0, succeeded: 0, failed: 0 });
+  const [summary, setSummary] = useState(null);
   const [recordsLoading, setRecordsLoading] = useState(false);
   const recordsReqIdRef = useRef(0);
 
@@ -305,6 +336,10 @@ function LateOffsetTab({ me, onNavigate }) {
     try {
       const data = await api('/admin/settings/late-offset');
       form.setFieldsValue(data.data || { lookbackDays: 14, currentMonthOnly: true });
+      setLoaded(true);
+    } catch (err) {
+      setLoaded(false);
+      message.error(err?.message || '抵扣窗口加载失败');
     } finally {
       setLoading(false);
     }
@@ -321,6 +356,8 @@ function LateOffsetTab({ me, onNavigate }) {
       }
     } catch (err) {
       if (reqId === recordsReqIdRef.current) {
+        setRecords([]);
+        setSummary(null);
         message.error(err.message || '抵扣记录加载失败');
       }
     } finally {
@@ -331,11 +368,12 @@ function LateOffsetTab({ me, onNavigate }) {
   };
 
   useEffect(() => {
-    loadSettings().catch((e) => message.error(e.message));
+    loadSettings();
     loadRecords('all');
   }, []);
 
   const save = async (values) => {
+    if (loading || !loaded) return;
     setSaving(true);
     try {
       const result = await api('/admin/settings/late-offset', { method: 'POST', body: values });
@@ -359,7 +397,7 @@ function LateOffsetTab({ me, onNavigate }) {
       loading={loading}
       extra={<Space>
         {canManageProducts && <Button onClick={() => onNavigate?.('commerce')}>配置迟到券商品</Button>}
-        {canEdit && <Button type="primary" loading={saving} onClick={() => form.submit()}>保存</Button>}
+        {canEdit && <Button type="primary" loading={saving} disabled={loading || !loaded} onClick={() => form.submit()}>保存</Button>}
       </Space>}
     >
       <Form form={form} layout="vertical" onFinish={save}>
@@ -381,9 +419,9 @@ function LateOffsetTab({ me, onNavigate }) {
     <Card
       title="抵扣记录"
       extra={<Space wrap>
-        <Tag color="green">已抵扣 {summary.succeeded}</Tag>
-        {summary.pending > 0 && <Tag color="orange">处理中 {summary.pending}</Tag>}
-        {summary.failed > 0 && <Tag color="red">失败 {summary.failed}</Tag>}
+        {summary && <Tag color="green">已抵扣 {summary.succeeded}</Tag>}
+        {summary && summary.pending > 0 && <Tag color="orange">处理中 {summary.pending}</Tag>}
+        {summary && summary.failed > 0 && <Tag color="red">失败 {summary.failed}</Tag>}
         <Select
           value={statusFilter}
           onChange={onFilterChange}

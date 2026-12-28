@@ -54,17 +54,30 @@ export default function Cdks({ me }) {
     if (generatingRef.current) return;
     generatingRef.current = true;
     setGenerating(true);
+    let codes = [];
+    let batchId = '';
     try {
       const data = await api('/admin/cdks/generate', { method: 'POST', body: values });
-      const codes = Array.isArray(data.codes) ? data.codes : [];
-      const batchId = data.batch_id || Date.now();
+      codes = Array.isArray(data.codes) ? data.codes : [];
+      batchId = data.batch_id || Date.now();
       setGenerated({ batchId, codes, createdAt: Date.now() });
       setGeneratedOpen(true);
       message.success(`已生成 ${codes.length} 个 CDK`);
-      if (codes.length) downloadText(`cdk-${batchId}.txt`, codes.join('\n'));
-      await load();
     } catch (err) {
       message.error(err.message || '生成 CDK 失败');
+      generatingRef.current = false;
+      setGenerating(false);
+      return;
+    }
+    try {
+      if (codes.length) downloadText(`cdk-${batchId}.txt`, codes.join('\n'));
+    } catch {
+      message.warning('CDK 已生成，自动导出失败，请在弹窗中复制或下载');
+    }
+    try {
+      await load();
+    } catch {
+      message.warning('CDK 已生成，但列表刷新失败，请稍后手动刷新');
     } finally {
       generatingRef.current = false;
       setGenerating(false);

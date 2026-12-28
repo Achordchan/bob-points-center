@@ -3,6 +3,7 @@ import { Alert, App, Button, Card, Checkbox, Drawer, Form, Input, InputNumber, M
 import { api, qs } from '../api.js';
 import { formatTs } from '../utils.js';
 import MyOperations from './MyOperations.jsx';
+import { hasPermission } from '../permissions.js';
 import { resolveTabKey } from '../utils/navHash.js';
 
 function statusTag(code) {
@@ -188,16 +189,15 @@ function DangerZone() {
 }
 
 export default function AuditSecurity({ me, onTabChange, initialTab }) {
-  const items = [
-    { key: 'logs', label: '审计日志', children: <AuditLogs /> },
-    { key: 'operations', label: '操作记录', children: <MyOperations me={me} /> },
-  ];
+  const canViewOperations = hasPermission(me, 'dashboard:view');
+  const items = [{ key: 'logs', label: '审计日志', children: <AuditLogs /> }];
+  if (canViewOperations) items.push({ key: 'operations', label: '操作记录', children: <MyOperations me={me} /> });
   if (me?.isSuperAdmin) items.push({ key: 'roles', label: '角色与权限', children: <RoleManagement /> }, { key: 'danger', label: '危险区', children: <DangerZone /> });
   const validKeys = items.map((item) => item.key);
   const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validKeys, 'logs'));
   useEffect(() => {
     setActiveTab(resolveTabKey(initialTab, validKeys, 'logs'));
-  }, [initialTab, me?.isSuperAdmin]);
+  }, [canViewOperations, initialTab, me?.isSuperAdmin]);
   const changeTab = (next) => {
     setActiveTab(next);
     onTabChange?.(next);

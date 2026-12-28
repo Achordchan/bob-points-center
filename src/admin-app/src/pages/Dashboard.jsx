@@ -16,8 +16,14 @@ import { api } from '../api.js';
 import { canAccessNav, hasPermission } from '../permissions.js';
 
 function metricValue(value) {
-  const n = Number(value || 0);
-  return Number.isFinite(n) ? n : 0;
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function statProps(value, suffix) {
+  const n = metricValue(value);
+  return n === null ? { value: '-' } : { value: n, ...(suffix ? { suffix } : {}) };
 }
 
 function formatUptime(seconds) {
@@ -96,9 +102,9 @@ export default function Dashboard({ dingtalk, reloadDingtalk, onOpenDingtalk, on
   const activeProducts = metricValue(summary?.activeProducts);
   const fulfilledOrders = metricValue(summary?.fulfilledOrders);
   const unusedCdks = metricValue(summary?.unusedCdks);
-  const activeRedPackets = metricValue(summary?.activeRedPackets);
-  const activeAuctions = metricValue(summary?.activeAuctions);
-  const liveGalaEvents = metricValue(summary?.liveGalaEvents);
+  const activeRedPackets = metricValue(summary?.activeRedPackets) ?? 0;
+  const activeAuctions = metricValue(summary?.activeAuctions) ?? 0;
+  const liveGalaEvents = metricValue(summary?.liveGalaEvents) ?? 0;
 
   const actionCards = [];
   if (canAccessNav(me, 'orders')) {
@@ -108,7 +114,7 @@ export default function Dashboard({ dingtalk, reloadDingtalk, onOpenDingtalk, on
       value: pendingOrders,
       suffix: '单',
       icon: <AuditOutlined />,
-      valueColor: pendingOrders > 0 ? '#d97706' : undefined,
+      valueColor: pendingOrders !== null && pendingOrders > 0 ? '#d97706' : undefined,
       onClick: () => onNavigate?.('orders', { tab: 'pending' }),
     });
   }
@@ -119,29 +125,32 @@ export default function Dashboard({ dingtalk, reloadDingtalk, onOpenDingtalk, on
       value: pendingFeedback,
       suffix: '条',
       icon: <MessageOutlined />,
-      valueColor: pendingFeedback > 0 ? '#d97706' : undefined,
+      valueColor: pendingFeedback !== null && pendingFeedback > 0 ? '#d97706' : undefined,
       onClick: () => onNavigate?.('content', { tab: 'feedback' }),
     });
   }
   if (canAccessNav(me, 'attendance')) {
+    const hasPendingLate = pendingLateOffsets !== null && pendingLateOffsets > 0;
     actionCards.push({
       key: 'lateOffsets',
-      title: pendingLateOffsets > 0 ? '处理中迟到抵扣' : '累计迟到抵扣',
-      value: pendingLateOffsets > 0 ? pendingLateOffsets : succeededLateOffsets,
+      title: hasPendingLate ? '处理中迟到抵扣' : '累计迟到抵扣',
+      value: hasPendingLate ? pendingLateOffsets : succeededLateOffsets,
       suffix: '次',
       icon: <CalendarOutlined />,
-      valueColor: pendingLateOffsets > 0 ? '#d97706' : undefined,
+      valueColor: hasPendingLate ? '#d97706' : undefined,
       onClick: () => onNavigate?.('attendance', { tab: 'lateOffset' }),
     });
   }
   if (canAccessNav(me, 'commerce')) {
+    const hasSoldOut = soldOutProducts !== null && soldOutProducts > 0;
+    const hasLowStock = lowStockProducts !== null && lowStockProducts > 0;
     actionCards.push({
       key: 'productsAlert',
-      title: soldOutProducts > 0 ? '上架已售罄' : (lowStockProducts > 0 ? '低库存商品' : '上架商品'),
-      value: soldOutProducts > 0 ? soldOutProducts : (lowStockProducts > 0 ? lowStockProducts : activeProducts),
+      title: hasSoldOut ? '上架已售罄' : (hasLowStock ? '低库存商品' : '上架商品'),
+      value: hasSoldOut ? soldOutProducts : (hasLowStock ? lowStockProducts : activeProducts),
       suffix: '件',
       icon: <ShoppingOutlined />,
-      valueColor: soldOutProducts > 0 ? '#dc2626' : (lowStockProducts > 0 ? '#d97706' : undefined),
+      valueColor: hasSoldOut ? '#dc2626' : (hasLowStock ? '#d97706' : undefined),
       onClick: () => onNavigate?.('commerce'),
     });
   }
@@ -194,8 +203,7 @@ export default function Dashboard({ dingtalk, reloadDingtalk, onOpenDingtalk, on
               <Card loading={loading} hoverable className="dashboard-link-card" onClick={item.onClick}>
                 <Statistic
                   title={<Typography.Link>{item.title}</Typography.Link>}
-                  value={item.value}
-                  suffix={item.suffix}
+                  {...statProps(item.value, item.suffix)}
                   prefix={item.icon}
                   valueStyle={item.valueColor ? { color: item.valueColor } : undefined}
                 />
@@ -212,21 +220,20 @@ export default function Dashboard({ dingtalk, reloadDingtalk, onOpenDingtalk, on
               <Col xs={12}>
                 <Statistic
                   title="打卡奖励"
-                  value={metricValue(summary?.todayAttendanceRewarded)}
-                  suffix="人"
+                  {...statProps(summary?.todayAttendanceRewarded, '人')}
                 />
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  发放 {metricValue(summary?.todayAttendanceAmount)} BOB
+                  发放 {metricValue(summary?.todayAttendanceAmount) ?? '-'} BOB
                 </Typography.Text>
               </Col>
               <Col xs={12}>
-                <Statistic title="迟到抵扣" value={metricValue(summary?.todayLateOffsets)} suffix="次" />
+                <Statistic title="迟到抵扣" {...statProps(summary?.todayLateOffsets, '次')} />
               </Col>
               <Col xs={12}>
-                <Statistic title="新增订单" value={metricValue(summary?.todayOrders)} suffix="单" />
+                <Statistic title="新增订单" {...statProps(summary?.todayOrders, '单')} />
               </Col>
               <Col xs={12}>
-                <Statistic title="完成核销" value={metricValue(summary?.todayFulfilled)} suffix="单" />
+                <Statistic title="完成核销" {...statProps(summary?.todayFulfilled, '单')} />
               </Col>
             </Row>
           </Card>
@@ -238,32 +245,30 @@ export default function Dashboard({ dingtalk, reloadDingtalk, onOpenDingtalk, on
               <Col xs={12} sm={8}>
                 <Statistic
                   title={canAccessNav(me, 'users') ? <Typography.Link onClick={() => onNavigate?.('users')}>用户数</Typography.Link> : '用户数'}
-                  value={metricValue(summary?.users)}
-                  suffix="人"
+                  {...statProps(summary?.users, '人')}
                   prefix={<UserOutlined />}
                 />
               </Col>
               <Col xs={12} sm={8}>
-                <Statistic title="总余额" value={metricValue(summary?.balanceTotal)} suffix="BOB" />
+                <Statistic title="总余额" {...statProps(summary?.balanceTotal, 'BOB')} />
               </Col>
               <Col xs={12} sm={8}>
                 <Statistic
                   title={canAccessNav(me, 'commerce') ? <Typography.Link onClick={() => onNavigate?.('commerce')}>上架商品</Typography.Link> : '上架商品'}
-                  value={activeProducts}
-                  suffix="件"
+                  {...statProps(activeProducts, '件')}
                 />
               </Col>
               <Col xs={12} sm={8}>
-                <Statistic title="已核销订单" value={fulfilledOrders} suffix="单" />
+                <Statistic title="已核销订单" {...statProps(fulfilledOrders, '单')} />
               </Col>
               <Col xs={12} sm={8}>
-                <Statistic title="公益助力" value={metricValue(summary?.charityTotal)} suffix="BOB" />
+                <Statistic title="公益助力" {...statProps(summary?.charityTotal, 'BOB')} />
               </Col>
               {showCdkMetric && (
                 <Col xs={12} sm={8}>
                   <Statistic
                     title={<Typography.Link onClick={() => onNavigate?.('cdks')}>未兑换 CDK</Typography.Link>}
-                    value={unusedCdks}
+                    {...statProps(unusedCdks)}
                     prefix={<KeyOutlined />}
                   />
                 </Col>

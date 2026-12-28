@@ -342,6 +342,7 @@ function SiteVisibilityControl({ canEdit }) {
   const [form] = Form.useForm();
   const [row, setRow] = useState({ enabled: true, message: '' });
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const enabled = row?.enabled !== false;
 
@@ -355,7 +356,9 @@ function SiteVisibilityControl({ canEdit }) {
         enabled: next.enabled !== false,
         message: next.message || '',
       });
+      setLoaded(true);
     } catch (err) {
+      setLoaded(false);
       message.error(err.message || '前台访问设置加载失败');
     } finally {
       setLoading(false);
@@ -365,6 +368,7 @@ function SiteVisibilityControl({ canEdit }) {
   useEffect(() => { load(); }, []);
 
   const save = async (values) => {
+    if (loading || !loaded) return;
     setSaving(true);
     try {
       const data = await api('/admin/site-visibility', {
@@ -390,7 +394,7 @@ function SiteVisibilityControl({ canEdit }) {
   return <Card
     title={<Space size={8}><span>前台网站访问控制</span><Tag color={enabled ? 'green' : 'red'}>{enabled ? '已开启' : '已关闭'}</Tag></Space>}
     loading={loading}
-    extra={<Space><Button onClick={load} loading={loading}>刷新</Button>{canEdit && <Button type="primary" loading={saving} onClick={() => form.submit()}>保存</Button>}</Space>}
+    extra={<Space><Button onClick={load} loading={loading}>刷新</Button>{canEdit && <Button type="primary" loading={saving} disabled={loading || !loaded} onClick={() => form.submit()}>保存</Button>}</Space>}
   >
     <Form form={form} layout="vertical" onFinish={save} initialValues={{ enabled: true, message: '' }} style={{ maxWidth: 640 }}>
       <Form.Item name="enabled" label="前台网站开关" valuePropName="checked">

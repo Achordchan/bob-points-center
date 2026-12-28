@@ -10,6 +10,7 @@ export default function ExternalLoginControl({ canEdit, isSuperAdmin, onPurged }
   const [summary, setSummary] = useState({ total: 0, active: 0, logged_in: 0 });
   const [batches, setBatches] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [purging, setPurging] = useState('');
   const enabled = row?.enabled === true;
@@ -27,7 +28,9 @@ export default function ExternalLoginControl({ canEdit, isSuperAdmin, onPurged }
         batch_id: next.batch_id || '',
         message: next.message || '',
       });
+      setLoaded(true);
     } catch (err) {
+      setLoaded(false);
       message.error(err.message || '外部账号设置加载失败');
     } finally {
       setLoading(false);
@@ -37,6 +40,7 @@ export default function ExternalLoginControl({ canEdit, isSuperAdmin, onPurged }
   useEffect(() => { load(); }, []);
 
   const save = async (values) => {
+    if (loading || !loaded) return;
     setSaving(true);
     try {
       const data = await api('/admin/settings/external-login', {
@@ -104,7 +108,7 @@ export default function ExternalLoginControl({ canEdit, isSuperAdmin, onPurged }
       extra={<Space>
         <Tag color={enabled ? 'green' : 'default'}>{enabled ? '注册已开放' : '注册已关闭'}</Tag>
         <Button onClick={load} loading={loading}>刷新</Button>
-        {canEdit && <Button type="primary" loading={saving} onClick={() => form.submit()}>保存</Button>}
+        {canEdit && <Button type="primary" loading={saving} disabled={loading || !loaded} onClick={() => form.submit()}>保存</Button>}
       </Space>}
     >
       <Form form={form} layout="vertical" onFinish={save} initialValues={{ enabled: false, batch_id: '', message: '' }}>
