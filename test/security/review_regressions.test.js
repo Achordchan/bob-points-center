@@ -552,3 +552,17 @@ test('后台信息架构分组、CDK 导航超管隔离、Hash 路由与回退�
   assert.match(appSource, /\{pageAuthorized \? \(/);
   assert.match(appSource, /const handleSubTabChange = useCallback\(\(tab\) => \{\s*navigate\(activeKey, \{ tab \}\);/);
 });
+
+test('商品编辑核销方式渐进披露与 LazyRichTextEditor 受控属性透传', () => {
+  const commerceSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Commerce.jsx', import.meta.url)), 'utf8');
+  const activitiesSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Activities.jsx', import.meta.url)), 'utf8');
+  const lazyEditorSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/components/LazyRichTextEditor.jsx', import.meta.url)), 'utf8');
+
+  assert.match(commerceSource, /name="fulfillment_type"/);
+  assert.match(commerceSource, /watchedFulfillment === 'late_offset'/);
+  assert.match(commerceSource, /showLimitRoundPanel/);
+  assert.match(commerceSource, /const canCdk = me\?\.isSuperAdmin === true;/);
+  assert.match(lazyEditorSource, /<RichTextEditor value=\{value\} onChange=\{onChange\}/);
+  assert.doesNotMatch(activitiesSource, /<Form\.Item[^>]*>\s*<Suspense/);
+  assert.doesNotMatch(contentOpsSource, /<Form\.Item[^>]*>\s*<Suspense/);
+});

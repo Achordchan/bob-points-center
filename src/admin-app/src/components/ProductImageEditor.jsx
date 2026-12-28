@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { DeleteOutlined, InboxOutlined, PictureOutlined } from '@ant-design/icons';
+import { DeleteOutlined, InboxOutlined, PictureOutlined, UploadOutlined } from '@ant-design/icons';
 import { App, Button, Image, Modal, Slider, Space, Typography, Upload } from 'antd';
 import { uploadOptimizedImage, validateImageFile } from '../imageUpload.js';
 
@@ -48,7 +48,7 @@ async function makeSquareImageFile(file, previewUrl, crop) {
   return new File([blob], file.name || 'image.jpg', { type: 'image/jpeg' });
 }
 
-export default function ProductImageEditor({ value, onChange, emptyText = '未设置商品图片', disabled = false, squareCrop = true }) {
+export default function ProductImageEditor({ value, onChange, emptyText = '未设置图片', disabled = false, squareCrop = true, compact = false }) {
   const { message } = App.useApp();
   const imageUrl = String(value || '').trim();
   const [cropTarget, setCropTarget] = useState(null);
@@ -108,33 +108,23 @@ export default function ProductImageEditor({ value, onChange, emptyText = '未�
     await applyFile(file);
   };
 
-  return <div className="product-image-editor" onPaste={handlePaste}>
-    <div className="product-image-preview">
-      {imageUrl ? <Image src={imageUrl} className="product-image-preview-img" preview={{ mask: '预览' }} /> : <div className="product-image-empty">
-        <PictureOutlined />
-        <Typography.Text type="secondary">{emptyText}</Typography.Text>
-      </div>}
-    </div>
-    <Space direction="vertical" className="product-image-controls" size={10}>
-      <Upload.Dragger accept="image/*" showUploadList={false} beforeUpload={applyFile} disabled={disabled || uploading} className="product-image-dropzone">
-        <p className="ant-upload-drag-icon"><InboxOutlined /></p>
-        <p className="ant-upload-text">{disabled ? '当前权限仅可查看图片' : '点击或拖入图片上传'}</p>
-        <p className="ant-upload-hint">上传后自动压缩为 WebP，支持粘贴图片。</p>
-      </Upload.Dragger>
-      <div className="product-image-footer">
-        <Button icon={<DeleteOutlined />} disabled={disabled || !imageUrl} onClick={() => onChange('')}>移除图片</Button>
-        <Typography.Text type="secondary" className="product-image-status">{imageUrl ? imageSourceType(imageUrl) : disabled ? '当前权限仅可查看图片' : '支持裁切为 1:1'}</Typography.Text>
-      </div>
-    </Space>
+  const handleDrop = async (event) => {
+    event.preventDefault();
+    const file = event.dataTransfer?.files?.[0];
+    if (!file || disabled || uploading) return;
+    await applyFile(file);
+  };
+
+  const cropModal = (
     <Modal
-      title="图片 1:1 裁切"
+      title="图片裁切"
       open={Boolean(cropTarget)}
       onCancel={() => setCropTarget(null)}
       onOk={applyCrop}
-      okText="应用裁切并上传"
+      okText="确认上传"
       cancelText="取消"
       confirmLoading={uploading}
-      width={640}
+      width={600}
     >
       {cropTarget && <Space direction="vertical" style={{ width: '100%' }} size={14}>
         <div className="image-crop-preview">
@@ -145,5 +135,54 @@ export default function ProductImageEditor({ value, onChange, emptyText = '未�
         <div><Typography.Text type="secondary">上下位置</Typography.Text><Slider min={-300} max={300} value={crop.y} onChange={(y) => setCrop((v) => ({ ...v, y }))} /></div>
       </Space>}
     </Modal>
+  );
+
+  if (compact) {
+    return <div
+      className="product-image-compact"
+      onPaste={handlePaste}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={handleDrop}
+    >
+      <div className="product-image-compact-thumb">
+        {imageUrl
+          ? <Image src={imageUrl} className="product-image-compact-img" preview={{ mask: '预览' }} />
+          : <Upload accept="image/*" showUploadList={false} beforeUpload={applyFile} disabled={disabled || uploading}>
+              <button type="button" className="product-image-compact-empty" disabled={disabled || uploading}>
+                <PictureOutlined />
+                <span>上传图片</span>
+              </button>
+            </Upload>}
+      </div>
+      {!disabled && (
+        <div className="product-image-compact-actions">
+          <Upload accept="image/*" showUploadList={false} beforeUpload={applyFile} disabled={uploading}>
+            <Button size="small" icon={<UploadOutlined />} loading={uploading}>{imageUrl ? '更换' : '上传'}</Button>
+          </Upload>
+          {imageUrl && <Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label="移除图片" onClick={() => onChange('')} />}
+        </div>
+      )}
+      {cropModal}
+    </div>;
+  }
+
+  return <div className="product-image-editor" onPaste={handlePaste}>
+    <div className="product-image-preview">
+      {imageUrl ? <Image src={imageUrl} className="product-image-preview-img" preview={{ mask: '预览' }} /> : <div className="product-image-empty">
+        <PictureOutlined />
+        <Typography.Text type="secondary">{emptyText}</Typography.Text>
+      </div>}
+    </div>
+    <Space direction="vertical" className="product-image-controls" size={10}>
+      <Upload.Dragger accept="image/*" showUploadList={false} beforeUpload={applyFile} disabled={disabled || uploading} className="product-image-dropzone">
+        <p className="ant-upload-drag-icon"><InboxOutlined /></p>
+        <p className="ant-upload-text">{disabled ? '仅可查看' : '点击、拖入或粘贴图片'}</p>
+      </Upload.Dragger>
+      <div className="product-image-footer">
+        <Button icon={<DeleteOutlined />} disabled={disabled || !imageUrl} onClick={() => onChange('')}>移除图片</Button>
+        <Typography.Text type="secondary" className="product-image-status">{imageUrl ? imageSourceType(imageUrl) : ''}</Typography.Text>
+      </div>
+    </Space>
+    {cropModal}
   </div>;
 }
