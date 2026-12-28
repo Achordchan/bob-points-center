@@ -468,6 +468,16 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
           };
         }
         if (pendingPage2Mode === 'fail') throw new Error('page2 failed');
+        if (pendingPage2Mode === 'missing_id') {
+          pendingPage2Requests += 1;
+          return {
+            data: [
+              { exchange_id: '', product_id: 'P9', product_name: '异常订单', bob_amount: 10, name: '异常', userid: 'u9' },
+            ],
+            hasMore: true,
+            nextCursor: `missing_id_${pendingPage2Requests}`,
+          };
+        }
         if (pendingPage2Mode === 'duplicate') {
           pendingPage2Requests += 1;
           return {
@@ -712,6 +722,22 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     assert.equal(pendingPage2Requests, 1, 'duplicate page must stop immediately on first repeated page');
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'duplicate page must not export CSV');
+
+    // 3a-4) 返回缺少 exchange_id 的异常分页时应立即中止批量加载且不导出 CSV
+    pendingPage2Requests = 0;
+    pendingPage2Mode = 'missing_id';
+    globalThis.__ORDERS_TEST__.messages.length = 0;
+    const exportMissingIdBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出' && !n.disabled)[0],
+      'export button before missing exchange_id test',
+    );
+    await clickNode(exportMissingIdBtn);
+    await waitFor(
+      () => globalThis.__ORDERS_TEST__.messages.some((m) => m.type === 'error' && m.text.includes('缺少兑换单号')),
+      'missing exchange_id error message',
+    );
+    assert.equal(pendingPage2Requests, 1, 'missing exchange_id page must stop bulk loading immediately');
+    assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'missing exchange_id page must not export CSV');
 
     // 3b) 分页恢复后导出应包含全部 3 单、同页重复 ORD_3 仅导出 1 次、含商品 ID 列以及公式注入转义
     pendingPage2Mode = 'ok';

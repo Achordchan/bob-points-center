@@ -118,9 +118,12 @@ function dedupeOrdersById(rows, seenIds = new Set()) {
   const pageSeen = new Set();
   const unique = [];
   for (const row of rows || []) {
-    const id = String(row?.exchange_id || '');
-    if (id && (seenIds.has(id) || pageSeen.has(id))) continue;
-    if (id) pageSeen.add(id);
+    const id = String(row?.exchange_id || '').trim();
+    if (!id) {
+      throw new Error('订单数据缺少兑换单号，已停止加载，请刷新后重试');
+    }
+    if (seenIds.has(id) || pageSeen.has(id)) continue;
+    pageSeen.add(id);
     unique.push(row);
   }
   return unique;
@@ -823,8 +826,10 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             locale={{
               emptyText: (
                 <Empty
-                  description={hasMore && (keyword || productFilter || verifierFilter)
-                    ? `当前已加载的 ${rows.length} 条记录中无匹配项，可点击上方加载全部后再查`
+                  description={Boolean(String(keyword || '').trim() || productFilter || verifierFilter)
+                    ? (hasMore
+                      ? `当前已加载的 ${rows.length} 条记录中无匹配项，可点击上方加载全部后再查`
+                      : '没有符合当前搜索或筛选条件的订单')
                     : (type === 'pending' ? '当前没有待领取订单' : '暂无已核销记录')}
                 />
               ),
@@ -896,7 +901,7 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
     api('/admin/redeem/pending?limit=200')
       .then((res) => {
         if (cancelled || pendingTableOwnedRef.current) return;
-        const list = Array.isArray(res?.data) ? res.data : [];
+        const list = dedupeOrdersById(Array.isArray(res?.data) ? res.data : []);
         setPendingBadge({ count: list.length, hasMore: Boolean(res?.hasMore) });
       })
       .catch(() => {
