@@ -473,6 +473,10 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
           };
         }
         if (pendingPage2Mode === 'fail') throw new Error('page2 failed');
+        if (pendingPage2Mode === 'malformed') {
+          pendingPage2Requests += 1;
+          return { ok: true };
+        }
         if (pendingPage2Mode === 'missing_id') {
           pendingPage2Requests += 1;
           return {
@@ -744,6 +748,22 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     assert.equal(pendingPage2Requests, 1, 'missing exchange_id page must stop bulk loading immediately');
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'missing exchange_id page must not export CSV');
+
+    // 3a-5) 后续分页响应缺少 data 数组（如 { ok: true }）时必须报错并禁止导出残缺 CSV
+    pendingPage2Requests = 0;
+    pendingPage2Mode = 'malformed';
+    globalThis.__ORDERS_TEST__.messages.length = 0;
+    const exportMalformedBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出' && !n.disabled)[0],
+      'export button before malformed response test',
+    );
+    await clickNode(exportMalformedBtn);
+    await waitFor(
+      () => globalThis.__ORDERS_TEST__.messages.some((m) => m.type === 'error' && m.text.includes('响应格式异常')),
+      'malformed response error message',
+    );
+    assert.equal(pendingPage2Requests, 1, 'malformed page must stop bulk loading immediately');
+    assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'malformed page must not export CSV');
 
     // 3b) 分页恢复后导出应包含全部 3 单、同页重复 ORD_3 仅导出 1 次、含商品 ID 列以及公式注入转义
     pendingPage2Mode = 'ok';

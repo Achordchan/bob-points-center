@@ -118,6 +118,13 @@ function orderIdentity(row) {
   return String(row?.exchange_id || '').trim();
 }
 
+function extractOrderPageRows(resp) {
+  if (!resp || !Array.isArray(resp.data)) {
+    throw new Error('订单列表响应格式异常，请刷新后重试');
+  }
+  return resp.data;
+}
+
 function dedupeOrdersById(rows, seenIds = new Set()) {
   const pageSeen = new Set();
   const unique = [];
@@ -434,7 +441,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     try {
       const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
       if (reqId !== loadReqIdRef.current) return;
-      const pageRows = data.data || [];
+      const pageRows = extractOrderPageRows(data);
       const nextPageCursor = data.nextCursor || '';
       const nextMore = Boolean(data.hasMore);
       let merged;
@@ -501,7 +508,13 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
         seenCursors.add(cursor);
         const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
         if (reqId !== loadReqIdRef.current) return null;
-        const pageRows = data.data || [];
+        let pageRows;
+        try {
+          pageRows = extractOrderPageRows(data);
+        } catch (integrityErr) {
+          integrityFailed = true;
+          throw integrityErr;
+        }
         const nextPageCursor = data.nextCursor || '';
         const nextMore = Boolean(data.hasMore);
         let uniqueNewRows;
@@ -912,7 +925,7 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
     api('/admin/redeem/pending?limit=200')
       .then((res) => {
         if (cancelled || pendingTableOwnedRef.current) return;
-        const list = dedupeOrdersById(Array.isArray(res?.data) ? res.data : []);
+        const list = dedupeOrdersById(extractOrderPageRows(res));
         setPendingBadge({ count: list.length, hasMore: Boolean(res?.hasMore) });
       })
       .catch(() => {
