@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { App, Button, Card, DatePicker, Descriptions, Drawer, Select, Space, Table, Tag } from 'antd';
+import { App, Button, Card, DatePicker, Descriptions, Drawer, Select, Space, Table, Tag, Typography } from 'antd';
 import dayjs from 'dayjs';
 import zhCN from 'antd/es/date-picker/locale/zh_CN';
 import { api, qs } from '../api.js';
@@ -86,12 +86,25 @@ export default function MyOperations({ me }) {
   useEffect(() => { load().catch(() => null); }, [isSuperAdmin]);
 
   const columns = [
-    { title: '时间', dataIndex: 'created_at', render: formatTs, width: 180 },
-    ...(isSuperAdmin ? [{ title: '操作者', render: (_, r) => actorText(r), width: 240 }] : []),
-    { title: '操作', dataIndex: 'event_label', render: (v, r) => <Tag color={r.event_group === 'danger' ? 'red' : 'blue'}>{v || '后台操作'}</Tag>, width: 140 },
-    { title: '结果', dataIndex: 'status_code', render: statusTag, width: 90 },
+    { title: '时间', dataIndex: 'created_at', render: formatTs, width: 155 },
+    ...(isSuperAdmin ? [{
+      title: '操作者',
+      width: 195,
+      render: (_, r) => {
+        const name = String(r?.actor_display_name || r?.actor_name || '').trim();
+        const uid = String(r?.actor_id || '').trim();
+        return (
+          <div className="order-person-cell">
+            <Typography.Text strong>{name || uid || '-'}</Typography.Text>
+            {name && uid && name !== uid ? <Typography.Text type="secondary" ellipsis className="order-cell-mono" style={{ maxWidth: 175 }}>{uid}</Typography.Text> : null}
+          </div>
+        );
+      },
+    }] : []),
+    { title: '操作', dataIndex: 'event_label', render: (v, r) => <Tag color={r.event_group === 'danger' ? 'red' : 'blue'}>{v || '后台操作'}</Tag>, width: 120 },
+    { title: '结果', dataIndex: 'status_code', render: statusTag, width: 78 },
     { title: '对象与金额', render: (_, r) => operationSummary(r), ellipsis: true },
-    { title: '操作', fixed: 'right', width: 90, render: (_, r) => <Button size="small" onClick={() => setDetail(r)}>详情</Button> },
+    { title: '操作', fixed: 'right', width: 68, render: (_, r) => <Button type="link" size="small" onClick={() => setDetail(r)}>详情</Button> },
   ];
 
   return <Card
@@ -116,9 +129,9 @@ export default function MyOperations({ me }) {
       dataSource={rows}
       pagination={{ pageSize: 20, showSizeChanger: true }}
       columns={columns}
-      scroll={{ x: isSuperAdmin ? 1180 : 980 }}
+      scroll={{ x: isSuperAdmin ? 960 : 800 }}
     />
-    <Drawer title="操作详情" open={Boolean(detail)} onClose={() => setDetail(null)} width={760}>
+    <Drawer title="操作详情" open={Boolean(detail)} onClose={() => setDetail(null)} width={600}>
       {detail && <Descriptions bordered column={1} items={detailItems(detail)} />}
     </Drawer>
   </Card>;

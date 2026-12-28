@@ -4,12 +4,15 @@ import { api } from './api.js';
 import AppShell from './components/AppShell.jsx';
 import DingtalkModal from './components/DingtalkModal.jsx';
 import { canAccessNav, hasPermission } from './permissions.js';
+import { buildNavHash, parseNavHash } from './utils/navHash.js';
 
 const pages = {
   dashboard: lazy(() => import('./pages/Dashboard.jsx')),
   users: lazy(() => import('./pages/Users.jsx')),
   orders: lazy(() => import('./pages/Orders.jsx')),
   commerce: lazy(() => import('./pages/Commerce.jsx')),
+  cdks: lazy(() => import('./pages/Cdks.jsx')),
+  attendance: lazy(() => import('./pages/Attendance.jsx')),
   activities: lazy(() => import('./pages/Activities.jsx')),
   gala: lazy(() => import('./pages/Gala.jsx')),
   messages: lazy(() => import('./pages/Messages.jsx')),
@@ -47,9 +50,18 @@ class PageErrorBoundary extends Component {
   }
 }
 
+const validPageKeys = new Set(Object.keys(pages));
+
+function readWindowNavHash() {
+  if (typeof window === 'undefined') return { key: 'dashboard', tab: '' };
+  return parseNavHash(window.location.hash, validPageKeys);
+}
+
 export default function AdminApp() {
   const { message, modal } = AntApp.useApp();
-  const [activeKey, setActiveKey] = useState('dashboard');
+  const [initialNav] = useState(() => readWindowNavHash());
+  const [activeKey, setActiveKey] = useState(initialNav.key);
+  const [navOptions, setNavOptions] = useState(initialNav.tab ? { tab: initialNav.tab } : {});
   const [me, setMe] = useState(null);
   const [dingtalk, setDingtalk] = useState({ connected: false, data: null, error: '' });
   const [modalOpen, setModalOpen] = useState(false);
@@ -76,11 +88,39 @@ export default function AdminApp() {
     loadMe().then((currentUser) => loadDingtalk(currentUser)).catch(() => window.location.replace('/admin/login'));
   }, [loadMe, loadDingtalk]);
 
+  const navigate = useCallback((key, options = {}, { replace = false } = {}) => {
+    const nextKey = validPageKeys.has(key) ? key : 'dashboard';
+    const nextTab = String(options?.tab || '').trim();
+    setNavOptions(nextTab ? { tab: nextTab } : {});
+    setActiveKey(nextKey);
+    if (typeof window !== 'undefined') {
+      const nextHash = buildNavHash(nextKey, nextTab, validPageKeys);
+      if (window.location.hash !== nextHash) {
+        if (replace) window.history.replaceState(null, '', nextHash);
+        else window.history.pushState(null, '', nextHash);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const parsed = readWindowNavHash();
+      setActiveKey(parsed.key);
+      setNavOptions(parsed.tab ? { tab: parsed.tab } : {});
+    };
+    window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', onHashChange);
+    return () => {
+      window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('popstate', onHashChange);
+    };
+  }, []);
+
   useEffect(() => {
     if (!me || activeKey === 'myOperations' || canAccessNav(me, activeKey)) return;
-    const fallback = ['dashboard', 'users', 'orders', 'commerce', 'activities', 'gala', 'messages', 'content', 'integrations', 'audit'].find((key) => canAccessNav(me, key));
-    setActiveKey(fallback || 'myOperations');
-  }, [activeKey, me]);
+    const fallback = ['dashboard', 'commerce', 'orders', 'cdks', 'attendance', 'activities', 'gala', 'users', 'content', 'messages', 'integrations', 'audit'].find((key) => canAccessNav(me, key));
+    navigate(fallback || 'myOperations', {}, { replace: true });
+  }, [activeKey, me, navigate]);
 
   const canEditDingtalk = hasPermission(me, 'integrations:edit');
 
@@ -119,15 +159,31 @@ export default function AdminApp() {
   };
 
   const Page = pages[activeKey] || pages.dashboard;
-  const common = { onOpenDingtalk: () => canEditDingtalk && setModalOpen(true), dingtalk, reloadDingtalk: () => loadDingtalk(me), onNavigate: setActiveKey, me };
+  const pageAuthorized = Boolean(me && (activeKey === 'myOperations' || canAccessNav(me, activeKey)));
+  const handleSubTabChange = useCallback((tab) => {
+    navigate(activeKey, { tab });
+  }, [activeKey, navigate]);
+  const common = {
+    onOpenDingtalk: () => canEditDingtalk && setModalOpen(true),
+    dingtalk,
+    reloadDingtalk: () => loadDingtalk(me),
+    onNavigate: navigate,
+    onTabChange: handleSubTabChange,
+    initialTab: navOptions?.tab,
+    me,
+  };
 
   return (
     <>
-      <AppShell activeKey={activeKey} onChange={setActiveKey} user={me} dingtalk={dingtalk} canEditDingtalk={canEditDingtalk} onOpenDingtalk={() => canEditDingtalk && setModalOpen(true)} onLogout={logout}>
+      <AppShell activeKey={activeKey} onChange={(key) => navigate(key)} user={me} dingtalk={dingtalk} canEditDingtalk={canEditDingtalk} onOpenDingtalk={() => canEditDingtalk && setModalOpen(true)} onLogout={logout}>
         <PageErrorBoundary resetKey={activeKey}>
-          <Suspense fallback={<div className="page-loading"><Spin /> 正在加载模块…</div>}>
-            <Page {...common} />
-          </Suspense>
+          {pageAuthorized ? (
+            <Suspense fallback={<div className="page-loading"><Spin /> 正在加载模块…</div>}>
+              <Page {...common} />
+            </Suspense>
+          ) : (
+            <div className="page-loading"><Spin /> 正在加载模块…</div>
+          )}
         </PageErrorBoundary>
       </AppShell>
       <DingtalkModal open={modalOpen} state={dingtalk} loading={savingDingtalk} onCancel={() => setModalOpen(false)} onRefresh={() => loadDingtalk(me)} onSave={saveDingtalk} />

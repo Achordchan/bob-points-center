@@ -4,6 +4,7 @@ import { api, qs } from '../api.js';
 import { amountText, formatTs, localTablePagination, orderAmount } from '../utils.js';
 import RedeemScanner from '../components/RedeemScanner.jsx';
 import { hasPermission } from '../permissions.js';
+import { resolveTabKey } from '../utils/navHash.js';
 
 const CLEAR_HISTORY_CONFIRM = 'CLEAR_REDEEM_HISTORY';
 
@@ -254,7 +255,7 @@ function OrderTable({ type, onOpen, reloadKey, me }) {
   </Space>;
 }
 
-export default function Orders({ me }) {
+export default function Orders({ me, initialTab, onTabChange }) {
   const [detail, setDetail] = useState(null);
   const [redeemVersion, setRedeemVersion] = useState(0);
   const open = async (id) => setDetail((await api(`/admin/orders/${encodeURIComponent(id)}`)).data);
@@ -264,8 +265,17 @@ export default function Orders({ me }) {
     { key: 'pending', label: '未核销', children: <OrderTable type="pending" onOpen={open} reloadKey={redeemVersion} me={me} /> },
     { key: 'history', label: '已核销', children: <OrderTable type="history" onOpen={open} reloadKey={redeemVersion} me={me} /> },
   );
+  const validKeys = items.map((item) => item.key);
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validKeys, items[0]?.key));
+  useEffect(() => {
+    setActiveTab(resolveTabKey(initialTab, validKeys, items[0]?.key));
+  }, [initialTab, validKeys.join(',')]);
+  const changeTab = (next) => {
+    setActiveTab(next);
+    onTabChange?.(next);
+  };
   return <Card>
-    <Tabs defaultActiveKey={items[0]?.key} items={items} />
+    <Tabs activeKey={activeTab} onChange={changeTab} items={items} />
     <Drawer title="订单详情" open={Boolean(detail)} onClose={() => setDetail(null)} width={720}>
       {detail && <Descriptions bordered column={1} items={[
         { key: 'id', label: '兑换单号', children: detail.order?.exchange_id },

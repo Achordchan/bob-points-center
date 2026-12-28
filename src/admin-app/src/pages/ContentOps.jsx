@@ -5,6 +5,7 @@ import DataToolbar from '../components/DataToolbar.jsx';
 const RichTextEditor = lazy(() => import('../components/RichTextEditor.jsx'));
 import { formatTs, toUnix } from '../utils.js';
 import { hasPermission } from '../permissions.js';
+import { resolveTabKey } from '../utils/navHash.js';
 import { sanitizeRichHtml } from '../utils/sanitizeHtml.js';
 
 const feedbackStatusText = { pending: '待处理', processing: '处理中', resolved: '已处理', rejected: '已驳回' };
@@ -204,8 +205,17 @@ function Versions({ canEdit }) {
   return <Card><DataToolbar onRefresh={load} onCreate={canEdit ? () => { form.resetFields(); setEditing({ is_enabled: 1 }); form.setFieldsValue({ is_enabled: true, publish_at: '' }); } : null} createText="新增版本" /><Table rowKey="id" dataSource={rows} columns={[{ title: '版本', dataIndex: 'version_name' }, { title: '说明', dataIndex: 'release_notes' }, { title: '状态', dataIndex: 'is_enabled', render: (v) => Number(v) === 1 ? '启用' : '停用' }, { title: '时间', dataIndex: 'publish_at', render: formatTs }, { title: '操作', render: (_, r) => canEdit ? <Button onClick={() => { form.resetFields(); setEditing(r); form.setFieldsValue({ ...r, publish_at: toDateTimeLocal(r.publish_at), is_enabled: Number(r.is_enabled) === 1 }); }}>编辑</Button> : '-' }]} /><Drawer title={editing?.id ? "编辑版本" : "新增版本"} open={Boolean(editing)} onClose={() => { setEditing(null); form.resetFields(); }} extra={canEdit ? <Button type="primary" onClick={() => form.submit()}>保存</Button> : null}><Form form={form} layout="vertical" onFinish={save}><Form.Item name="version_name" label="版本" rules={[{ required: true }]}><Input /></Form.Item><Form.Item name="release_notes" label="说明"><Input.TextArea rows={6} /></Form.Item><Form.Item name="publish_at" label="发布时间"><Input type="datetime-local" /></Form.Item><Form.Item name="is_enabled" label="启用" valuePropName="checked"><Switch /></Form.Item></Form></Drawer></Card>;
 }
 
-export default function ContentOps({ me }) {
+export default function ContentOps({ me, initialTab, onTabChange }) {
   const canEdit = hasPermission(me, 'content:edit');
   const canDelete = hasPermission(me, 'content:delete');
-  return <Tabs items={[{ key: 'faq', label: 'FAQ', children: <Faq canEdit={canEdit} canDelete={canDelete} /> }, { key: 'ann', label: '公告', children: <Announcements canEdit={canEdit} canDelete={canDelete} /> }, { key: 'feedback', label: '反馈', children: <Feedback canEdit={canEdit} /> }, { key: 'version', label: '版本', children: <Versions canEdit={canEdit} /> }]} />;
+  const validTabs = ['faq', 'ann', 'feedback', 'version'];
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validTabs, 'faq'));
+  useEffect(() => {
+    setActiveTab(resolveTabKey(initialTab, validTabs, 'faq'));
+  }, [initialTab]);
+  const changeTab = (next) => {
+    setActiveTab(next);
+    onTabChange?.(next);
+  };
+  return <Tabs className="page-tabs" activeKey={activeTab} onChange={changeTab} items={[{ key: 'faq', label: 'FAQ', children: <Faq canEdit={canEdit} canDelete={canDelete} /> }, { key: 'ann', label: '公告', children: <Announcements canEdit={canEdit} canDelete={canDelete} /> }, { key: 'feedback', label: '反馈', children: <Feedback canEdit={canEdit} /> }, { key: 'version', label: '版本', children: <Versions canEdit={canEdit} /> }]} />;
 }
