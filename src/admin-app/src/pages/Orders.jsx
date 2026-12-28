@@ -435,27 +435,52 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     setLoadingMore(false);
     const accumulated = [...rowsRef.current];
     const initialCount = accumulated.length;
+    const seenIds = new Set(accumulated.map((row) => String(row?.exchange_id || '')).filter(Boolean));
     let cursor = nextCursor;
     let more = hasMore;
     const seenCursors = new Set();
+    let integrityFailed = false;
     try {
       while (more) {
         if (!cursor) {
+          integrityFailed = true;
           throw new Error('缺少翻页游标，无法加载全部订单');
         }
         if (seenCursors.has(cursor)) {
+          integrityFailed = true;
           throw new Error('翻页游标重复，已停止加载，请刷新后重试');
         }
         seenCursors.add(cursor);
         const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
         if (reqId !== loadReqIdRef.current) return null;
         const pageRows = data.data || [];
-        accumulated.push(...pageRows);
-        cursor = data.nextCursor || '';
-        more = Boolean(data.hasMore);
-        if (more && pageRows.length === 0) {
+        const nextPageCursor = data.nextCursor || '';
+        const nextMore = Boolean(data.hasMore);
+        if (nextMore && pageRows.length === 0) {
+          integrityFailed = true;
           throw new Error('分页响应异常，请刷新后重试');
         }
+        if (nextMore && (!nextPageCursor || seenCursors.has(nextPageCursor))) {
+          integrityFailed = true;
+          throw new Error('翻页游标异常或重复，已停止加载，请刷新后重试');
+        }
+        const uniqueNewRows = [];
+        for (const row of pageRows) {
+          const id = String(row?.exchange_id || '');
+          if (id && seenIds.has(id)) continue;
+          uniqueNewRows.push(row);
+        }
+        if (pageRows.length > 0 && uniqueNewRows.length === 0) {
+          integrityFailed = true;
+          throw new Error('分页返回重复订单，已停止加载，请刷新后重试');
+        }
+        for (const row of uniqueNewRows) {
+          const id = String(row?.exchange_id || '');
+          if (id) seenIds.add(id);
+          accumulated.push(row);
+        }
+        cursor = nextPageCursor;
+        more = nextMore;
       }
       rowsRef.current = accumulated;
       setRows(accumulated);
@@ -465,7 +490,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
       return accumulated;
     } catch (err) {
       if (reqId === loadReqIdRef.current) {
-        if (accumulated.length > initialCount) {
+        if (!integrityFailed && accumulated.length > initialCount && (!more || Boolean(cursor))) {
           rowsRef.current = accumulated;
           setRows(accumulated);
           setNextCursor(cursor);

@@ -455,7 +455,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
         return { ok: true, exchange_id: 'ORD_B', userid: 'u2', balance: 100 };
       }
       if (url.startsWith('/admin/redeem/pending?')) {
-        const isPage2 = url.includes('cursor=c2');
+        const isPage2 = url.includes('cursor=');
         if (!isPage2) {
           if (pendingPage1Mode === 'fail') throw new Error('network down');
           return {
@@ -468,6 +468,17 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
           };
         }
         if (pendingPage2Mode === 'fail') throw new Error('page2 failed');
+        if (pendingPage2Mode === 'duplicate') {
+          pendingPage2Requests += 1;
+          return {
+            data: [
+              { exchange_id: 'ORD_1', product_id: 'P1', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: 'u1' },
+              { exchange_id: 'ORD_2', product_id: 'P2', product_name: '同款礼盒', bob_amount: 20, name: '王五', userid: 'u2' },
+            ],
+            hasMore: true,
+            nextCursor: `fresh_iv_${pendingPage2Requests}`,
+          };
+        }
         pendingPage2Requests += 1;
         if (pendingPage2Deferred) return pendingPage2Deferred.promise;
         return {
@@ -670,6 +681,21 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
       'page2 failure error message',
     );
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'failed pagination must not export partial CSV');
+
+    // 3a-2) 服务端返回不同加密游标但全是重复订单时，必须立即中止并禁止导出 CSV
+    pendingPage2Requests = 0;
+    pendingPage2Mode = 'duplicate';
+    const exportDupBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出' && !n.disabled)[0],
+      'export button before duplicate page test',
+    );
+    await clickNode(exportDupBtn);
+    await waitFor(
+      () => globalThis.__ORDERS_TEST__.messages.some((m) => m.type === 'error' && m.text.includes('重复订单')),
+      'duplicate page error message',
+    );
+    assert.equal(pendingPage2Requests, 1, 'duplicate page must stop immediately on first repeated page');
+    assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'duplicate page must not export CSV');
 
     // 3b) 分页恢复后导出应包含全部 3 单、商品 ID 列以及公式注入转义
     pendingPage2Mode = 'ok';
