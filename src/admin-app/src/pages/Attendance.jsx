@@ -83,29 +83,36 @@ function AttendanceRewardTab({ dingtalk, me }) {
   const [days, setDays] = useState(7);
   const daysRef = useRef(7);
   const [summaryRows, setSummaryRows] = useState([]);
+  const [statusFailed, setStatusFailed] = useState(false);
+  const [deptLoadFailed, setDeptLoadFailed] = useState(false);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reconciling, setReconciling] = useState(false);
+  const loadAllReqIdRef = useRef(0);
   const statusReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
 
-  const loadSettings = async () => {
-    const data = await api('/admin/settings/attendance-reward');
-    form.setFieldsValue(data.data || {});
-    setMode(data.data?.departmentMode || 'all');
-    return data.data || {};
-  };
-
-  const loadDepartments = async (selectedSettings = null) => {
+  const loadDepartments = async (selectedSettings = null, reqId = loadAllReqIdRef.current) => {
     if (!dingtalk?.connected) {
-      setDepartments([]);
+      if (reqId === loadAllReqIdRef.current) {
+        setDepartments([]);
+        setDeptLoadFailed(false);
+      }
       return;
     }
-    const data = await api('/admin/settings/dingtalk/departments');
-    setDepartments(data.data || []);
-    if (selectedSettings) form.setFieldValue('departmentIds', selectedSettings.departmentIds || []);
+    try {
+      const data = await api('/admin/settings/dingtalk/departments');
+      if (reqId !== loadAllReqIdRef.current) return;
+      setDepartments(data.data || []);
+      setDeptLoadFailed(false);
+      if (selectedSettings) form.setFieldValue('departmentIds', selectedSettings.departmentIds || []);
+    } catch (err) {
+      if (reqId !== loadAllReqIdRef.current) return;
+      setDeptLoadFailed(true);
+      message.warning(err?.message ? `部门列表加载失败：${err.message}` : '部门列表加载失败，可点击重试');
+    }
   };
 
   const loadStatus = async (nextDays = daysRef.current) => {
@@ -114,26 +121,42 @@ function AttendanceRewardTab({ dingtalk, me }) {
       const data = await api(`/admin/settings/attendance-reward/status?days=${nextDays}`);
       if (reqId === statusReqIdRef.current) {
         setSummaryRows(data.data || []);
+        setStatusFailed(false);
       }
     } catch (err) {
       if (reqId === statusReqIdRef.current) {
         setSummaryRows([]);
+        setStatusFailed(true);
         message.error(err?.message || '打卡奖励历史加载失败');
       }
     }
   };
 
   const loadAll = async () => {
+    const reqId = ++loadAllReqIdRef.current;
     setLoading(true);
+    let settings = null;
     try {
-      const settings = await loadSettings();
+      const data = await api('/admin/settings/attendance-reward');
+      if (reqId !== loadAllReqIdRef.current) return;
+      settings = data.data || {};
+      form.setFieldsValue(settings);
+      setMode(settings.departmentMode || 'all');
       setLoaded(true);
-      await Promise.all([loadDepartments(settings), loadStatus(daysRef.current)]);
     } catch (err) {
-      setLoaded(false);
-      message.error(err?.message || '打卡奖励配置加载失败');
+      if (reqId === loadAllReqIdRef.current) {
+        setLoaded(false);
+        message.error(err?.message || '打卡奖励配置加载失败');
+        setLoading(false);
+      }
+      return;
+    }
+    try {
+      await Promise.all([loadDepartments(settings, reqId), loadStatus(daysRef.current)]);
     } finally {
-      setLoading(false);
+      if (reqId === loadAllReqIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -170,6 +193,8 @@ function AttendanceRewardTab({ dingtalk, me }) {
         await api('/admin/settings/attendance-reward', { method: 'POST', body: { reset: true } });
         message.success('已恢复默认配置');
         await loadAll();
+      } catch (err) {
+        message.error(err?.message || '恢复默认配置失败');
       } finally {
         setSaving(false);
       }
@@ -214,6 +239,8 @@ function AttendanceRewardTab({ dingtalk, me }) {
         message.success('打卡对账已完成');
         await loadStatus(daysRef.current);
         await openDetail(date);
+      } catch (err) {
+        message.error(err?.message || '打卡对账失败');
       } finally {
         setReconciling(false);
       }
@@ -253,8 +280,11 @@ function AttendanceRewardTab({ dingtalk, me }) {
           {mode === 'selected' && (
             <Col xs={24} md={16} lg={10}>
               {dingtalk?.connected ? (
-                <Form.Item name="departmentIds" label="部门多选">
-                  <Select mode="multiple" disabled={!canEdit} placeholder="选择部门" options={departments.map((d) => ({ value: String(d.dept_id), label: `${'　'.repeat(Number(d.depth || 0))}${d.name}` }))} />
+                <Form.Item
+                  name="departmentIds"
+                  label={deptLoadFailed ? <Space size={8}><span>部门多选</span><Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={() => loadDepartments(null, loadAllReqIdRef.current)}>重试加载部门</Button></Space> : '部门多选'}
+                >
+                  <Select mode="multiple" disabled={!canEdit || deptLoadFailed} placeholder={deptLoadFailed ? '部门列表加载失败，请点击重试' : '选择部门'} options={departments.map((d) => ({ value: String(d.dept_id), label: `${'　'.repeat(Number(d.depth || 0))}${d.name}` }))} />
                 </Form.Item>
               ) : (
                 <Form.Item label="已选部门">
@@ -275,11 +305,11 @@ function AttendanceRewardTab({ dingtalk, me }) {
 
     <Card title="今日摘要" extra={<Button onClick={() => loadStatus(daysRef.current)}>刷新</Button>}>
       <Row gutter={[16, 16]}>
-        <Col xs={12} md={5}><Statistic title="已奖励" value={Number(today?.rewarded_count || 0)} /></Col>
-        <Col xs={12} md={5}><Statistic title="自动补发" value={Number(today?.auto_compensated_count || 0)} /></Col>
-        <Col xs={12} md={5}><Statistic title="已跳过" value={Number(today?.skipped_count || 0)} /></Col>
-        <Col xs={12} md={5}><Statistic title="异常" value={Number(today?.error_count || 0)} /></Col>
-        <Col xs={24} md={4}><Statistic title="总发放" value={Number(today?.total_reward_amount || 0)} suffix="BOB" /></Col>
+        <Col xs={12} md={5}><Statistic title="已奖励" value={statusFailed ? '-' : Number(today?.rewarded_count || 0)} /></Col>
+        <Col xs={12} md={5}><Statistic title="自动补发" value={statusFailed ? '-' : Number(today?.auto_compensated_count || 0)} /></Col>
+        <Col xs={12} md={5}><Statistic title="已跳过" value={statusFailed ? '-' : Number(today?.skipped_count || 0)} /></Col>
+        <Col xs={12} md={5}><Statistic title="异常" value={statusFailed ? '-' : Number(today?.error_count || 0)} /></Col>
+        <Col xs={24} md={4}><Statistic title="总发放" value={statusFailed ? '-' : Number(today?.total_reward_amount || 0)} suffix={statusFailed ? undefined : 'BOB'} /></Col>
       </Row>
     </Card>
 

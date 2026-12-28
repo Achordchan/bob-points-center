@@ -20,6 +20,7 @@ export default function Cdks({ me }) {
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
+  const loadReqIdRef = useRef(0);
   const generatingRef = useRef(false);
   const [generated, setGenerated] = useState(null);
   const [generatedOpen, setGeneratedOpen] = useState(false);
@@ -27,6 +28,7 @@ export default function Cdks({ me }) {
   const canCdk = me?.isSuperAdmin === true;
 
   const load = async () => {
+    const reqId = ++loadReqIdRef.current;
     if (!canCdk) {
       setLoading(false);
       return;
@@ -37,10 +39,13 @@ export default function Cdks({ me }) {
         api('/admin/cdks?limit=500'),
         api('/admin/cdks/products'),
       ]);
+      if (reqId !== loadReqIdRef.current) return;
       setRows(cdks.data || []);
       setProducts(productOptions.data || []);
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -106,9 +111,19 @@ export default function Cdks({ me }) {
     cancelText: '取消',
     okButtonProps: { danger: true },
     onOk: async () => {
-      await api('/admin/cdks/delete', { method: 'POST', body: { ids: [row.id] } });
-      message.success('已删除');
-      load();
+      try {
+        await api('/admin/cdks/delete', { method: 'POST', body: { ids: [row.id] } });
+        setRows((prev) => prev.filter((item) => item.id !== row.id));
+        message.success('已删除');
+      } catch (err) {
+        message.error(err?.message || '删除 CDK 失败');
+        return;
+      }
+      try {
+        await load();
+      } catch {
+        message.warning('CDK 已删除，但列表刷新失败，请稍后手动刷新');
+      }
     },
   });
 
