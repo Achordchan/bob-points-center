@@ -144,7 +144,7 @@ export default function Cdks({ me }) {
           <Form.Item>
             <Space>
               {canCdk && <Button type="primary" htmlType="submit" loading={generating} disabled={generating}>生成并导出</Button>}
-              <Button onClick={load} loading={loading}>刷新</Button>
+              <Button onClick={() => load().catch((e) => message.error(e?.message || 'CDK 列表刷新失败'))} loading={loading}>刷新</Button>
             </Space>
           </Form.Item>
         </Form>
