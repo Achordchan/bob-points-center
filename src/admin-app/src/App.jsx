@@ -4,6 +4,7 @@ import { api } from './api.js';
 import AppShell from './components/AppShell.jsx';
 import DingtalkModal from './components/DingtalkModal.jsx';
 import { canAccessNav, hasPermission } from './permissions.js';
+import { buildNavHash, parseNavHash } from './utils/navHash.js';
 
 const pages = {
   dashboard: lazy(() => import('./pages/Dashboard.jsx')),
@@ -51,24 +52,14 @@ class PageErrorBoundary extends Component {
 
 const validPageKeys = new Set(Object.keys(pages));
 
-function parseNavHash() {
+function readWindowNavHash() {
   if (typeof window === 'undefined') return { key: 'dashboard', tab: '' };
-  const raw = String(window.location.hash || '').replace(/^#\/?/, '').trim();
-  if (!raw) return { key: 'dashboard', tab: '' };
-  const [rawKey, rawTab = ''] = raw.split('/').map((part) => decodeURIComponent(part || '').trim());
-  const key = validPageKeys.has(rawKey) ? rawKey : 'dashboard';
-  return { key, tab: rawTab };
-}
-
-function buildNavHash(key, tab = '') {
-  const safeKey = validPageKeys.has(key) ? key : 'dashboard';
-  const safeTab = String(tab || '').trim();
-  return safeTab ? `#${encodeURIComponent(safeKey)}/${encodeURIComponent(safeTab)}` : `#${encodeURIComponent(safeKey)}`;
+  return parseNavHash(window.location.hash, validPageKeys);
 }
 
 export default function AdminApp() {
   const { message, modal } = AntApp.useApp();
-  const [initialNav] = useState(() => parseNavHash());
+  const [initialNav] = useState(() => readWindowNavHash());
   const [activeKey, setActiveKey] = useState(initialNav.key);
   const [navOptions, setNavOptions] = useState(initialNav.tab ? { tab: initialNav.tab } : {});
   const [me, setMe] = useState(null);
@@ -103,7 +94,7 @@ export default function AdminApp() {
     setNavOptions(nextTab ? { tab: nextTab } : {});
     setActiveKey(nextKey);
     if (typeof window !== 'undefined') {
-      const nextHash = buildNavHash(nextKey, nextTab);
+      const nextHash = buildNavHash(nextKey, nextTab, validPageKeys);
       if (window.location.hash !== nextHash) {
         if (replace) window.history.replaceState(null, '', nextHash);
         else window.history.pushState(null, '', nextHash);
@@ -113,7 +104,7 @@ export default function AdminApp() {
 
   useEffect(() => {
     const onHashChange = () => {
-      const parsed = parseNavHash();
+      const parsed = readWindowNavHash();
       setActiveKey(parsed.key);
       setNavOptions(parsed.tab ? { tab: parsed.tab } : {});
     };
@@ -168,8 +159,9 @@ export default function AdminApp() {
   };
 
   const Page = pages[activeKey] || pages.dashboard;
+  const pageAuthorized = Boolean(me && (activeKey === 'myOperations' || canAccessNav(me, activeKey)));
   const handleSubTabChange = useCallback((tab) => {
-    navigate(activeKey, { tab }, { replace: true });
+    navigate(activeKey, { tab });
   }, [activeKey, navigate]);
   const common = {
     onOpenDingtalk: () => canEditDingtalk && setModalOpen(true),
@@ -185,9 +177,13 @@ export default function AdminApp() {
     <>
       <AppShell activeKey={activeKey} onChange={(key) => navigate(key)} user={me} dingtalk={dingtalk} canEditDingtalk={canEditDingtalk} onOpenDingtalk={() => canEditDingtalk && setModalOpen(true)} onLogout={logout}>
         <PageErrorBoundary resetKey={activeKey}>
-          <Suspense fallback={<div className="page-loading"><Spin /> 正在加载模块…</div>}>
-            <Page {...common} />
-          </Suspense>
+          {pageAuthorized ? (
+            <Suspense fallback={<div className="page-loading"><Spin /> 正在加载模块…</div>}>
+              <Page {...common} />
+            </Suspense>
+          ) : (
+            <div className="page-loading"><Spin /> 正在加载模块…</div>
+          )}
         </PageErrorBoundary>
       </AppShell>
       <DingtalkModal open={modalOpen} state={dingtalk} loading={savingDingtalk} onCancel={() => setModalOpen(false)} onRefresh={() => loadDingtalk(me)} onSave={saveDingtalk} />

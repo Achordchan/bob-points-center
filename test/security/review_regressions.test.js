@@ -513,8 +513,10 @@ test('公益助力记录未筛选项目时也返回全量汇总数据', async ()
   assert.equal(result.rows.length, 1);
 });
 
-test('后台信息架构分组、CDK 导航超管隔离与考勤/备份页面接线一致', async () => {
+test('后台信息架构分组、CDK 导航超管隔离、Hash 路由与回退行为一致', async () => {
   const { canAccessNav, navPermissionMap } = await import('../../src/admin-app/src/permissions.js');
+  const { buildNavHash, parseNavHash, resolveTabKey } = await import('../../src/admin-app/src/utils/navHash.js');
+  const appSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/App.jsx', import.meta.url)), 'utf8');
   const appShellSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/components/AppShell.jsx', import.meta.url)), 'utf8');
   const attendanceSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Attendance.jsx', import.meta.url)), 'utf8');
   const integrationsSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Integrations.jsx', import.meta.url)), 'utf8');
@@ -529,5 +531,24 @@ test('后台信息架构分组、CDK 导航超管隔离与考勤/备份页面接
   assert.match(attendanceSource, /\/admin\/settings\/late-offset\/records/);
   assert.match(integrationsSource, /attendance_late_offsets/);
   assert.match(integrationsSource, /confirm_clear_late_offsets/);
+  assert.match(integrationsSource, /showExternalFallback/);
   assert.match(dashboardSource, /const showCdkMetric = me\?\.isSuperAdmin === true;/);
+
+  // Hash 路由行为测试：合法深链、畸形编码容错、回退默认 Tab 与历史栈推入
+  const validKeys = new Set(['dashboard', 'orders', 'content', 'attendance', 'audit', 'integrations', 'cdks', 'users']);
+  assert.deepEqual(parseNavHash('#orders/pending', validKeys), { key: 'orders', tab: 'pending' });
+  assert.deepEqual(parseNavHash('#audit/roles', validKeys), { key: 'audit', tab: 'roles' });
+  assert.deepEqual(parseNavHash('#orders/%', validKeys), { key: 'dashboard', tab: '' });
+  assert.deepEqual(parseNavHash('#content/%E0%A4', validKeys), { key: 'dashboard', tab: '' });
+  assert.deepEqual(parseNavHash('#unknown/tab', validKeys), { key: 'dashboard', tab: '' });
+  assert.equal(buildNavHash('orders', 'pending', validKeys), '#orders/pending');
+  assert.equal(buildNavHash('content', '', validKeys), '#content');
+  assert.equal(resolveTabKey('feedback', ['faq', 'ann', 'feedback', 'version'], 'faq'), 'feedback');
+  assert.equal(resolveTabKey('', ['faq', 'ann', 'feedback', 'version'], 'faq'), 'faq');
+  assert.equal(resolveTabKey('invalid', ['reward', 'lateOffset'], 'reward'), 'reward');
+
+  // 权限未解析前不提前挂载页面；子 Tab 切换使用 pushState 保留浏览器前进/后退历史
+  assert.match(appSource, /const pageAuthorized = Boolean\(me && \(activeKey === 'myOperations' \|\| canAccessNav\(me, activeKey\)\)\);/);
+  assert.match(appSource, /\{pageAuthorized \? \(/);
+  assert.match(appSource, /const handleSubTabChange = useCallback\(\(tab\) => \{\s*navigate\(activeKey, \{ tab \}\);/);
 });

@@ -52,23 +52,28 @@ function formatCpu(info) {
   return model || '-';
 }
 
-export default function Dashboard({ dingtalk, onOpenDingtalk, onNavigate, me }) {
+export default function Dashboard({ dingtalk, reloadDingtalk, onOpenDingtalk, onNavigate, me }) {
   const [summary, setSummary] = useState(null);
   const [systemInfo, setSystemInfo] = useState(null);
   const [loadError, setLoadError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const load = async () => {
+  const load = async ({ refreshDingtalk = false } = {}) => {
     setLoading(true);
     setLoadError('');
     try {
-      const [summaryData, infoData] = await Promise.all([
+      const tasks = [
         api('/admin/dashboard/summary'),
         api('/admin/system/info').catch(() => ({ data: null })),
-      ]);
+      ];
+      if (refreshDingtalk && typeof reloadDingtalk === 'function') {
+        tasks.push(Promise.resolve(reloadDingtalk()).catch(() => null));
+      }
+      const [summaryData, infoData] = await Promise.all(tasks);
       setSummary(summaryData.data || {});
       setSystemInfo(infoData.data || null);
     } catch (err) {
+      setSummary(null);
       setLoadError(err?.message || '概览数据加载失败');
     } finally {
       setLoading(false);
@@ -81,7 +86,7 @@ export default function Dashboard({ dingtalk, onOpenDingtalk, onNavigate, me }) 
   const canEditDingtalk = hasPermission(me, 'integrations:edit');
   const showCdkMetric = me?.isSuperAdmin === true;
 
-  const mallOpen = summary ? summary.mallOpen === true : null;
+  const mallOpen = typeof summary?.mallOpen === 'boolean' ? summary.mallOpen : null;
   const pendingOrders = metricValue(summary?.pendingOrders);
   const pendingFeedback = metricValue(summary?.pendingFeedback);
   const pendingLateOffsets = metricValue(summary?.pendingLateOffsets);
@@ -178,7 +183,7 @@ export default function Dashboard({ dingtalk, onOpenDingtalk, onNavigate, me }) 
             </Tag>
           )}
         </Space>
-        <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>刷新</Button>
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => load({ refreshDingtalk: true })}>刷新</Button>
       </div>
       {loadError && <Alert type="error" showIcon message={`概览数据加载失败：${loadError}`} />}
 

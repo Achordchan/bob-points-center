@@ -5,6 +5,7 @@ import DataToolbar from '../components/DataToolbar.jsx';
 import ExternalLoginControl from '../components/ExternalLoginControl.jsx';
 import { amountText, formatTs, orderAmount } from '../utils.js';
 import { hasPermission } from '../permissions.js';
+import { resolveTabKey } from '../utils/navHash.js';
 
 
 function yesNo(value) {
@@ -87,7 +88,7 @@ function dingtalkItems(profile) {
   ];
 }
 
-function UsersTable({ me }) {
+function UsersTable({ me, reloadKey = 0 }) {
   const { message, modal } = App.useApp();
   const [rows, setRows] = useState([]);
   const [total, setTotal] = useState(0);
@@ -156,6 +157,13 @@ function UsersTable({ me }) {
     }, 250);
     return () => window.clearTimeout(timer);
   }, [keyword, source, status]);
+
+  useEffect(() => {
+    if (reloadKey <= 0) return;
+    setSelected([]);
+    setSelectedUsers({});
+    load(1, keyword).catch((e) => message.error(e.message));
+  }, [reloadKey]);
 
   useEffect(() => {
     if (!canAssignRole) return;
@@ -762,14 +770,36 @@ function UsersTable({ me }) {
   );
 }
 
-export default function Users({ me }) {
+export default function Users({ me, initialTab, onTabChange }) {
   const canViewExternal = hasPermission(me, 'integrations:view');
   const canEditExternal = hasPermission(me, 'integrations:edit');
+  const [reloadKey, setReloadKey] = useState(0);
+  const validTabs = canViewExternal ? ['accounts', 'external'] : ['accounts'];
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validTabs, 'accounts'));
+
+  useEffect(() => {
+    setActiveTab(resolveTabKey(initialTab, validTabs, 'accounts'));
+  }, [canViewExternal, initialTab]);
+
   if (!canViewExternal) {
-    return <UsersTable me={me} />;
+    return <UsersTable me={me} reloadKey={reloadKey} />;
   }
-  return <Tabs className="page-tabs" items={[
-    { key: 'accounts', label: '账户列表', children: <UsersTable me={me} /> },
-    { key: 'external', label: '对外活动注册', children: <ExternalLoginControl canEdit={canEditExternal} isSuperAdmin={me?.isSuperAdmin === true} /> },
+  const changeTab = (next) => {
+    setActiveTab(next);
+    onTabChange?.(next);
+  };
+  return <Tabs className="page-tabs" activeKey={activeTab} onChange={changeTab} items={[
+    { key: 'accounts', label: '账户列表', children: <UsersTable me={me} reloadKey={reloadKey} /> },
+    {
+      key: 'external',
+      label: '对外活动注册',
+      children: (
+        <ExternalLoginControl
+          canEdit={canEditExternal}
+          isSuperAdmin={me?.isSuperAdmin === true}
+          onPurged={() => setReloadKey((v) => v + 1)}
+        />
+      ),
+    },
   ]} />;
 }

@@ -3,7 +3,7 @@ import { App, Button, Card, Descriptions, Form, Input, Space, Switch, Table, Tag
 import { api } from '../api.js';
 import { formatTs } from '../utils.js';
 
-export default function ExternalLoginControl({ canEdit, isSuperAdmin }) {
+export default function ExternalLoginControl({ canEdit, isSuperAdmin, onPurged }) {
   const { message, modal } = App.useApp();
   const [form] = Form.useForm();
   const [row, setRow] = useState({ enabled: false, batch_id: '', message: '' });
@@ -87,6 +87,7 @@ export default function ExternalLoginControl({ canEdit, isSuperAdmin }) {
           });
           message.success(`已清理 ${data.deleted || 0} 个外部账号`);
           await load();
+          onPurged?.();
         } catch (err) {
           message.error(err.message || '清理失败');
         } finally {

@@ -4,6 +4,7 @@ import { api, qs } from '../api.js';
 import { amountText, formatTs, localTablePagination, orderAmount } from '../utils.js';
 import RedeemScanner from '../components/RedeemScanner.jsx';
 import { hasPermission } from '../permissions.js';
+import { resolveTabKey } from '../utils/navHash.js';
 
 const CLEAR_HISTORY_CONFIRM = 'CLEAR_REDEEM_HISTORY';
 
@@ -265,10 +266,10 @@ export default function Orders({ me, initialTab, onTabChange }) {
     { key: 'history', label: '已核销', children: <OrderTable type="history" onOpen={open} reloadKey={redeemVersion} me={me} /> },
   );
   const validKeys = items.map((item) => item.key);
-  const [activeTab, setActiveTab] = useState(validKeys.includes(initialTab) ? initialTab : items[0]?.key);
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validKeys, items[0]?.key));
   useEffect(() => {
-    if (validKeys.includes(initialTab)) setActiveTab(initialTab);
-  }, [initialTab]);
+    setActiveTab(resolveTabKey(initialTab, validKeys, items[0]?.key));
+  }, [initialTab, validKeys.join(',')]);
   const changeTab = (next) => {
     setActiveTab(next);
     onTabChange?.(next);

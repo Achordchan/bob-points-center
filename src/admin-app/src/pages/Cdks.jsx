@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Card, Form, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography } from 'antd';
 import { api } from '../api.js';
 import { amountText, downloadText, formatTs, localTablePagination } from '../utils.js';
@@ -19,6 +19,8 @@ export default function Cdks({ me }) {
   const [rows, setRows] = useState([]);
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const generatingRef = useRef(false);
   const [generated, setGenerated] = useState(null);
   const [generatedOpen, setGeneratedOpen] = useState(false);
   const [form] = Form.useForm();
@@ -32,7 +34,7 @@ export default function Cdks({ me }) {
     setLoading(true);
     try {
       const [cdks, productOptions] = await Promise.all([
-        api('/admin/cdks?limit=200'),
+        api('/admin/cdks?limit=500'),
         api('/admin/cdks/products'),
       ]);
       setRows(cdks.data || []);
@@ -49,14 +51,24 @@ export default function Cdks({ me }) {
   }
 
   const generate = async (values) => {
-    const data = await api('/admin/cdks/generate', { method: 'POST', body: values });
-    const codes = Array.isArray(data.codes) ? data.codes : [];
-    const batchId = data.batch_id || Date.now();
-    setGenerated({ batchId, codes, createdAt: Date.now() });
-    setGeneratedOpen(true);
-    message.success(`已生成 ${codes.length} 个 CDK`);
-    if (codes.length) downloadText(`cdk-${batchId}.txt`, codes.join('\n'));
-    load();
+    if (generatingRef.current) return;
+    generatingRef.current = true;
+    setGenerating(true);
+    try {
+      const data = await api('/admin/cdks/generate', { method: 'POST', body: values });
+      const codes = Array.isArray(data.codes) ? data.codes : [];
+      const batchId = data.batch_id || Date.now();
+      setGenerated({ batchId, codes, createdAt: Date.now() });
+      setGeneratedOpen(true);
+      message.success(`已生成 ${codes.length} 个 CDK`);
+      if (codes.length) downloadText(`cdk-${batchId}.txt`, codes.join('\n'));
+      await load();
+    } catch (err) {
+      message.error(err.message || '生成 CDK 失败');
+    } finally {
+      generatingRef.current = false;
+      setGenerating(false);
+    }
   };
 
   const copyGenerated = async () => {
@@ -103,8 +115,8 @@ export default function Cdks({ me }) {
           </Form.Item>
           <Form.Item>
             <Space>
-              {canCdk && <Button type="primary" htmlType="submit">生成并导出</Button>}
-              <Button onClick={load}>刷新</Button>
+              {canCdk && <Button type="primary" htmlType="submit" loading={generating} disabled={generating}>生成并导出</Button>}
+              <Button onClick={load} loading={loading}>刷新</Button>
             </Space>
           </Form.Item>
         </Form>

@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Card, Col, Descriptions, Drawer, Form, Input, InputNumber, Row, Select, Space, Statistic, Switch, Table, Tabs, Tag, Typography } from 'antd';
 import { api, qs } from '../api.js';
 import { amountText, formatTs, localTablePagination } from '../utils.js';
 import { hasPermission } from '../permissions.js';
+import { resolveTabKey } from '../utils/navHash.js';
 
 const attendanceStatusText = {
   rewarded: '已奖励',
@@ -85,6 +86,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reconciling, setReconciling] = useState(false);
+  const statusReqIdRef = useRef(0);
 
   const loadSettings = async () => {
     const data = await api('/admin/settings/attendance-reward');
@@ -104,8 +106,11 @@ function AttendanceRewardTab({ dingtalk, me }) {
   };
 
   const loadStatus = async (nextDays = days) => {
+    const reqId = ++statusReqIdRef.current;
     const data = await api(`/admin/settings/attendance-reward/status?days=${nextDays}`);
-    setSummaryRows(data.data || []);
+    if (reqId === statusReqIdRef.current) {
+      setSummaryRows(data.data || []);
+    }
   };
 
   const loadAll = async () => {
@@ -186,7 +191,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
   });
 
   const watchedDeptIds = Form.useWatch('departmentIds', form);
-  const today = summaryRows.find((row) => row.work_date === todayDate()) || summaryRows[0] || null;
+  const today = summaryRows.find((row) => row.work_date === todayDate()) || null;
   const detailRows = detail?.rows || [];
 
   return <Space direction="vertical" style={{ width: '100%' }} size={12}>
@@ -293,6 +298,7 @@ function LateOffsetTab({ me, onNavigate }) {
   const [records, setRecords] = useState([]);
   const [summary, setSummary] = useState({ pending: 0, succeeded: 0, failed: 0 });
   const [recordsLoading, setRecordsLoading] = useState(false);
+  const recordsReqIdRef = useRef(0);
 
   const loadSettings = async () => {
     setLoading(true);
@@ -305,15 +311,22 @@ function LateOffsetTab({ me, onNavigate }) {
   };
 
   const loadRecords = async (nextStatus = statusFilter) => {
+    const reqId = ++recordsReqIdRef.current;
     setRecordsLoading(true);
     try {
       const data = await api(`/admin/settings/late-offset/records?${qs({ status: nextStatus, limit: 100 })}`);
-      setRecords(data.data || []);
-      setSummary(data.summary || { pending: 0, succeeded: 0, failed: 0 });
+      if (reqId === recordsReqIdRef.current) {
+        setRecords(data.data || []);
+        setSummary(data.summary || { pending: 0, succeeded: 0, failed: 0 });
+      }
     } catch (err) {
-      message.error(err.message || '抵扣记录加载失败');
+      if (reqId === recordsReqIdRef.current) {
+        message.error(err.message || '抵扣记录加载失败');
+      }
     } finally {
-      setRecordsLoading(false);
+      if (reqId === recordsReqIdRef.current) {
+        setRecordsLoading(false);
+      }
     }
   };
 
@@ -328,6 +341,8 @@ function LateOffsetTab({ me, onNavigate }) {
       const result = await api('/admin/settings/late-offset', { method: 'POST', body: values });
       form.setFieldsValue(result.data || values);
       message.success('抵扣窗口已保存');
+    } catch (err) {
+      message.error(err.message || '抵扣窗口保存失败');
     } finally {
       setSaving(false);
     }
@@ -415,12 +430,11 @@ function LateOffsetTab({ me, onNavigate }) {
 }
 
 export default function Attendance({ dingtalk, me, onNavigate, onTabChange, initialTab }) {
-  const [activeTab, setActiveTab] = useState(initialTab === 'lateOffset' ? 'lateOffset' : 'reward');
+  const validTabs = ['reward', 'lateOffset'];
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validTabs, 'reward'));
 
   useEffect(() => {
-    if (initialTab === 'lateOffset' || initialTab === 'reward') {
-      setActiveTab(initialTab);
-    }
+    setActiveTab(resolveTabKey(initialTab, validTabs, 'reward'));
   }, [initialTab]);
 
   const changeTab = (next) => {

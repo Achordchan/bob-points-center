@@ -3,6 +3,7 @@ import { Alert, App, Button, Card, Checkbox, Drawer, Form, Input, InputNumber, M
 import { api, qs } from '../api.js';
 import { formatTs } from '../utils.js';
 import MyOperations from './MyOperations.jsx';
+import { resolveTabKey } from '../utils/navHash.js';
 
 function statusTag(code) {
   if (code === null || code === undefined || code === '' || Number(code) === 0) return <Tag>已记录</Tag>;
@@ -193,10 +194,10 @@ export default function AuditSecurity({ me, onTabChange, initialTab }) {
   ];
   if (me?.isSuperAdmin) items.push({ key: 'roles', label: '角色与权限', children: <RoleManagement /> }, { key: 'danger', label: '危险区', children: <DangerZone /> });
   const validKeys = items.map((item) => item.key);
-  const [activeTab, setActiveTab] = useState(validKeys.includes(initialTab) ? initialTab : 'logs');
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validKeys, 'logs'));
   useEffect(() => {
-    if (validKeys.includes(initialTab)) setActiveTab(initialTab);
-  }, [initialTab]);
+    setActiveTab(resolveTabKey(initialTab, validKeys, 'logs'));
+  }, [initialTab, me?.isSuperAdmin]);
   const changeTab = (next) => {
     setActiveTab(next);
     onTabChange?.(next);

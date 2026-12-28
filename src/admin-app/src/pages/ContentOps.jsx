@@ -5,6 +5,7 @@ import DataToolbar from '../components/DataToolbar.jsx';
 const RichTextEditor = lazy(() => import('../components/RichTextEditor.jsx'));
 import { formatTs, toUnix } from '../utils.js';
 import { hasPermission } from '../permissions.js';
+import { resolveTabKey } from '../utils/navHash.js';
 import { sanitizeRichHtml } from '../utils/sanitizeHtml.js';
 
 const feedbackStatusText = { pending: '待处理', processing: '处理中', resolved: '已处理', rejected: '已驳回' };
@@ -208,9 +209,9 @@ export default function ContentOps({ me, initialTab, onTabChange }) {
   const canEdit = hasPermission(me, 'content:edit');
   const canDelete = hasPermission(me, 'content:delete');
   const validTabs = ['faq', 'ann', 'feedback', 'version'];
-  const [activeTab, setActiveTab] = useState(validTabs.includes(initialTab) ? initialTab : 'faq');
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validTabs, 'faq'));
   useEffect(() => {
-    if (validTabs.includes(initialTab)) setActiveTab(initialTab);
+    setActiveTab(resolveTabKey(initialTab, validTabs, 'faq'));
   }, [initialTab]);
   const changeTab = (next) => {
     setActiveTab(next);

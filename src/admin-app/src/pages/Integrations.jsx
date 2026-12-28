@@ -3,6 +3,8 @@ import { App, Alert, Button, Card, Col, Descriptions, Form, Input, InputNumber, 
 import { api } from '../api.js';
 import { formatTs } from '../utils.js';
 import { hasPermission } from '../permissions.js';
+import { resolveTabKey } from '../utils/navHash.js';
+import ExternalLoginControl from '../components/ExternalLoginControl.jsx';
 import ResourceManager from '../components/ResourceManager.jsx';
 
 function Tokens({ canEdit }) {
@@ -506,20 +508,24 @@ export default function Integrations({ me, onTabChange, initialTab }) {
   const canEdit = hasPermission(me, 'integrations:edit');
   const canExport = hasPermission(me, 'integrations:export');
   const canImport = me?.isSuperAdmin === true;
-  const validTabs = ['settings', 'backup', 'token', 'images', 'resources'];
-  const [activeTab, setActiveTab] = useState(validTabs.includes(initialTab) ? initialTab : 'settings');
-  useEffect(() => {
-    if (validTabs.includes(initialTab)) setActiveTab(initialTab);
-  }, [initialTab]);
-  const changeTab = (next) => {
-    setActiveTab(next);
-    onTabChange?.(next);
-  };
-  return <Tabs className="page-tabs" activeKey={activeTab} onChange={changeTab} items={[
+  // 拥有 integrations:view 但无 users:view 的自定义角色无法进入用户页，在系统与资源保留对外活动注册入口。
+  const showExternalFallback = !hasPermission(me, 'users:view');
+  const items = [
     { key: 'settings', label: '站点访问', children: <SiteVisibilityControl canEdit={canEdit} /> },
+    ...(showExternalFallback ? [{ key: 'external', label: '对外活动注册', children: <ExternalLoginControl canEdit={canEdit} isSuperAdmin={canImport} /> }] : []),
     { key: 'backup', label: '数据备份', children: <Backup canExport={canExport} canImport={canImport} /> },
     { key: 'token', label: 'BOB Token', children: <Tokens canEdit={canEdit} /> },
     { key: 'images', label: '图片优化', children: <ImageOptimization canEdit={canEdit} /> },
     { key: 'resources', label: '资源审计', children: <ResourceManager canEdit={canEdit} /> },
-  ]} />;
+  ];
+  const validTabs = items.map((item) => item.key);
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validTabs, 'settings'));
+  useEffect(() => {
+    setActiveTab(resolveTabKey(initialTab, validTabs, 'settings'));
+  }, [initialTab, showExternalFallback]);
+  const changeTab = (next) => {
+    setActiveTab(next);
+    onTabChange?.(next);
+  };
+  return <Tabs className="page-tabs" activeKey={activeTab} onChange={changeTab} items={items} />;
 }
