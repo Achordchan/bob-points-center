@@ -19,6 +19,14 @@ function normalizeEncoded(raw) {
   }
 }
 
+function isPermissionDeniedOrTimeout(error) {
+  const lower = String(error?.name || error?.message || error || '').trim().toLowerCase();
+  return lower.includes('notallowederror')
+    || lower.includes('permission denied')
+    || lower.includes('permission dismissed')
+    || lower.includes('授权超时');
+}
+
 function formatBrowserPermissionError(error, actionText) {
   const raw = String(error?.name || error?.message || error || '').trim();
   const lower = raw.toLowerCase();
@@ -188,6 +196,7 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
   const scanningRef = useRef(false);
   const busyFrameRef = useRef(false);
   const opGenRef = useRef(0);
+  const activeCameraGenRef = useRef(0);
   const activeRef = useRef(active);
   const disabledRef = useRef(disabled);
   const mountedRef = useRef(true);
@@ -257,7 +266,16 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
           applyDetected(value);
           return;
         }
-      } catch {
+      } catch (err) {
+        if (!scanningRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
+          return;
+        }
+        const msg = String(err?.message || '');
+        if (msg.includes('不支持二维码识别') || msg.includes('无法读取二维码')) {
+          stopCamera();
+          message.warning(msg);
+          return;
+        }
         // 连续扫码中，当前帧没有二维码时继续下一帧。
       } finally {
         if (gen === opGenRef.current) {
@@ -268,13 +286,41 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
     if (scanningRef.current && gen === opGenRef.current && activeRef.current && !disabledRef.current) {
       rafRef.current = window.requestAnimationFrame(() => { scanFrame(gen); });
     }
-  }, [applyDetected, stopCamera]);
+  }, [applyDetected, message, stopCamera]);
+
+  useEffect(() => {
+    if (!scanning) return undefined;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    const gen = activeCameraGenRef.current;
+    if (!video || !stream || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
+      stopCamera();
+      return undefined;
+    }
+    video.srcObject = stream;
+    Promise.resolve(video.play())
+      .then(() => {
+        if (!mountedRef.current || !scanningRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
+          return;
+        }
+        setDetecting(false);
+        rafRef.current = window.requestAnimationFrame(() => { scanFrame(gen); });
+      })
+      .catch((err) => {
+        if (gen === opGenRef.current) {
+          stopCamera();
+          message.warning(formatBrowserPermissionError(err, '摄像头'));
+        }
+      });
+    return undefined;
+  }, [message, scanFrame, scanning, stopCamera]);
 
   const startCameraScan = async () => {
     if (detecting || disabledRef.current || !activeRef.current) return;
     stopCamera();
     if (encoded.trim()) onEncodedChange('');
     const gen = ++opGenRef.current;
+    let startedCamera = false;
     setDetecting(true);
     try {
       const ddResult = await tryDingtalkScan();
@@ -293,35 +339,27 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
           video: { facingMode: { ideal: 'environment' } },
           audio: false,
         });
-      } catch {
+      } catch (firstErr) {
+        if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return;
+        if (isPermissionDeniedOrTimeout(firstErr)) throw firstErr;
         stream = await getCameraStreamWithTimeout({ video: true, audio: false });
       }
       if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
         stream?.getTracks().forEach((track) => track.stop());
         return;
       }
+      activeCameraGenRef.current = gen;
       streamRef.current = stream;
       scanningRef.current = true;
+      startedCamera = true;
       setScanning(true);
-      await new Promise((resolve) => window.requestAnimationFrame(resolve));
-      if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
-        stopCamera(false);
-        return;
-      }
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-      if (scanningRef.current && gen === opGenRef.current && activeRef.current && !disabledRef.current) {
-        rafRef.current = window.requestAnimationFrame(() => { scanFrame(gen); });
-      }
     } catch (err) {
       if (gen === opGenRef.current) {
         stopCamera();
         message.warning(formatBrowserPermissionError(err, '摄像头'));
       }
     } finally {
-      if (mountedRef.current && gen === opGenRef.current) {
+      if (!startedCamera && mountedRef.current && gen === opGenRef.current) {
         setDetecting(false);
       }
     }
@@ -330,6 +368,7 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
   const handleFile = useCallback(async (file) => {
     if (disabledRef.current || !activeRef.current) return false;
     stopCamera();
+    onEncodedChange('');
     const gen = ++opGenRef.current;
     setDetecting(true);
     try {
@@ -344,7 +383,7 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
       if (mountedRef.current && gen === opGenRef.current) setDetecting(false);
     }
     return false;
-  }, [applyDetected, message, stopCamera]);
+  }, [applyDetected, message, onEncodedChange, stopCamera]);
 
   const readClipboard = async () => {
     if (detecting || disabledRef.current || !activeRef.current) return;
@@ -353,6 +392,7 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
       return;
     }
     stopCamera();
+    onEncodedChange('');
     const gen = ++opGenRef.current;
     setDetecting(true);
     try {

@@ -368,6 +368,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadingAll, setLoadingAll] = useState(false);
+  const [stale, setStale] = useState(false);
   const [nextCursor, setNextCursor] = useState('');
   const [hasMore, setHasMore] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
@@ -377,7 +378,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   const rowsRef = useRef([]);
 
   const load = async ({ append = false, cursor = '' } = {}) => {
-    if (append && (loading || loadingMore || loadingAll)) return;
+    if (append && (loading || loadingMore || loadingAll || stale)) return;
     const reqId = ++loadReqIdRef.current;
     if (append) {
       setLoadingMore(true);
@@ -393,11 +394,16 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
       const merged = append ? [...rowsRef.current, ...nextRows] : nextRows;
       rowsRef.current = merged;
       setRows(merged);
+      setStale(false);
       if (type === 'pending') onCountChange?.(merged.length, Boolean(data.hasMore));
       setNextCursor(data.nextCursor || '');
       setHasMore(Boolean(data.hasMore));
     } catch (err) {
       if (reqId === loadReqIdRef.current) {
+        if (!append) {
+          setStale(true);
+          if (type === 'pending') onCountChange?.(null, false);
+        }
         message.error(err?.message || '订单列表加载失败');
       }
     } finally {
@@ -511,6 +517,12 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     return Array.from(set).map((label) => ({ value: label, label }));
   }, [rows, type]);
 
+  useEffect(() => {
+    if (verifierFilter && !verifierOptions.some((item) => item.value === verifierFilter)) {
+      setVerifierFilter('');
+    }
+  }, [verifierFilter, verifierOptions]);
+
   const filterList = (list) => {
     const q = String(keyword || '').trim().toLowerCase();
     return list.filter((row) => {
@@ -528,6 +540,10 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   );
 
   const exportPendingCsv = async () => {
+    if (stale) {
+      message.warning('当前待领数据已过期，请先刷新列表后再导出');
+      return;
+    }
     let sourceRows = rows;
     if (hasMore) {
       const loadedAll = await loadAllRemaining();
@@ -583,6 +599,14 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size={12}>
+      {stale && (
+        <Alert
+          type="warning"
+          showIcon
+          message={type === 'pending' ? '待领列表刷新失败，当前展示数据可能已过期，请点击刷新后再核对或导出' : '已核销列表刷新失败，当前展示数据可能已过期，请点击刷新'}
+          action={<Button size="small" loading={loading} onClick={() => load()}>重新加载</Button>}
+        />
+      )}
       {type === 'pending' && prepSummary.length > 0 && (
         <div className="pending-prep-bar">
           <div className="pending-prep-head">
@@ -591,7 +615,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
                 {hasMore ? `待领备货汇总（仅已加载 ${rows.length} 单）` : '待领备货汇总'}
               </span>
               {hasMore && (
-                <Button type="link" size="small" loading={loadingAll} disabled={loading || loadingMore} onClick={loadAllRemaining} style={{ paddingInline: 0 }}>
+                <Button type="link" size="small" loading={loadingAll} disabled={stale || loading || loadingMore} onClick={loadAllRemaining} style={{ paddingInline: 0 }}>
                   加载全部待领
                 </Button>
               )}
@@ -657,7 +681,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             </Space>
             <Space wrap>
               {type === 'pending' && (
-                <Button icon={<DownloadOutlined />} loading={loadingAll} disabled={loading || loadingMore || (!filteredRows.length && !hasMore)} onClick={exportPendingCsv}>
+                <Button icon={<DownloadOutlined />} loading={loadingAll} disabled={stale || loading || loadingMore || (!filteredRows.length && !hasMore)} onClick={exportPendingCsv}>
                   {hasMore ? '加载全部并导出' : '导出备货清单'}
                 </Button>
               )}
@@ -675,7 +699,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             scroll={{ x: type === 'history' ? 960 : 760 }}
             columns={columns}
           />
-          {hasMore && <Button block loading={loadingMore} disabled={loading || loadingAll} onClick={() => load({ append: true, cursor: nextCursor })}>加载更多</Button>}
+          {hasMore && <Button block loading={loadingMore} disabled={stale || loading || loadingAll} onClick={() => load({ append: true, cursor: nextCursor })}>加载更多</Button>}
         </Space>
         <Modal
           title="清空已核销历史"
@@ -738,7 +762,7 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
 
   const handlePendingCountChange = (count, hasMore) => {
     pendingTableOwnedRef.current = true;
-    setPendingBadge({ count, hasMore });
+    setPendingBadge(count === null ? null : { count, hasMore });
   };
 
   const items = [];
