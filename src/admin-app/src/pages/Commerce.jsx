@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { App, Button, Card, Drawer, Form, Image, Input, InputNumber, Select, Space, Switch, Table, Tag, Typography } from 'antd';
 import { CalendarOutlined, ClockCircleOutlined, QrcodeOutlined } from '@ant-design/icons';
 import { api } from '../api.js';
@@ -52,32 +52,59 @@ function MallOpeningBar({ canEdit }) {
   const [form] = Form.useForm();
   const [row, setRow] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const savedScheduleRef = useRef(null);
   const isOpen = Number(row?.is_open || 0) === 1;
   const autoEnabled = Number(row?.auto_enabled || 0) === 1;
   const nextOpen = formatTs(row?.next_open_at);
   const nextClose = nextCloseText(row);
+
+  const scheduleToFormValues = (next) => ({
+    auto_enabled: Number(next?.auto_enabled) === 1,
+    next_open_at: toDateTimeLocal(next?.next_open_at),
+    interval_minutes: next?.interval_minutes ?? null,
+    open_duration_minutes: next?.open_duration_minutes ?? null,
+    remind_before_seconds: next?.remind_before_seconds ?? null,
+    close_remind_seconds: next?.close_remind_seconds ?? null,
+  });
+
+  const restoreScheduleForm = () => {
+    if (savedScheduleRef.current) {
+      form.setFieldsValue(savedScheduleRef.current);
+    } else {
+      form.resetFields();
+    }
+  };
 
   const load = async () => {
     setLoading(true);
     try {
       const data = await api('/admin/mall/opening');
       const next = data.data || {};
+      const values = scheduleToFormValues(next);
+      savedScheduleRef.current = values;
       setRow(next);
-      form.setFieldsValue({
-        auto_enabled: Number(next.auto_enabled) === 1,
-        next_open_at: toDateTimeLocal(next.next_open_at),
-        interval_minutes: next.interval_minutes ?? null,
-        open_duration_minutes: next.open_duration_minutes ?? null,
-        remind_before_seconds: next.remind_before_seconds ?? null,
-        close_remind_seconds: next.close_remind_seconds ?? null,
-      });
+      setLoaded(true);
+      form.setFieldsValue(values);
     } catch (err) {
+      setLoaded(false);
       message.error(mallOpeningErrorText(err.message));
     } finally {
       setLoading(false);
     }
+  };
+
+  const openScheduleDrawer = () => {
+    restoreScheduleForm();
+    setDrawerOpen(true);
+  };
+
+  const closeScheduleDrawer = () => {
+    if (saving) return;
+    restoreScheduleForm();
+    setDrawerOpen(false);
   };
 
   useEffect(() => { load(); }, []);
@@ -107,6 +134,7 @@ function MallOpeningBar({ canEdit }) {
   };
 
   const saveSchedule = async (values) => {
+    if (!loaded || loading || saving) return;
     const enabled = values.auto_enabled === true;
     const nextOpenAt = parseDateTimeLocal(values.next_open_at);
     if (enabled && !nextOpenAt) return message.warning('请填写下一次开启时间');
@@ -154,41 +182,41 @@ function MallOpeningBar({ canEdit }) {
           aria-label={isOpen ? '关闭商城' : '开启商城'}
           onChange={toggleNow}
         />
-        <Button icon={<ClockCircleOutlined />} onClick={() => setDrawerOpen(true)}>定时计划</Button>
+        <Button icon={<ClockCircleOutlined />} loading={loading && !loaded} onClick={openScheduleDrawer}>定时计划</Button>
       </Space>
     </div>
 
     <Drawer
       title="商城定时开放计划"
       open={drawerOpen}
-      onClose={() => setDrawerOpen(false)}
+      onClose={closeScheduleDrawer}
       width={500}
       className="product-edit-drawer"
       footer={<div className="product-drawer-footer">
-        <Button onClick={load} loading={loading}>刷新</Button>
-        <Button onClick={() => setDrawerOpen(false)}>取消</Button>
-        {canEdit && <Button type="primary" loading={saving} onClick={() => form.submit()}>保存计划</Button>}
+        <Button onClick={load} loading={loading} disabled={saving}>刷新</Button>
+        <Button onClick={closeScheduleDrawer} disabled={saving}>取消</Button>
+        {canEdit && <Button type="primary" loading={saving} disabled={loading || !loaded || saving} onClick={() => form.submit()}>保存计划</Button>}
       </div>}
     >
-      <Form form={form} layout="vertical" onFinish={saveSchedule}>
+      <Form form={form} layout="vertical" disabled={!canEdit || loading || !loaded || saving} onFinish={saveSchedule}>
         <Form.Item name="auto_enabled" label="启用自动定时开放" valuePropName="checked">
-          <Switch disabled={!canEdit} />
+          <Switch />
         </Form.Item>
         <Form.Item name="next_open_at" label="下一次开启时间">
-          <Input type="datetime-local" disabled={!canEdit} />
+          <Input type="datetime-local" />
         </Form.Item>
         <div className="product-form-grid-2">
           <Form.Item name="open_duration_minutes" label="持续时间（分钟）">
-            <InputNumber min={1} precision={0} disabled={!canEdit} style={{ width: '100%' }} />
+            <InputNumber min={1} precision={0} style={{ width: '100%' }} />
           </Form.Item>
           <Form.Item name="interval_minutes" label="循环间隔（分钟）">
-            <InputNumber min={1} precision={0} disabled={!canEdit} style={{ width: '100%' }} placeholder="不循环" />
+            <InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="不循环" />
           </Form.Item>
           <Form.Item name="remind_before_seconds" label="开启前提醒（秒）">
-            <InputNumber min={0} precision={0} disabled={!canEdit} style={{ width: '100%' }} placeholder="不提醒" />
+            <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="不提醒" />
           </Form.Item>
           <Form.Item name="close_remind_seconds" label="关闭前提醒（秒）">
-            <InputNumber min={0} precision={0} disabled={!canEdit} style={{ width: '100%' }} placeholder="不提醒" />
+            <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="不提醒" />
           </Form.Item>
         </div>
       </Form>
@@ -469,7 +497,7 @@ export default function Commerce({ me, onNavigate }) {
           <div className="product-form-section-title">基础信息</div>
           <div className="product-hero-row">
             <Form.Item name="image_url" style={{ marginBottom: 0 }}>
-              <ProductImageEditor compact />
+              <ProductImageEditor compact disabled={saving} />
             </Form.Item>
             <div className="product-hero-fields">
               <Form.Item label="商品名称" name="product_name" rules={[{ required: true, message: '请输入商品名称' }]}>
@@ -501,7 +529,7 @@ export default function Commerce({ me, onNavigate }) {
                 <div className="product-limit-round-title">限购轮次</div>
                 <div className="product-limit-round-text">{limitRoundText}</div>
               </div>
-              <Button size="small" disabled={!canStartLimitRound} onClick={startLimitRound}>开启新一轮</Button>
+              <Button size="small" disabled={!canStartLimitRound || saving} onClick={startLimitRound}>开启新一轮</Button>
             </div>
           )}
         </div>
@@ -512,9 +540,10 @@ export default function Commerce({ me, onNavigate }) {
             <button
               type="button"
               role="radio"
+              disabled={saving}
               aria-checked={watchedFulfillment !== 'late_offset'}
               className={`fulfillment-card${watchedFulfillment !== 'late_offset' ? ' is-active' : ''}`}
-              onClick={() => form.setFieldValue('fulfillment_type', 'standard')}
+              onClick={() => !saving && form.setFieldValue('fulfillment_type', 'standard')}
             >
               <span className="fulfillment-card-icon"><QrcodeOutlined /></span>
               <span className="fulfillment-card-body">
@@ -526,9 +555,10 @@ export default function Commerce({ me, onNavigate }) {
             <button
               type="button"
               role="radio"
+              disabled={saving}
               aria-checked={watchedFulfillment === 'late_offset'}
               className={`fulfillment-card${watchedFulfillment === 'late_offset' ? ' is-active' : ''}`}
-              onClick={() => form.setFieldValue('fulfillment_type', 'late_offset')}
+              onClick={() => !saving && form.setFieldValue('fulfillment_type', 'late_offset')}
             >
               <span className="fulfillment-card-icon"><CalendarOutlined /></span>
               <span className="fulfillment-card-body">
@@ -552,13 +582,11 @@ export default function Commerce({ me, onNavigate }) {
                 <Button
                   type="link"
                   style={{ paddingInline: 0 }}
-                  onClick={() => {
-                    setEditing(null);
-                    form.resetFields();
-                    onNavigate?.('attendance', { tab: 'lateOffset' });
-                  }}
+                  href="/admin/home#attendance/lateOffset"
+                  target="_blank"
+                  rel="noopener noreferrer"
                 >
-                  抵扣窗口与记录 →
+                  新标签查看抵扣窗口 ↗
                 </Button>
               )}
             </div>

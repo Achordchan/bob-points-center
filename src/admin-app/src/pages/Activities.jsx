@@ -8,6 +8,7 @@ import LazyRichTextEditor from '../components/LazyRichTextEditor.jsx';
 import { amountText, formatTs, localTablePagination } from '../utils.js';
 import { hasPermission } from '../permissions.js';
 import { resolveTabKey } from '../utils/navHash.js';
+import { hasRichTextContent } from '../utils/richText.js';
 
 const redPacketStatusText = { pending: '待开始', scheduled: '倒计时中', active: '进行中', ended: '已结束', cancelled: '已取消' };
 const charityStatusText = { active: '启用', paused: '暂停', archived: '归档' };
@@ -481,7 +482,7 @@ function Charity({ me }) {
             render: (_, r) => (
               <Space size={6} wrap>
                 <span><strong>{amountText(r.total_bob_amount)}</strong> / {amountText(r.target_bob_amount)}</span>
-                {r.goal_reached ? <Tag color="green">已达标</Tag> : <Tag>进行中</Tag>}
+                {r.goal_reached ? <Tag color="green">已达标</Tag> : <Tag>未达标</Tag>}
               </Space>
             ),
           },
@@ -528,8 +529,27 @@ function Charity({ me }) {
         </div>
         <div className="product-form-section">
           <div className="product-form-section-title">介绍与规则</div>
-          <Form.Item name="summary" label="简介" rules={[{ required: true }]}><LazyRichTextEditor minHeight={140} fallbackRows={4} disabled={!canEdit || saving} /></Form.Item>
-          <Form.Item name="rules_text" label="规则" rules={[{ required: true }]} style={{ marginBottom: 0 }}><LazyRichTextEditor minHeight={160} fallbackRows={5} disabled={!canEdit || saving} /></Form.Item>
+          <Form.Item
+            name="summary"
+            label="简介"
+            required
+            rules={[{
+              validator: (_, value) => (hasRichTextContent(value) ? Promise.resolve() : Promise.reject(new Error('请填写项目简介'))),
+            }]}
+          >
+            <LazyRichTextEditor minHeight={140} fallbackRows={4} disabled={!canEdit || saving} />
+          </Form.Item>
+          <Form.Item
+            name="rules_text"
+            label="规则"
+            required
+            rules={[{
+              validator: (_, value) => (hasRichTextContent(value) ? Promise.resolve() : Promise.reject(new Error('请填写助力规则'))),
+            }]}
+            style={{ marginBottom: 0 }}
+          >
+            <LazyRichTextEditor minHeight={160} fallbackRows={5} disabled={!canEdit || saving} />
+          </Form.Item>
         </div>
         <div className="product-form-section">
           <div className="product-form-section-title">状态与执行</div>

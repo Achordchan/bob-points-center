@@ -553,7 +553,8 @@ test('后台信息架构分组、CDK 导航超管隔离、Hash 路由与回退�
   assert.match(appSource, /const handleSubTabChange = useCallback\(\(tab\) => \{\s*navigate\(activeKey, \{ tab \}\);/);
 });
 
-test('商品编辑核销方式渐进披露与 LazyRichTextEditor 受控属性透传', () => {
+test('商品编辑核销方式渐进披露、富文本空内容校验与受控属性透传', async () => {
+  const { hasRichTextContent } = await import('../../src/admin-app/src/utils/richText.js');
   const commerceSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Commerce.jsx', import.meta.url)), 'utf8');
   const activitiesSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Activities.jsx', import.meta.url)), 'utf8');
   const lazyEditorSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/components/LazyRichTextEditor.jsx', import.meta.url)), 'utf8');
@@ -562,7 +563,21 @@ test('商品编辑核销方式渐进披露与 LazyRichTextEditor 受控属性透
   assert.match(commerceSource, /watchedFulfillment === 'late_offset'/);
   assert.match(commerceSource, /showLimitRoundPanel/);
   assert.match(commerceSource, /const canCdk = me\?\.isSuperAdmin === true;/);
+
+  // 运行时行为校验：WangEditor 空标签与纯空白被拒绝，有效文字或图片被接受
+  assert.equal(hasRichTextContent(''), false);
+  assert.equal(hasRichTextContent('<p><br></p>'), false);
+  assert.equal(hasRichTextContent('<p>&nbsp;  </p>'), false);
+  assert.equal(hasRichTextContent('<p>项目简介内容</p>'), true);
+  assert.equal(hasRichTextContent('<p><img src="/assets/uploads/a.webp"></p>'), true);
+
+  // LazyRichTextEditor 正确透传 value / onChange，且公益三字段与反馈回复均通过该受控包装挂载
+  assert.match(lazyEditorSource, /export default function LazyRichTextEditor\(\{ value, onChange,/);
   assert.match(lazyEditorSource, /<RichTextEditor value=\{value\} onChange=\{onChange\}/);
+  assert.match(activitiesSource, /name="summary"[\s\S]*?<LazyRichTextEditor/);
+  assert.match(activitiesSource, /name="rules_text"[\s\S]*?<LazyRichTextEditor/);
+  assert.match(activitiesSource, /name="execution_note"[\s\S]*?<LazyRichTextEditor/);
+  assert.match(contentOpsSource, /name="reply"><LazyRichTextEditor/);
   assert.doesNotMatch(activitiesSource, /<Form\.Item[^>]*>\s*<Suspense/);
   assert.doesNotMatch(contentOpsSource, /<Form\.Item[^>]*>\s*<Suspense/);
 });

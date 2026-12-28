@@ -152,7 +152,7 @@ function Announcements({ canEdit, canDelete }) {
         <div className="product-form-grid">
           <Form.Item name="is_enabled" label="启用" valuePropName="checked"><Switch /></Form.Item>
           <Form.Item name="show_fullscreen" label="全屏展示" valuePropName="checked"><Switch disabled={Boolean(requiresAcknowledgement)} /></Form.Item>
-          <Form.Item name="requires_acknowledgement" label="要求确认" valuePropName="checked" extra="修改正文会触发重签"><Switch onChange={onRequiresAcknowledgementChange} /></Form.Item>
+          <Form.Item name="requires_acknowledgement" label="要求确认" valuePropName="checked" extra="修改标题、正文或确认要求会触发重签；未确认前无法使用业务功能"><Switch onChange={onRequiresAcknowledgementChange} /></Form.Item>
         </div>
       </Form>
     </Drawer>
