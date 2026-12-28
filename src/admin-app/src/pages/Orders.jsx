@@ -114,11 +114,15 @@ function productFilterKey(row) {
   return `name:${normalizedProductName(row)}`;
 }
 
+function orderIdentity(row) {
+  return String(row?.exchange_id || '').trim();
+}
+
 function dedupeOrdersById(rows, seenIds = new Set()) {
   const pageSeen = new Set();
   const unique = [];
   for (const row of rows || []) {
-    const id = String(row?.exchange_id || '').trim();
+    const id = orderIdentity(row);
     if (!id) {
       throw new Error('订单数据缺少兑换单号，已停止加载，请刷新后重试');
     }
@@ -435,7 +439,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
       const nextMore = Boolean(data.hasMore);
       let merged;
       if (append) {
-        const seenIds = new Set(rowsRef.current.map((row) => String(row?.exchange_id || '')).filter(Boolean));
+        const seenIds = new Set(rowsRef.current.map(orderIdentity).filter(Boolean));
         const seenCursors = new Set([String(cursor)]);
         const uniqueNewRows = validatePaginationPage(pageRows, {
           seenIds,
@@ -479,7 +483,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     setLoadingMore(false);
     const accumulated = [...rowsRef.current];
     const initialCount = accumulated.length;
-    const seenIds = new Set(accumulated.map((row) => String(row?.exchange_id || '')).filter(Boolean));
+    const seenIds = new Set(accumulated.map(orderIdentity).filter(Boolean));
     let cursor = nextCursor;
     let more = hasMore;
     const seenCursors = new Set();
@@ -513,7 +517,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
           throw integrityErr;
         }
         for (const row of uniqueNewRows) {
-          const id = String(row?.exchange_id || '');
+          const id = orderIdentity(row);
           if (id) seenIds.add(id);
           accumulated.push(row);
         }
@@ -894,6 +898,13 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
   useEffect(() => {
     setActiveTab(resolveTabKey(initialTab, validKeys, validKeys[0]));
   }, [initialTab, validKeysSignature]);
+
+  useEffect(() => {
+    detailReqIdRef.current += 1;
+    setDetail(null);
+  }, [activeTab]);
+
+  useEffect(() => () => { detailReqIdRef.current += 1; }, []);
 
   useEffect(() => {
     if (activeTab === 'pending' || pendingTableOwnedRef.current) return undefined;

@@ -423,6 +423,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
   let pendingPage2Mode = 'ok';
   let pendingPage2Deferred = null;
   let pendingPage2Requests = 0;
+  let histDetailDeferred = null;
   let confirmDeferred = null;
   const confirmCalls = [];
 
@@ -449,6 +450,10 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
       if (url === '/admin/orders/ORD_B') {
         return { data: { order: { exchange_id: 'ORD_B', product_id: 'P2', product_name: '周边杯', bob_amount: 30, name: '李四', userid: 'u2' } } };
       }
+      if (url === '/admin/orders/ORD_HIST_1') {
+        if (histDetailDeferred) return histDetailDeferred.promise;
+        return { data: { order: { exchange_id: 'ORD_HIST_1', product_id: 'P9', product_name: '定制雨伞', bob_amount: 40, name: '员工甲', userid: 'emp_001', fulfilled_at: 1700005000, fulfilled_by: 'hr_verifier_88' } } };
+      }
       if (url === '/admin/redeem/confirm') {
         confirmCalls.push(opts.body);
         if (confirmDeferred) return confirmDeferred.promise;
@@ -460,7 +465,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
           if (pendingPage1Mode === 'fail') throw new Error('network down');
           return {
             data: [
-              { exchange_id: 'ORD_1', product_id: 'P1', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: 'u1' },
+              { exchange_id: 'ORD_1 ', product_id: 'P1', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: 'u1' },
               { exchange_id: 'ORD_2', product_id: 'P2', product_name: '同款礼盒', bob_amount: 20, name: '王五', userid: 'u2' },
             ],
             hasMore: true,
@@ -482,7 +487,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
           pendingPage2Requests += 1;
           return {
             data: [
-              { exchange_id: 'ORD_1', product_id: 'P1', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: 'u1' },
+              { exchange_id: ' ORD_1 ', product_id: 'P1', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: 'u1' },
               { exchange_id: 'ORD_2', product_id: 'P2', product_name: '同款礼盒', bob_amount: 20, name: '王五', userid: 'u2' },
             ],
             hasMore: true,
@@ -511,6 +516,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
               bob_amount: 40,
               name: '员工甲',
               userid: 'emp_001',
+              created_at: 1700004000,
               fulfilled_at: 1700005000,
               fulfilled_name: '',
               fulfilled_by: 'hr_verifier_88',
@@ -749,7 +755,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     await waitFor(() => globalThis.__ORDERS_TEST__.downloads.length === 1, 'complete CSV download');
     const csv = globalThis.__ORDERS_TEST__.downloads[0].text;
     assert.match(csv, /"商品","商品ID","领取人"/);
-    assert.match(csv, /"ORD_1"/);
+    assert.match(csv, /"ORD_1\s*"/);
     assert.match(csv, /"ORD_2"/);
     assert.equal((csv.match(/"ORD_3"/g) || []).length, 1, 'duplicate exchange_id within the same page must be exported only once');
     assert.match(csv, /"'=cmd\(\)"/, 'CSV cell starting with = must be formula-escaped');
@@ -783,6 +789,28 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     await waitFor(
       () => findNodes(container, (n) => n.getAttribute('data-row-key') === 'ORD_HIST_1')[0],
       'history row matched by fulfilled_by ID',
+    );
+
+    // 4b) 在已核销详情请求未返回时切换 Tab，延迟响应不得在核销台弹出旧订单详情抽屉
+    histDetailDeferred = createDeferred();
+    const detailBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '详情')[0];
+    const openDetailClick = clicks.get(detailBtn.getAttribute('data-click-id'));
+    let detailPromise;
+    await React.act(async () => {
+      detailPromise = openDetailClick();
+    });
+    const redeemTabBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.getAttribute('data-tab-key') === 'redeem')[0];
+    await clickNode(redeemTabBtn);
+    await React.act(async () => {
+      histDetailDeferred.resolve({
+        data: { order: { exchange_id: 'ORD_HIST_1', product_id: 'P9', product_name: '定制雨伞', bob_amount: 40, name: '员工甲', userid: 'emp_001', fulfilled_at: 1700005000, fulfilled_by: 'hr_verifier_88' } },
+      });
+      await detailPromise;
+    });
+    assert.equal(
+      findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer').length,
+      0,
+      'delayed history detail response must not open drawer after switching tabs',
     );
 
     // 5) 离开页面（卸载 Orders）时中止进行中的多页导出，不产生后台下载
