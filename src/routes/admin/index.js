@@ -1184,8 +1184,16 @@ export function adminRouter() {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const now = Math.floor(Date.now() / 1000);
-      const todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
-      const todayStartTs = Math.floor(new Date(`${todayDate}T00:00:00+08:00`).getTime() / 1000);
+      const dateParts = Object.fromEntries(
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Shanghai',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).formatToParts(new Date()).map((part) => [part.type, part.value]),
+      );
+      const todayDate = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+      const todayStartTs = Math.floor(Date.parse(`${todayDate}T00:00:00+08:00`) / 1000);
       const [
         usersRow,
         balanceRow,
@@ -1216,8 +1224,8 @@ export function adminRouter() {
         ),
         isSuperAdmin ? db.get("SELECT COUNT(1) AS c FROM redeem_cdks WHERE status = 'unused'") : Promise.resolve(null),
         db.get('SELECT COALESCE(SUM(bob_amount), 0) AS c FROM charity_contributions'),
-        db.get('SELECT is_open, auto_enabled, next_open_at, open_duration_minutes, open_notify_for_open_at FROM mall_opening_schedule WHERE id = 1 LIMIT 1').catch(() => null),
-        db.get("SELECT COUNT(1) AS c FROM user_feedback WHERE status IN ('pending', 'processing')").catch(() => null),
+        db.get('SELECT is_open, auto_enabled, next_open_at, open_duration_minutes, open_notify_for_open_at FROM mall_opening_schedule WHERE id = 1 LIMIT 1'),
+        db.get("SELECT COUNT(1) AS c FROM user_feedback WHERE status IN ('pending', 'processing')"),
         db.get(
           `SELECT
              SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
@@ -1225,13 +1233,13 @@ export function adminRouter() {
              SUM(CASE WHEN status = 'succeeded' AND COALESCE(completed_at, created_at) >= ? THEN 1 ELSE 0 END) AS today_count
            FROM attendance_late_offsets`,
           [todayStartTs],
-        ).catch(() => null),
+        ),
         db.get(
           `SELECT COUNT(1) AS rewarded_count, COALESCE(SUM(reward_amount), 0) AS reward_amount
            FROM attendance_reward_records
            WHERE work_date = ? AND status = 'rewarded'`,
           [todayDate],
-        ).catch(() => null),
+        ),
         db.get(
           `SELECT
              SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_orders,
@@ -1239,10 +1247,10 @@ export function adminRouter() {
            FROM redeems
            WHERE COALESCE(product_id, '') NOT IN ('ADMIN_DEDUCT', 'API_DEDUCT')`,
           [todayStartTs, todayStartTs],
-        ).catch(() => null),
-        db.get("SELECT COUNT(1) AS c FROM red_packet_activity WHERE status IN ('scheduled', 'active') AND end_at > ?", [now]).catch(() => null),
-        db.get("SELECT COUNT(1) AS c FROM auction_activities WHERE status IN ('scheduled', 'active') AND end_at > ?", [now]).catch(() => null),
-        db.get("SELECT COUNT(1) AS c FROM gala_events WHERE status = 'live'").catch(() => null),
+        ),
+        db.get("SELECT COUNT(1) AS c FROM red_packet_activity WHERE status IN ('scheduled', 'active') AND end_at > ?", [now]),
+        db.get("SELECT COUNT(1) AS c FROM auction_activities WHERE status IN ('scheduled', 'active') AND end_at > ?", [now]),
+        db.get("SELECT COUNT(1) AS c FROM gala_events WHERE status = 'live'"),
       ]);
       const settings = await getDingtalkConnectionSettings(db, cfg);
       const data = {

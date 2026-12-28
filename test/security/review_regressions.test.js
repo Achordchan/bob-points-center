@@ -227,10 +227,9 @@ test('移动端弹窗跟随 visualViewport 避让输入法，转账焦点同步�
   );
 });
 
-test('CDK 后端权限收敛至超级管理员、迟到抵扣查询接口与权限分组一致', async () => {
+test('CDK 权限与商品接口行为回归：普通管理员不可查看或改写 cdk_enabled，超级管理员正常读写', async () => {
   const { matchPathPermission, SUPER_ONLY_PERMISSION_KEYS } = await import('../../src/services/adminPermissionService.js');
-  const adminIndexSource = readFileSync(fileURLToPath(new URL('../../src/routes/admin/index.js', import.meta.url)), 'utf8');
-  const settingsRouteSource = readFileSync(fileURLToPath(new URL('../../src/routes/admin/settingsRoutes.js', import.meta.url)), 'utf8');
+  const { adminRouter } = await import('../../src/routes/admin/index.js');
   const permCatalogSource = readFileSync(fileURLToPath(new URL('../../src/services/adminPermissionService.js', import.meta.url)), 'utf8');
 
   assert.equal(SUPER_ONLY_PERMISSION_KEYS.has('commerce:cdk'), true);
@@ -238,13 +237,188 @@ test('CDK 后端权限收敛至超级管理员、迟到抵扣查询接口与权�
   assert.equal(matchPathPermission('GET', '/cdks/products'), 'super');
   assert.equal(matchPathPermission('POST', '/cdks/generate'), 'super');
   assert.equal(matchPathPermission('POST', '/cdks/delete'), 'super');
-  assert.match(adminIndexSource, /sanitizeAdminProductRow/);
-  assert.match(adminIndexSource, /const effectiveCdkEnabled = isSuperAdmin/);
-  assert.match(settingsRouteSource, /router\.get\('\/settings\/late-offset\/records'/);
-
   for (const label of ['商品管理', '考勤激励与互动活动', '年会管理', '内容与反馈', '通知模板', '系统与资源', '审计与权限']) {
     assert.ok(permCatalogSource.includes(`group: '${label}'`), `权限目录缺少同步分组：${label}`);
   }
+
+  const router = adminRouter();
+  const findHandler = (method, routePath) => {
+    const layer = router.stack.find((item) => item.route?.path === routePath && item.route.methods?.[method]);
+    assert.ok(layer, `missing route ${method.toUpperCase()} ${routePath}`);
+    return layer.route.stack[layer.route.stack.length - 1].handle;
+  };
+  const createRes = () => ({
+    statusCode: 200,
+    headers: {},
+    body: null,
+    setHeader(k, v) { this.headers[k] = v; },
+    status(code) { this.statusCode = code; return this; },
+    json(payload) { this.body = payload; return this; },
+  });
+
+  const store = new Map([
+    ['P_EXIST', {
+      id: 1,
+      product_id: 'P_EXIST',
+      product_name: '隐藏CDK商品',
+      bob_amount: 50,
+      stock: 10,
+      limit_per_user: 1,
+      limit_round: 1,
+      cdk_enabled: 1,
+      late_offset_enabled: 0,
+      late_offset_max_minutes: null,
+      status: 'on',
+      sort: 1,
+      image_url: '',
+      remark: '',
+      created_at: 1700000000,
+      updated_at: 1700000000,
+    }],
+  ]);
+
+  const tx = {
+    async all() { return Array.from(store.values()).map((r) => ({ ...r })); },
+    async get(sql, params = []) {
+      if (/^UPDATE mall_products[\s\S]*RETURNING/i.test(sql)) {
+        const hit = store.get(params[0]);
+        if (!hit || Number(hit.limit_per_user || 0) <= 0) return null;
+        hit.limit_round = Math.max(Number(hit.limit_round || 1), 1) + 1;
+        return { ...hit };
+      }
+      if (/FROM mall_products WHERE product_id = \?/i.test(sql)) {
+        const hit = store.get(params[0]);
+        return hit ? { ...hit } : null;
+      }
+      return null;
+    },
+    async run(sql, params = []) {
+      if (/^INSERT INTO mall_products/i.test(sql)) {
+        const [product_id, product_name, bob_amount, stock, limit_per_user, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark] = params;
+        store.set(product_id, {
+          id: store.size + 1,
+          product_id,
+          product_name,
+          bob_amount,
+          stock,
+          limit_per_user,
+          limit_round: 1,
+          cdk_enabled,
+          late_offset_enabled,
+          late_offset_max_minutes,
+          status,
+          sort,
+          image_url,
+          remark,
+          created_at: 1700000001,
+          updated_at: 1700000001,
+        });
+        return { changes: 1 };
+      }
+      if (/^UPDATE mall_products SET .*limit_round = COALESCE/i.test(sql)) {
+        const row = store.get(params[0]);
+        if (row) row.limit_round = Number(row.limit_round || 1) + 1;
+        return { changes: row ? 1 : 0 };
+      }
+      if (/^UPDATE mall_products SET /i.test(sql)) {
+        const productId = params[params.length - 1];
+        const row = store.get(productId);
+        if (row) {
+          row.product_name = params[0];
+          row.bob_amount = params[1];
+          row.stock = params[2];
+          row.limit_per_user = params[3];
+          row.cdk_enabled = params[4];
+        }
+        return { changes: row ? 1 : 0 };
+      }
+      return { changes: 0 };
+    },
+  };
+  const db = {
+    ...tx,
+    async transaction(fn) { return fn(tx); },
+  };
+  const listProducts = findHandler('get', '/mall/self/products');
+  const saveProduct = findHandler('post', '/mall/self/products');
+  const limitRound = findHandler('post', '/mall/self/products/limit-round');
+
+  // 1. 普通管理员读取列表：响应剥离 cdk_enabled
+  const normalListRes = createRes();
+  await listProducts({ adminAccess: { isSuperAdmin: false }, app: { locals: { db, cfg: {} } } }, normalListRes);
+  assert.equal(normalListRes.statusCode, 200);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalListRes.body.data[0], 'cdk_enabled'), false);
+
+  // 2. 超级管理员读取列表：响应保留 cdk_enabled
+  const superListRes = createRes();
+  await listProducts({ adminAccess: { isSuperAdmin: true }, app: { locals: { db, cfg: {} } } }, superListRes);
+  assert.equal(superListRes.body.data[0].cdk_enabled, 1);
+
+  // 3. 普通管理员新建商品即使伪造 cdk_enabled=1，也固定存为 0 且响应不含 cdk_enabled
+  const normalCreateRes = createRes();
+  await saveProduct({
+    adminAccess: { isSuperAdmin: false },
+    body: { product_id: 'P_NEW_NORMAL', product_name: '普通新品', bob_amount: 20, cdk_enabled: 1, status: 'on' },
+    app: { locals: { db, cfg: {} } },
+  }, normalCreateRes);
+  assert.equal(normalCreateRes.statusCode, 200);
+  assert.equal(store.get('P_NEW_NORMAL').cdk_enabled, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalCreateRes.body.data, 'cdk_enabled'), false);
+
+  // 4. 普通管理员编辑既有 CDK 商品：保留库中原值 1 且响应不含 cdk_enabled
+  const normalEditRes = createRes();
+  await saveProduct({
+    adminAccess: { isSuperAdmin: false },
+    body: { product_id: 'P_EXIST', product_name: '改名后', bob_amount: 60, limit_per_user: 1, cdk_enabled: 0, status: 'on' },
+    app: { locals: { db, cfg: {} } },
+  }, normalEditRes);
+  assert.equal(normalEditRes.statusCode, 200);
+  assert.equal(store.get('P_EXIST').cdk_enabled, 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalEditRes.body.data, 'cdk_enabled'), false);
+
+  // 5. 普通管理员触发限购重开：响应不含 cdk_enabled
+  const normalRoundRes = createRes();
+  await limitRound({
+    adminAccess: { isSuperAdmin: false },
+    body: { product_id: 'P_EXIST' },
+    app: { locals: { db, cfg: {} } },
+  }, normalRoundRes);
+  assert.equal(normalRoundRes.statusCode, 200);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalRoundRes.body.data, 'cdk_enabled'), false);
+
+  // 6. 超级管理员新建与修改均可正常读写 cdk_enabled
+  const superCreateRes = createRes();
+  await saveProduct({
+    adminAccess: { isSuperAdmin: true },
+    body: { product_id: 'P_NEW_SUPER', product_name: '超管新品', bob_amount: 30, cdk_enabled: 1, status: 'on' },
+    app: { locals: { db, cfg: {} } },
+  }, superCreateRes);
+  assert.equal(superCreateRes.statusCode, 200);
+  assert.equal(store.get('P_NEW_SUPER').cdk_enabled, 1);
+  assert.equal(superCreateRes.body.data.cdk_enabled, 1);
+
+  const superEditRes = createRes();
+  await saveProduct({
+    adminAccess: { isSuperAdmin: true },
+    body: { product_id: 'P_EXIST', product_name: '超管关闭CDK', bob_amount: 60, cdk_enabled: 0, status: 'on' },
+    app: { locals: { db, cfg: {} } },
+  }, superEditRes);
+  assert.equal(superEditRes.statusCode, 200);
+  assert.equal(store.get('P_EXIST').cdk_enabled, 0);
+  assert.equal(superEditRes.body.data.cdk_enabled, 0);
+
+  // 7. 工作台汇总查询遇到数据库异常时返回 500，不静默伪造 0 或 mallOpen=true
+  const dashboardSummary = findHandler('get', '/dashboard/summary');
+  const failingDb = {
+    async get(sql) {
+      if (/mall_opening_schedule/i.test(sql)) throw new Error('db_timeout');
+      return { c: 0 };
+    },
+  };
+  const failRes = createRes();
+  await dashboardSummary({ adminAccess: { isSuperAdmin: false }, app: { locals: { db: failingDb, cfg: {} } } }, failRes);
+  assert.equal(failRes.statusCode, 500);
+  assert.match(failRes.body.error, /db_timeout/);
 });
 
 test('公益助力记录未筛选项目时也返回全量汇总数据', async () => {

@@ -223,6 +223,7 @@ function Products({ me }) {
   const currentLimit = Number(watchedLimit || 0);
   const currentRound = Math.max(1, Number(savedEditing?.limit_round || editing?.limit_round || 1));
   const canStartLimitRound = Boolean(savedEditing && savedLimit > 0);
+  const canCdk = me?.isSuperAdmin === true;
   const limitRoundText = canStartLimitRound
     ? `当前第 ${currentRound} 轮，每人限购 ${Math.floor(savedLimit)} 件`
     : savedEditing && currentLimit > 0 ? '保存后可开启新一轮限购' : '未启用限购';
@@ -236,7 +237,7 @@ function Products({ me }) {
       stock: row.stock ?? null,
       limit_per_user: row.limit_per_user ?? 0,
       status: row.status || 'on',
-      cdk_enabled: Number(row.cdk_enabled) === 1,
+      ...(canCdk ? { cdk_enabled: Number(row.cdk_enabled) === 1 } : {}),
       late_offset_enabled: Number(row.late_offset_enabled) === 1,
       late_offset_max_minutes: row.late_offset_max_minutes ?? 10,
       publish_to_group: false,
@@ -246,15 +247,17 @@ function Products({ me }) {
     });
   };
   const save = async (values) => {
+    const body = {
+      ...values,
+      late_offset_enabled: values.late_offset_enabled ? 1 : 0,
+      late_offset_max_minutes: values.late_offset_enabled ? values.late_offset_max_minutes : null,
+      publish_to_group: values.publish_to_group ? 1 : 0,
+    };
+    if (canCdk) body.cdk_enabled = values.cdk_enabled ? 1 : 0;
+    else delete body.cdk_enabled;
     await api('/admin/mall/self/products', {
       method: 'POST',
-      body: {
-        ...values,
-        cdk_enabled: values.cdk_enabled ? 1 : 0,
-        late_offset_enabled: values.late_offset_enabled ? 1 : 0,
-        late_offset_max_minutes: values.late_offset_enabled ? values.late_offset_max_minutes : null,
-        publish_to_group: values.publish_to_group ? 1 : 0,
-      },
+      body,
     });
     message.success('商品已保存'); setEditing(null); load();
   };
@@ -278,7 +281,7 @@ function Products({ me }) {
         setEditing(nextRow);
         form.setFieldsValue({
           ...nextRow,
-          cdk_enabled: Number(nextRow.cdk_enabled) === 1,
+          ...(canCdk ? { cdk_enabled: Number(nextRow.cdk_enabled) === 1 } : {}),
           late_offset_enabled: Number(nextRow.late_offset_enabled) === 1,
           late_offset_max_minutes: nextRow.late_offset_max_minutes ?? 10,
           stock: nextRow.stock ?? null,
@@ -298,10 +301,12 @@ function Products({ me }) {
       okText: '确认',
       cancelText: '取消',
       onOk: async () => {
-        await Promise.all(selectedRows.map((row) => api('/admin/mall/self/products', {
-          method: 'POST',
-          body: { ...row, status, cdk_enabled: Number(row.cdk_enabled) === 1 ? 1 : 0 },
-        })));
+        await Promise.all(selectedRows.map((row) => {
+          const body = { ...row, status };
+          if (canCdk) body.cdk_enabled = Number(row.cdk_enabled) === 1 ? 1 : 0;
+          else delete body.cdk_enabled;
+          return api('/admin/mall/self/products', { method: 'POST', body });
+        }));
         message.success(status === 'on' ? '已批量上架' : '已批量下架');
         setSelected([]);
         await load();
@@ -374,7 +379,7 @@ function Products({ me }) {
         </div>
         <div className="product-form-grid product-form-grid-actions">
           <Form.Item label="状态" name="status"><Select options={[{ value: 'on', label: '上架' }, { value: 'off', label: '下架' }]} /></Form.Item>
-          <Form.Item label="启用 CDK" name="cdk_enabled" valuePropName="checked"><Switch /></Form.Item>
+          {canCdk && <Form.Item label="启用 CDK" name="cdk_enabled" valuePropName="checked"><Switch /></Form.Item>}
           <Form.Item label="钉钉迟到自动抵扣" name="late_offset_enabled" valuePropName="checked"><Switch /></Form.Item>
           {watchedLateOffset && (
             <Form.Item label="最高抵扣分钟" name="late_offset_max_minutes" rules={[{ required: true, message: '请输入 1–240 分钟' }]}>
@@ -398,7 +403,7 @@ function Cdks({ me }) {
   const [generated, setGenerated] = useState(null);
   const [generatedOpen, setGeneratedOpen] = useState(false);
   const [form] = Form.useForm();
-  const canCdk = hasPermission(me, 'commerce:cdk');
+  const canCdk = me?.isSuperAdmin === true;
   const load = async () => {
     setLoading(true);
     try {
@@ -472,9 +477,9 @@ function Cdks({ me }) {
 
 export default function Commerce({ me }) {
   const canEdit = hasPermission(me, 'commerce:edit');
-  const canView = hasPermission(me, 'commerce:view');
+  const canCdk = me?.isSuperAdmin === true;
   const items = [{ key: 'products', label: '商品管理', children: <Products me={me} /> }];
-  if (canView) items.push({ key: 'cdk', label: 'CDK 管理', children: <Cdks me={me} /> });
+  if (canCdk) items.push({ key: 'cdk', label: 'CDK 管理', children: <Cdks me={me} /> });
   return <Space direction="vertical" style={{ width: '100%' }} size={12}>
     <MallOpeningControl canEdit={canEdit} />
     <Card><Tabs items={items} /></Card>

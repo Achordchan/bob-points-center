@@ -49,6 +49,7 @@ export default function Dashboard({ dingtalk, onOpenDingtalk, onNavigate }) {
 
   const connected = dingtalk?.connected === true;
   const pendingOrders = metricValue(summary?.pendingOrders);
+  const showUnusedCdks = summary !== null && Object.prototype.hasOwnProperty.call(summary, 'unusedCdks');
   const unusedCdks = metricValue(summary?.unusedCdks);
   const activeProducts = metricValue(summary?.activeProducts);
   const fulfilledOrders = metricValue(summary?.fulfilledOrders);
@@ -82,9 +83,9 @@ export default function Dashboard({ dingtalk, onOpenDingtalk, onNavigate }) {
 
       <ProCard className="dashboard-equal-card" title="运营概览" extra={<Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>} bordered>
         <Row gutter={[16, 16]}>
-          <Col xs={24} sm={8}><Statistic title="已核销订单" value={fulfilledOrders} /></Col>
-          <Col xs={24} sm={8}><Statistic title="未兑换 CDK" value={unusedCdks} /></Col>
-          <Col xs={24} sm={8}><Statistic title="公益助力" value={metricValue(summary?.charityTotal)} suffix="BOB" prefix={<GiftOutlined />} /></Col>
+          <Col xs={24} sm={showUnusedCdks ? 8 : 12}><Statistic title="已核销订单" value={fulfilledOrders} /></Col>
+          {showUnusedCdks && <Col xs={24} sm={8}><Statistic title="未兑换 CDK" value={unusedCdks} /></Col>}
+          <Col xs={24} sm={showUnusedCdks ? 8 : 12}><Statistic title="公益助力" value={metricValue(summary?.charityTotal)} suffix="BOB" prefix={<GiftOutlined />} /></Col>
         </Row>
       </ProCard>
 
