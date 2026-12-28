@@ -47,6 +47,13 @@ function verifierText(row) {
   return name || userid || '-';
 }
 
+function verifierFilterKey(row) {
+  const userid = String(row?.fulfilled_by || '').trim();
+  if (userid) return `uid:${userid}`;
+  const name = String(row?.fulfilled_name || '').trim();
+  return name ? `name:${name}` : '';
+}
+
 function decodeBase64UrlToText(encoded) {
   const input = String(encoded || '').trim().replace(/-/g, '+').replace(/_/g, '/');
   if (!input) return '';
@@ -379,6 +386,10 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
 
   const load = async ({ append = false, cursor = '' } = {}) => {
     if (append && (loading || loadingMore || loadingAll || stale)) return;
+    if (append && !String(cursor || '').trim()) {
+      message.error('缺少翻页游标，请点击刷新重试');
+      return;
+    }
     const reqId = ++loadReqIdRef.current;
     if (append) {
       setLoadingMore(true);
@@ -518,12 +529,18 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
 
   const verifierOptions = useMemo(() => {
     if (type !== 'history') return [];
-    const set = new Set();
+    const map = new Map();
     rows.forEach((row) => {
-      const text = verifierText(row);
-      if (text && text !== '-') set.add(text);
+      const key = verifierFilterKey(row);
+      if (!key) return;
+      const label = verifierText(row);
+      const hasName = Boolean(String(row?.fulfilled_name || '').trim());
+      const prev = map.get(key);
+      if (!prev || (!prev.hasName && hasName)) {
+        map.set(key, { value: key, label, hasName });
+      }
     });
-    return Array.from(set).map((label) => ({ value: label, label }));
+    return Array.from(map.values()).map(({ value, label }) => ({ value, label }));
   }, [rows, type]);
 
   useEffect(() => {
@@ -543,7 +560,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   const historyVerifierOptions = useMemo(() => {
     const opts = [...verifierOptions];
     if (verifierFilter && !opts.some((opt) => opt.value === verifierFilter)) {
-      opts.unshift({ value: verifierFilter, label: `${verifierFilter} (已选)` });
+      opts.unshift({ value: verifierFilter, label: `${verifierFilter.replace(/^(uid|name):/, '')} (已选)` });
     }
     return opts;
   }, [verifierFilter, verifierOptions]);
@@ -552,7 +569,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     const q = String(keyword || '').trim().toLowerCase();
     return list.filter((row) => {
       if (productFilter && productFilterKey(row) !== productFilter) return false;
-      if (type === 'history' && verifierFilter && verifierText(row) !== verifierFilter) return false;
+      if (type === 'history' && verifierFilter && verifierFilterKey(row) !== verifierFilter) return false;
       if (!q) return true;
       const hay = `${row.name || ''} ${row.userid || ''} ${row.exchange_id || ''} ${row.product_name || ''} ${row.product_id || ''} ${row.fulfilled_name || ''} ${row.fulfilled_by || ''}`.toLowerCase();
       return hay.includes(q);
@@ -751,7 +768,16 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             scroll={{ x: type === 'history' ? 960 : 760 }}
             columns={columns}
           />
-          {hasMore && <Button block loading={loadingMore} disabled={stale || loading || loadingAll} onClick={() => load({ append: true, cursor: nextCursor })}>加载更多</Button>}
+          {hasMore && (
+            <Button
+              block
+              loading={loadingMore}
+              disabled={stale || loading || loadingAll || !nextCursor}
+              onClick={() => load({ append: true, cursor: nextCursor })}
+            >
+              {nextCursor ? '加载更多' : '分页游标缺失，请刷新重试'}
+            </Button>
+          )}
         </Space>
         <Modal
           title="清空已核销历史"
