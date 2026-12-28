@@ -114,6 +114,32 @@ function productFilterKey(row) {
   return `name:${normalizedProductName(row)}`;
 }
 
+function dedupeOrdersById(rows, seenIds = new Set()) {
+  const pageSeen = new Set();
+  const unique = [];
+  for (const row of rows || []) {
+    const id = String(row?.exchange_id || '');
+    if (id && (seenIds.has(id) || pageSeen.has(id))) continue;
+    if (id) pageSeen.add(id);
+    unique.push(row);
+  }
+  return unique;
+}
+
+function validatePaginationPage(pageRows, { seenIds, seenCursors, nextPageCursor, nextMore }) {
+  if (nextMore && pageRows.length === 0) {
+    throw new Error('分页响应异常，请刷新后重试');
+  }
+  if (nextMore && (!nextPageCursor || seenCursors.has(nextPageCursor))) {
+    throw new Error('翻页游标异常或重复，已停止加载，请刷新后重试');
+  }
+  const uniqueNewRows = dedupeOrdersById(pageRows, seenIds);
+  if (pageRows.length > 0 && uniqueNewRows.length === 0) {
+    throw new Error('分页返回重复订单，已停止加载，请刷新后重试');
+  }
+  return uniqueNewRows;
+}
+
 function ProductCell({ row }) {
   const thumb = String(row?.product_image_url || '').trim();
   const productId = String(row?.product_id || '').trim();
@@ -401,14 +427,29 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     try {
       const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
       if (reqId !== loadReqIdRef.current) return;
-      const nextRows = data.data || [];
-      const merged = append ? [...rowsRef.current, ...nextRows] : nextRows;
+      const pageRows = data.data || [];
+      const nextPageCursor = data.nextCursor || '';
+      const nextMore = Boolean(data.hasMore);
+      let merged;
+      if (append) {
+        const seenIds = new Set(rowsRef.current.map((row) => String(row?.exchange_id || '')).filter(Boolean));
+        const seenCursors = new Set([String(cursor)]);
+        const uniqueNewRows = validatePaginationPage(pageRows, {
+          seenIds,
+          seenCursors,
+          nextPageCursor,
+          nextMore,
+        });
+        merged = [...rowsRef.current, ...uniqueNewRows];
+      } else {
+        merged = dedupeOrdersById(pageRows);
+      }
       rowsRef.current = merged;
       setRows(merged);
       setStale(false);
-      if (type === 'pending') onCountChange?.(merged.length, Boolean(data.hasMore));
-      setNextCursor(data.nextCursor || '');
-      setHasMore(Boolean(data.hasMore));
+      if (type === 'pending') onCountChange?.(merged.length, nextMore);
+      setNextCursor(nextPageCursor);
+      setHasMore(nextMore);
     } catch (err) {
       if (reqId === loadReqIdRef.current) {
         if (!append) {
@@ -456,23 +497,17 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
         const pageRows = data.data || [];
         const nextPageCursor = data.nextCursor || '';
         const nextMore = Boolean(data.hasMore);
-        if (nextMore && pageRows.length === 0) {
+        let uniqueNewRows;
+        try {
+          uniqueNewRows = validatePaginationPage(pageRows, {
+            seenIds,
+            seenCursors,
+            nextPageCursor,
+            nextMore,
+          });
+        } catch (integrityErr) {
           integrityFailed = true;
-          throw new Error('分页响应异常，请刷新后重试');
-        }
-        if (nextMore && (!nextPageCursor || seenCursors.has(nextPageCursor))) {
-          integrityFailed = true;
-          throw new Error('翻页游标异常或重复，已停止加载，请刷新后重试');
-        }
-        const uniqueNewRows = [];
-        for (const row of pageRows) {
-          const id = String(row?.exchange_id || '');
-          if (id && seenIds.has(id)) continue;
-          uniqueNewRows.push(row);
-        }
-        if (pageRows.length > 0 && uniqueNewRows.length === 0) {
-          integrityFailed = true;
-          throw new Error('分页返回重复订单，已停止加载，请刷新后重试');
+          throw integrityErr;
         }
         for (const row of uniqueNewRows) {
           const id = String(row?.exchange_id || '');

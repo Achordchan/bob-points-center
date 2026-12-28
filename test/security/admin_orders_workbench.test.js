@@ -484,6 +484,8 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
         return {
           data: [
             { exchange_id: 'ORD_3', product_id: 'P3', product_name: '帆布袋', bob_amount: 15, name: '赵六', userid: 'u3' },
+            // 同页内重复出现的新订单应被去重为 1 条
+            { exchange_id: 'ORD_3', product_id: 'P3', product_name: '帆布袋', bob_amount: 15, name: '赵六', userid: 'u3' },
           ],
           hasMore: false,
           nextCursor: '',
@@ -682,9 +684,23 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'failed pagination must not export partial CSV');
 
-    // 3a-2) 服务端返回不同加密游标但全是重复订单时，必须立即中止并禁止导出 CSV
+    // 3a-2) 手动点击「加载更多」遇到重复分页应拒绝追加，不产生重复行
     pendingPage2Requests = 0;
     pendingPage2Mode = 'duplicate';
+    const loadMoreBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载更多' && !n.disabled)[0],
+      'manual load more button before duplicate page test',
+    );
+    await clickNode(loadMoreBtn);
+    await waitFor(
+      () => globalThis.__ORDERS_TEST__.messages.some((m) => m.type === 'error' && m.text.includes('重复订单')),
+      'manual load-more duplicate page error message',
+    );
+    assert.equal(findNodes(container, (n) => n.getAttribute('data-row-key')).length, 2, 'manual load-more must not append duplicate rows');
+
+    // 3a-3) 批量导出遇到不同加密游标但全是重复订单时，必须立即中止并禁止导出 CSV
+    pendingPage2Requests = 0;
+    globalThis.__ORDERS_TEST__.messages.length = 0;
     const exportDupBtn = await waitFor(
       () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出' && !n.disabled)[0],
       'export button before duplicate page test',
@@ -697,7 +713,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     assert.equal(pendingPage2Requests, 1, 'duplicate page must stop immediately on first repeated page');
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'duplicate page must not export CSV');
 
-    // 3b) 分页恢复后导出应包含全部 3 单、商品 ID 列以及公式注入转义
+    // 3b) 分页恢复后导出应包含全部 3 单、同页重复 ORD_3 仅导出 1 次、含商品 ID 列以及公式注入转义
     pendingPage2Mode = 'ok';
     const exportOkBtn = await waitFor(
       () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出' && !n.disabled)[0],
@@ -709,7 +725,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     assert.match(csv, /"商品","商品ID","领取人"/);
     assert.match(csv, /"ORD_1"/);
     assert.match(csv, /"ORD_2"/);
-    assert.match(csv, /"ORD_3"/);
+    assert.equal((csv.match(/"ORD_3"/g) || []).length, 1, 'duplicate exchange_id within the same page must be exported only once');
     assert.match(csv, /"'=cmd\(\)"/, 'CSV cell starting with = must be formula-escaped');
 
     // 3c) 刷新失败标记数据过期并禁用导出按钮
