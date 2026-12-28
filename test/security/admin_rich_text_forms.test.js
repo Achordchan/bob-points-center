@@ -156,6 +156,16 @@ function installFakeDom() {
   };
   doc.defaultView = fakeWindow;
 
+  const definedNavigator = typeof globalThis.navigator === 'undefined';
+  if (definedNavigator) {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'node' },
+      configurable: true,
+      writable: true,
+    });
+  }
+  fakeWindow.navigator = globalThis.navigator;
+
   globalThis.window = fakeWindow;
   globalThis.document = doc;
   globalThis.HTMLElement = FakeNode;
@@ -171,6 +181,7 @@ function installFakeDom() {
         if (v === undefined) delete globalThis[k];
         else globalThis[k] = v;
       }
+      if (definedNavigator) delete globalThis.navigator;
     },
   };
 }
@@ -244,7 +255,11 @@ function createHarnessPlugin() {
             return React.createElement(
               FormDisabledContext.Provider,
               { value: Boolean(disabled) },
-              React.createElement(FieldForm, { form, onFinish }, children),
+              React.createElement(FieldForm, {
+                form,
+                onFinish,
+                onFinishFailed: (info) => { globalThis.__BOB_TEST_HARNESS__.finishFailed.push(info); },
+              }, children),
             );
           }
           Form.useForm = FieldForm.useForm;
@@ -334,12 +349,26 @@ function createHarnessPlugin() {
   };
 }
 
-async function flushUi(times = 6) {
-  for (let i = 0; i < times; i += 1) {
+async function waitFor(condition, description, { timeoutMs = 4000, intervalMs = 15 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() <= deadline) {
+    let result = null;
     await React.act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      try {
+        result = condition();
+        lastError = null;
+      } catch (err) {
+        lastError = err;
+        result = null;
+      }
+    });
+    if (result) return result;
+    await React.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
     });
   }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}${lastError ? ` (${lastError.message})` : ''}`);
 }
 
 test('运行时受控富文本表单：公益编辑回显/提交/切换项目不串值/空内容拦截与反馈回复提交', async () => {
@@ -395,6 +424,7 @@ test('运行时受控富文本表单：公益编辑回显/提交/切换项目不
   globalThis.__BOB_TEST_HARNESS__ = {
     editors: new Map(),
     messages: [],
+    finishFailed: [],
     nextEditorId: () => ++editorSeq,
     registerClick(fn) {
       const id = ++clickSeq;
@@ -444,19 +474,30 @@ test('运行时受控富文本表单：公益编辑回显/提交/切换项目不
     await React.act(async () => {
       await handler();
     });
-    await flushUi(4);
   };
 
-  const getFieldEditor = (fieldName) => {
+  const findFieldEditor = (fieldName) => {
     const fieldWrap = findNodes(container, (n) => n.nodeType === 1 && n.getAttribute('data-form-item') === fieldName)[0];
-    assert.ok(fieldWrap, `expected Form.Item for ${fieldName}`);
+    if (!fieldWrap) return null;
     const editorNode = findNodes(fieldWrap, (n) => n.nodeType === 1 && n.getAttribute('data-testid') === 'resolved-rich-text-editor')[0];
-    assert.ok(editorNode, `expected resolved RichTextEditor inside Form.Item(${fieldName})`);
+    if (!editorNode) return null;
     const editorId = Number(editorNode.getAttribute('data-editor-id'));
     const record = globalThis.__BOB_TEST_HARNESS__.editors.get(editorId);
-    assert.ok(record, `expected editor record ${editorId}`);
+    if (!record) return null;
     return { node: editorNode, record };
   };
+
+  const waitForFieldEditor = (fieldName, expectedValue) => waitFor(
+    () => {
+      const found = findFieldEditor(fieldName);
+      if (!found) return null;
+      if (expectedValue !== undefined && found.node.getAttribute('data-value') !== expectedValue) return null;
+      return found;
+    },
+    expectedValue !== undefined
+      ? `Form.Item(${fieldName}) resolved editor with value ${expectedValue}`
+      : `Form.Item(${fieldName}) resolved editor`,
+  );
 
   try {
     const { default: Activities } = await vite.ssrLoadModule('/src/pages/Activities.jsx');
@@ -469,54 +510,62 @@ test('运行时受控富文本表单：公益编辑回显/提交/切换项目不
         me: { isSuperAdmin: true, permissions: ['activities:view', 'activities:edit'] },
       }));
     });
-    await flushUi(6);
 
-    const rowA = findNodes(container, (n) => n.nodeType === 1 && n.getAttribute('data-row-key') === 'CHARITY_A')[0];
-    const editBtnA = findNodes(rowA, (n) => n.tagName === 'BUTTON' && n.textContent === '编辑')[0];
+    const editBtnA = await waitFor(() => {
+      const rowA = findNodes(container, (n) => n.nodeType === 1 && n.getAttribute('data-row-key') === 'CHARITY_A')[0];
+      return rowA ? findNodes(rowA, (n) => n.tagName === 'BUTTON' && n.textContent === '编辑')[0] : null;
+    }, 'charity project CHARITY_A edit button');
     await clickButton(editBtnA);
-    await flushUi(6);
 
     // 验证懒加载编辑器解析后正确回显项目一原有 HTML
-    assert.equal(getFieldEditor('summary').node.getAttribute('data-value'), '<p>项目一原有简介</p>');
-    assert.equal(getFieldEditor('rules_text').node.getAttribute('data-value'), '<p>项目一原有规则</p>');
-    assert.equal(getFieldEditor('execution_note').node.getAttribute('data-value'), '<p>项目一执行进展</p>');
+    const summaryA = await waitForFieldEditor('summary', '<p>项目一原有简介</p>');
+    const rulesA = await waitForFieldEditor('rules_text', '<p>项目一原有规则</p>');
+    await waitForFieldEditor('execution_note', '<p>项目一执行进展</p>');
 
     // 编辑富文本内容并提交，校验提交载荷包含编辑后的 HTML
     await React.act(async () => {
-      getFieldEditor('summary').record.onChange('<p>更新后的项目一简介</p>');
-      getFieldEditor('rules_text').record.onChange('<p>更新后的项目一规则</p>');
+      summaryA.record.onChange('<p>更新后的项目一简介</p>');
+      rulesA.record.onChange('<p>更新后的项目一规则</p>');
     });
-    await flushUi(3);
-    assert.equal(getFieldEditor('summary').node.getAttribute('data-value'), '<p>更新后的项目一简介</p>');
+    await waitForFieldEditor('summary', '<p>更新后的项目一简介</p>');
 
-    const saveCharityBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存项目')[0];
+    const saveCharityBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存项目')[0],
+      'charity save button',
+    );
     await clickButton(saveCharityBtn);
-    await flushUi(4);
+    await waitFor(() => savedCharityPayloads.length === 1, 'charity save payload for CHARITY_A');
 
-    assert.equal(savedCharityPayloads.length, 1);
     assert.equal(savedCharityPayloads[0].project_id, 'CHARITY_A');
     assert.equal(savedCharityPayloads[0].summary, '<p>更新后的项目一简介</p>');
     assert.equal(savedCharityPayloads[0].rules_text, '<p>更新后的项目一规则</p>');
     assert.equal(savedCharityPayloads[0].execution_note, '<p>项目一执行进展</p>');
 
     // 2) 重新打开项目二，验证三个富文本字段回显项目二内容且无项目一残留
-    const rowB = findNodes(container, (n) => n.nodeType === 1 && n.getAttribute('data-row-key') === 'CHARITY_B')[0];
-    const editBtnB = findNodes(rowB, (n) => n.tagName === 'BUTTON' && n.textContent === '编辑')[0];
+    const editBtnB = await waitFor(() => {
+      const rowB = findNodes(container, (n) => n.nodeType === 1 && n.getAttribute('data-row-key') === 'CHARITY_B')[0];
+      return rowB ? findNodes(rowB, (n) => n.tagName === 'BUTTON' && n.textContent === '编辑')[0] : null;
+    }, 'charity project CHARITY_B edit button');
     await clickButton(editBtnB);
-    await flushUi(6);
 
-    assert.equal(getFieldEditor('summary').node.getAttribute('data-value'), '<p>项目二原有简介</p>');
-    assert.equal(getFieldEditor('rules_text').node.getAttribute('data-value'), '<p>项目二原有规则</p>');
-    assert.equal(getFieldEditor('execution_note').node.getAttribute('data-value'), '<p>项目二执行进展</p>');
+    const summaryB = await waitForFieldEditor('summary', '<p>项目二原有简介</p>');
+    await waitForFieldEditor('rules_text', '<p>项目二原有规则</p>');
+    await waitForFieldEditor('execution_note', '<p>项目二执行进展</p>');
 
     // 将简介改为 WangEditor 空 HTML，提交应被表单校验拦截
     await React.act(async () => {
-      getFieldEditor('summary').record.onChange('<p><br></p>');
+      summaryB.record.onChange('<p><br></p>');
     });
-    await flushUi(2);
-    const saveCharityBtnB = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存项目')[0];
+    await waitForFieldEditor('summary', '<p><br></p>');
+    const saveCharityBtnB = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存项目')[0],
+      'charity save button for CHARITY_B',
+    );
     await clickButton(saveCharityBtnB);
-    await flushUi(3);
+    await waitFor(
+      () => globalThis.__BOB_TEST_HARNESS__.finishFailed.length === 1,
+      'empty rich-text validation failure on CHARITY_B',
+    );
     assert.equal(savedCharityPayloads.length, 1, 'empty rich-text HTML should fail validation and not submit');
 
     // 3) 挂载内容运营-反馈页，打开反馈抽屉，输入富文本回复并提交
@@ -526,29 +575,26 @@ test('运行时受控富文本表单：公益编辑回显/提交/切换项目不
         me: { isSuperAdmin: true, permissions: ['content:view', 'content:edit'] },
       }));
     });
-    // Feedback 列表加载带 300ms 防抖
-    await React.act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 360));
-    });
-    await flushUi(4);
 
-    const fbRow = findNodes(container, (n) => n.nodeType === 1 && n.getAttribute('data-row-key') === '101')[0];
-    const handleBtn = findNodes(fbRow, (n) => n.tagName === 'BUTTON' && n.textContent === '处理')[0];
+    const handleBtn = await waitFor(() => {
+      const fbRow = findNodes(container, (n) => n.nodeType === 1 && n.getAttribute('data-row-key') === '101')[0];
+      return fbRow ? findNodes(fbRow, (n) => n.tagName === 'BUTTON' && n.textContent === '处理')[0] : null;
+    }, 'feedback row 101 handle button');
     await clickButton(handleBtn);
-    await flushUi(6);
 
-    assert.equal(getFieldEditor('reply').node.getAttribute('data-value'), '');
+    const replyEditor = await waitForFieldEditor('reply', '');
     await React.act(async () => {
-      getFieldEditor('reply').record.onChange('<p>已核实处理，积分已补发</p>');
+      replyEditor.record.onChange('<p>已核实处理，积分已补发</p>');
     });
-    await flushUi(3);
-    assert.equal(getFieldEditor('reply').node.getAttribute('data-value'), '<p>已核实处理，积分已补发</p>');
+    await waitForFieldEditor('reply', '<p>已核实处理，积分已补发</p>');
 
-    const sendReplyBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送回复')[0];
+    const sendReplyBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送回复')[0],
+      'feedback send reply button',
+    );
     await clickButton(sendReplyBtn);
-    await flushUi(4);
+    await waitFor(() => feedbackHandlePayloads.length === 1, 'feedback handle payload');
 
-    assert.equal(feedbackHandlePayloads.length, 1);
     assert.deepEqual(feedbackHandlePayloads[0], {
       id: 101,
       status: 'pending',

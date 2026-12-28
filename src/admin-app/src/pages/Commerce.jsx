@@ -110,7 +110,7 @@ function MallOpeningBar({ canEdit }) {
   useEffect(() => { load(); }, []);
 
   const toggleNow = () => {
-    if (!canEdit) return;
+    if (!canEdit || !loaded || loading || saving) return;
     modal.confirm({
       title: isOpen ? '立即关闭商城？' : '立即开启商城？',
       content: isOpen ? '关闭后用户将暂时无法下单。' : '开启后用户可立即下单。',
@@ -163,23 +163,28 @@ function MallOpeningBar({ canEdit }) {
     }
   };
 
+  const statusTag = !loaded
+    ? (loading ? <Tag color="processing">商城状态加载中</Tag> : <Tag color="warning">商城状态未获取</Tag>)
+    : <Tag color={isOpen ? 'green' : 'default'}>{isOpen ? '商城营业中' : '商城已关闭'}</Tag>;
+
   return <>
     <div className="mall-status-bar">
       <Space size={10} wrap>
-        <Tag color={isOpen ? 'green' : 'default'}>{isOpen ? '商城营业中' : '商城已关闭'}</Tag>
-        {autoEnabled && nextOpen && nextOpen !== '-' && (
+        {statusTag}
+        {loaded && autoEnabled && nextOpen && nextOpen !== '-' && (
           <Typography.Text type="secondary">下次开启：{nextOpen}</Typography.Text>
         )}
-        {isOpen && nextClose && nextClose !== '-' && (
+        {loaded && isOpen && nextClose && nextClose !== '-' && (
           <Typography.Text type="secondary">预计关闭：{nextClose}</Typography.Text>
         )}
       </Space>
       <Space size={10} wrap>
+        {!loaded && !loading && <Button size="small" onClick={load}>重试</Button>}
         <Switch
-          checked={isOpen}
+          checked={loaded ? isOpen : false}
           loading={saving || loading}
-          disabled={!canEdit}
-          aria-label={isOpen ? '关闭商城' : '开启商城'}
+          disabled={!canEdit || !loaded || loading || saving}
+          aria-label={!loaded ? '商城状态未获取' : (isOpen ? '关闭商城' : '开启商城')}
           onChange={toggleNow}
         />
         <Button icon={<ClockCircleOutlined />} loading={loading && !loaded} onClick={openScheduleDrawer}>定时计划</Button>
@@ -481,11 +486,11 @@ export default function Commerce({ me, onNavigate }) {
         {editing?.product_id && <span className="product-drawer-id">{editing.product_id}</span>}
       </div>}
       open={Boolean(editing)}
-      onClose={() => { setEditing(null); form.resetFields(); }}
+      onClose={() => { if (saving) return; setEditing(null); form.resetFields(); }}
       width={580}
       className="product-edit-drawer"
       footer={<div className="product-drawer-footer">
-        <Button disabled={saving} onClick={() => { setEditing(null); form.resetFields(); }}>取消</Button>
+        <Button disabled={saving} onClick={() => { if (saving) return; setEditing(null); form.resetFields(); }}>取消</Button>
         <Button type="primary" loading={saving} onClick={() => form.submit()}>保存商品</Button>
       </div>}
     >
