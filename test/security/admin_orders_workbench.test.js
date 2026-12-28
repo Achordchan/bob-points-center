@@ -354,7 +354,16 @@ function createHarnessPlugin() {
           export const Grid = { useBreakpoint: () => ({ md: true }) };
           export const Image = ({ src }) => React.createElement('img', { src });
           export const Input = ({ value, onChange }) => React.createElement('input', { value: value ?? '', onChange: (e) => onChange?.(e) });
-          Input.Search = ({ value, onChange }) => React.createElement('input', { value: value ?? '', onChange: (e) => onChange?.(e) });
+          Input.Search = ({ value, onChange, placeholder }) => {
+            const changeId = globalThis.__ORDERS_TEST__.registerClick(onChange);
+            return React.createElement('input', {
+              'data-testid': 'search-input',
+              'data-placeholder': placeholder || '',
+              'data-change-id': String(changeId),
+              value: value ?? '',
+              onChange: (e) => onChange?.(e),
+            });
+          };
           Input.TextArea = ({ value, onChange, disabled }) => React.createElement('textarea', { value: value ?? '', disabled: Boolean(disabled), onChange: (e) => onChange?.(e) });
           export const Modal = ({ open, children }) => (open ? React.createElement('div', null, children) : null);
           export const Select = ({ value, options = [], onChange, placeholder }) => {
@@ -412,6 +421,8 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
 
   let pendingPage1Mode = 'ok';
   let pendingPage2Mode = 'ok';
+  let pendingPage2Deferred = null;
+  let pendingPage2Requests = 0;
   let confirmDeferred = null;
   const confirmCalls = [];
 
@@ -457,6 +468,8 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
           };
         }
         if (pendingPage2Mode === 'fail') throw new Error('page2 failed');
+        pendingPage2Requests += 1;
+        if (pendingPage2Deferred) return pendingPage2Deferred.promise;
         return {
           data: [
             { exchange_id: 'ORD_3', product_id: 'P3', product_name: '帆布袋', bob_amount: 15, name: '赵六', userid: 'u3' },
@@ -466,7 +479,23 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
         };
       }
       if (url.startsWith('/admin/redeem/history?')) {
-        return { data: [], hasMore: false, nextCursor: '' };
+        return {
+          data: [
+            {
+              exchange_id: 'ORD_HIST_1',
+              product_id: 'P9',
+              product_name: '定制雨伞',
+              bob_amount: 40,
+              name: '员工甲',
+              userid: 'emp_001',
+              fulfilled_at: 1700005000,
+              fulfilled_name: '',
+              fulfilled_by: 'hr_verifier_88',
+            },
+          ],
+          hasMore: false,
+          nextCursor: '',
+        };
       }
       return { data: [] };
     },
@@ -605,6 +634,10 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
       () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '确认核销' && !n.disabled)[0],
       'enabled confirm redeem button for ORD_B',
     );
+    // 预检横幅不得在服务端验签前误报「校验通过」
+    assert.ok(container.textContent.includes('验签完成后再发奖'), 'preview banner must clarify server verification happens on confirm');
+    assert.ok(!container.textContent.includes('校验通过'), 'preview banner must not claim validation passed before confirm');
+
     confirmDeferred = createDeferred();
     const clickHandler = clicks.get(confirmBtn.getAttribute('data-click-id'));
     await React.act(async () => {
@@ -663,6 +696,63 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     const staleExportBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent.includes('导出'))[0];
     assert.equal(staleExportBtn.disabled, true, 'export button must be disabled while pending list is stale');
+
+    // 4) 已核销 Tab：核销人无姓名仅存在 fulfilled_by 时，按核销人 ID 搜索能正确命中
+    const historyTabBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.getAttribute('data-tab-key') === 'history')[0],
+      'history tab button',
+    );
+    await clickNode(historyTabBtn);
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-row-key') === 'ORD_HIST_1')[0],
+      'history row ORD_HIST_1',
+    );
+    const historySearch = findNodes(container, (n) => n.getAttribute('data-testid') === 'search-input')[0];
+    const onSearchChange = clicks.get(historySearch.getAttribute('data-change-id'));
+    await React.act(async () => {
+      onSearchChange({ target: { value: 'hr_verifier_88' } });
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-row-key') === 'ORD_HIST_1')[0],
+      'history row matched by fulfilled_by ID',
+    );
+
+    // 5) 离开页面（卸载 Orders）时中止进行中的多页导出，不产生后台下载
+    pendingPage1Mode = 'ok';
+    pendingPage2Mode = 'ok';
+    pendingPage2Requests = 0;
+    pendingPage2Deferred = createDeferred();
+    await React.act(async () => {
+      root.render(React.createElement(Orders, {
+        key: 'remount-unmount-check',
+        me: { isSuperAdmin: true, permissions: ['orders:view'] },
+        initialTab: 'pending',
+      }));
+    });
+    const exportBeforeUnmount = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出' && !n.disabled)[0],
+      'export button before unmount test',
+    );
+    const downloadsBefore = globalThis.__ORDERS_TEST__.downloads.length;
+    const exportClick = clicks.get(exportBeforeUnmount.getAttribute('data-click-id'));
+    let exportPromise;
+    await React.act(async () => {
+      exportPromise = exportClick();
+    });
+    await waitFor(() => pendingPage2Requests === 1, 'pending page 2 request started');
+    // 在分页请求未返回前卸载页面
+    await React.act(async () => {
+      root.render(null);
+    });
+    await React.act(async () => {
+      pendingPage2Deferred.resolve({
+        data: [{ exchange_id: 'ORD_LATE', product_id: 'P9', product_name: '迟到响应', bob_amount: 10, name: '乙', userid: 'u9' }],
+        hasMore: false,
+        nextCursor: '',
+      });
+      await exportPromise;
+    });
+    assert.equal(globalThis.__ORDERS_TEST__.downloads.length, downloadsBefore, 'unmounting Orders must cancel in-flight export download');
   } finally {
     try {
       await React.act(async () => {

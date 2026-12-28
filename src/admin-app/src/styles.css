@@ -371,7 +371,7 @@ html, body, #root { min-height: 100%; margin: 0; background: #f5f7fb; }
   font-size: 14px;
   font-weight: 600;
 }
-.redeem-ticket-banner.is-ready { background: #ecfdf5; color: #047857; }
+.redeem-ticket-banner.is-pending { background: #eff6ff; color: #1d4ed8; }
 .redeem-ticket-banner.is-warn { background: #fffbeb; color: #b45309; }
 .redeem-ticket-banner.is-error { background: #fef2f2; color: #b91c1c; }
 .redeem-ticket-content {

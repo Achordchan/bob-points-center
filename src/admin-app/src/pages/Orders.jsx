@@ -273,9 +273,9 @@ function RedeemCenter({ onRedeemed, active }) {
             </div>
           ) : order ? (
             <div className="redeem-ticket-body">
-              <div className={`redeem-ticket-banner ${isFulfilled ? 'is-warn' : 'is-ready'}`}>
-                {isFulfilled ? <ExclamationCircleFilled /> : <CheckCircleFilled />}
-                <span>{isFulfilled ? `该订单已核销（${formatTs(order.fulfilled_at)}）` : '校验通过 · 可立即发奖核销'}</span>
+              <div className={`redeem-ticket-banner ${isFulfilled ? 'is-warn' : 'is-pending'}`}>
+                {isFulfilled ? <ExclamationCircleFilled /> : <QrcodeOutlined />}
+                <span>{isFulfilled ? `该订单已核销（${formatTs(order.fulfilled_at)}）` : '已读取待核销订单 · 请点击「确认核销」验签完成后再发奖'}</span>
               </div>
               <div className="redeem-ticket-content">
                 <div className="redeem-ticket-product">
@@ -414,6 +414,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     }
   };
   useEffect(() => { load(); }, [type, reloadKey]);
+  useEffect(() => () => { loadReqIdRef.current += 1; }, []);
 
   const loadAllRemaining = async () => {
     if (!hasMore) return rowsRef.current;
@@ -421,10 +422,11 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     const reqId = ++loadReqIdRef.current;
     setLoadingAll(true);
     setLoadingMore(false);
+    const accumulated = [...rowsRef.current];
+    const initialCount = accumulated.length;
+    let cursor = nextCursor;
+    let more = hasMore;
     try {
-      let merged = [...rowsRef.current];
-      let cursor = nextCursor;
-      let more = hasMore;
       while (more) {
         if (!cursor) {
           throw new Error('缺少翻页游标，无法加载全部订单');
@@ -432,21 +434,28 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
         const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
         if (reqId !== loadReqIdRef.current) return null;
         const pageRows = data.data || [];
-        merged = [...merged, ...pageRows];
+        accumulated.push(...pageRows);
         cursor = data.nextCursor || '';
         more = Boolean(data.hasMore);
-        rowsRef.current = merged;
-        setRows(merged);
-        setNextCursor(cursor);
-        setHasMore(more);
-        if (type === 'pending') onCountChange?.(merged.length, more);
         if (more && pageRows.length === 0) {
           throw new Error('分页响应异常，请刷新后重试');
         }
       }
-      return merged;
+      rowsRef.current = accumulated;
+      setRows(accumulated);
+      setNextCursor(cursor);
+      setHasMore(more);
+      if (type === 'pending') onCountChange?.(accumulated.length, more);
+      return accumulated;
     } catch (err) {
       if (reqId === loadReqIdRef.current) {
+        if (accumulated.length > initialCount) {
+          rowsRef.current = accumulated;
+          setRows(accumulated);
+          setNextCursor(cursor);
+          setHasMore(more);
+          if (type === 'pending') onCountChange?.(accumulated.length, more);
+        }
         message.error(err?.message || '加载全部订单失败');
       }
       return null;
@@ -545,7 +554,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
       if (productFilter && productFilterKey(row) !== productFilter) return false;
       if (type === 'history' && verifierFilter && verifierText(row) !== verifierFilter) return false;
       if (!q) return true;
-      const hay = `${row.name || ''} ${row.userid || ''} ${row.exchange_id || ''} ${row.product_name || ''} ${row.product_id || ''} ${row.fulfilled_name || ''}`.toLowerCase();
+      const hay = `${row.name || ''} ${row.userid || ''} ${row.exchange_id || ''} ${row.product_name || ''} ${row.product_id || ''} ${row.fulfilled_name || ''} ${row.fulfilled_by || ''}`.toLowerCase();
       return hay.includes(q);
     });
   };
