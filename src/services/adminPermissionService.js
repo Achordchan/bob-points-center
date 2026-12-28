@@ -1,7 +1,27 @@
 import { parseCookies, verifySessionToken } from './adminSession.js';
 import { adminSessionSigningSecret, isSessionVersionValidLive } from '../utils/sessionCrypto.js';
 export const ADMIN_PERMISSION_CATALOG = [
-  { group: '首页概览', permissions: [{ key: 'dashboard:view', label: '查看首页' }] },
+  { group: '概览', permissions: [{ key: 'dashboard:view', label: '查看概览' }] },
+  { group: '商品管理', permissions: [
+    { key: 'commerce:view', label: '查看商品' },
+    { key: 'commerce:edit', label: '编辑商品与营业计划' },
+    { key: 'commerce:cdk', label: '管理 CDK', superOnly: true },
+    { key: 'commerce:delete', label: '删除商品', superOnly: true },
+  ] },
+  { group: '订单与核销', permissions: [
+    { key: 'orders:view', label: '查看订单' },
+    { key: 'orders:redeem', label: '核销订单' },
+    { key: 'orders:clear', label: '清空核销历史', superOnly: true },
+  ] },
+  { group: '考勤激励与互动活动', permissions: [
+    { key: 'activities:view', label: '查看考勤与活动' },
+    { key: 'activities:edit', label: '编辑考勤与活动' },
+  ] },
+  { group: '年会管理', permissions: [
+    { key: 'gala:view', label: '查看年会' },
+    { key: 'gala:edit', label: '配置年会（活动、奖池、名单）' },
+    { key: 'gala:operate', label: '年会现场操作（抽签、发币）' },
+  ] },
   { group: '用户与账户', permissions: [
     { key: 'users:view', label: '查看用户' },
     { key: 'users:edit', label: '编辑用户' },
@@ -9,43 +29,23 @@ export const ADMIN_PERMISSION_CATALOG = [
     { key: 'users:deduct', label: '减币' },
     { key: 'users:delete', label: '删除用户', superOnly: true },
   ] },
-  { group: '订单与核销', permissions: [
-    { key: 'orders:view', label: '查看订单' },
-    { key: 'orders:redeem', label: '核销订单' },
-    { key: 'orders:clear', label: '清空核销历史', superOnly: true },
-  ] },
-  { group: '商城与 CDK', permissions: [
-    { key: 'commerce:view', label: '查看商城' },
-    { key: 'commerce:edit', label: '编辑商品' },
-    { key: 'commerce:cdk', label: '管理 CDK' },
-    { key: 'commerce:delete', label: '删除商品', superOnly: true },
-  ] },
-  { group: '活动与公益', permissions: [
-    { key: 'activities:view', label: '查看活动' },
-    { key: 'activities:edit', label: '编辑活动' },
-  ] },
-  { group: '年会', permissions: [
-    { key: 'gala:view', label: '查看年会' },
-    { key: 'gala:edit', label: '配置年会（活动、奖池、名单）' },
-    { key: 'gala:operate', label: '年会现场操作（抽签、发币）' },
-  ] },
-  { group: '消息中心', permissions: [
-    { key: 'messages:view', label: '查看消息配置' },
-    { key: 'messages:edit', label: '编辑消息配置' },
-    { key: 'messages:test', label: '内部测试发送' },
-  ] },
-  { group: '内容运营', permissions: [
-    { key: 'content:view', label: '查看内容' },
-    { key: 'content:edit', label: '编辑内容' },
+  { group: '内容与反馈', permissions: [
+    { key: 'content:view', label: '查看内容与反馈' },
+    { key: 'content:edit', label: '编辑内容与反馈' },
     { key: 'content:delete', label: '删除内容' },
   ] },
-  { group: '系统集成', permissions: [
-    { key: 'integrations:view', label: '查看集成' },
-    { key: 'integrations:edit', label: '编辑集成' },
+  { group: '通知模板', permissions: [
+    { key: 'messages:view', label: '查看通知模板' },
+    { key: 'messages:edit', label: '编辑通知模板' },
+    { key: 'messages:test', label: '测试发送' },
+  ] },
+  { group: '系统与资源', permissions: [
+    { key: 'integrations:view', label: '查看系统与资源' },
+    { key: 'integrations:edit', label: '编辑系统与资源' },
     { key: 'integrations:export', label: '导出备份' },
     { key: 'integrations:import', label: '导入备份', superOnly: true },
   ] },
-  { group: '审计安全', permissions: [{ key: 'audit:view', label: '查看审计' }] },
+  { group: '审计与权限', permissions: [{ key: 'audit:view', label: '查看审计' }] },
 ];
 
 export const ADMIN_PERMISSION_KEYS = ADMIN_PERMISSION_CATALOG.flatMap((group) => group.permissions.map((item) => item.key));
@@ -63,7 +63,7 @@ const ROLE_DEFAULTS = [
     code: 'operator',
     name: '运营管理员',
     permissions: [
-      'dashboard:view', 'users:view', 'users:grant', 'orders:view', 'commerce:view', 'commerce:edit', 'commerce:cdk',
+      'dashboard:view', 'users:view', 'users:grant', 'orders:view', 'commerce:view', 'commerce:edit',
       'activities:view', 'activities:edit', 'gala:view', 'gala:edit', 'gala:operate', 'messages:view', 'messages:edit', 'messages:test', 'content:view', 'content:edit',
     ],
   },
@@ -171,7 +171,8 @@ export function matchPathPermission(method, path) {
   if (p.startsWith('/redeem') || p.startsWith('/orders')) return 'orders:view';
   if (p.startsWith('/mall/self/products/delete')) return 'super';
   if (p.startsWith('/mall/self/products') || p.startsWith('/mall/opening')) return m === 'GET' ? 'commerce:view' : 'commerce:edit';
-  if (p.startsWith('/cdks')) return m === 'GET' ? 'commerce:view' : 'commerce:cdk';
+  // CDK 属于隐藏能力，仅超级管理员可查看、生成、删除。
+  if (p.startsWith('/cdks')) return 'super';
   if (p.startsWith('/red-packet/history/clear') || p.startsWith('/red-packet/history/delete')) return 'super';
   if (p.startsWith('/settings/dingtalk/status')) return 'dashboard:view';
   if (p.startsWith('/settings/dingtalk/departments')) return ['integrations:view', 'activities:view'];

@@ -226,3 +226,51 @@ test('移动端弹窗跟随 visualViewport 避让输入法，转账焦点同步�
     /if \(stepAmount\) stepAmount\.classList\.remove\('hidden'\);[\s\S]*?focusWithoutScroll\(amountBox\);\s*scheduleModalViewportSync\(true\);[\s\S]*?if \(stepSearch\) stepSearch\.classList\.add\('hidden'\);/,
   );
 });
+
+test('CDK 后端权限收敛至超级管理员、迟到抵扣查询接口与权限分组一致', async () => {
+  const { matchPathPermission, SUPER_ONLY_PERMISSION_KEYS } = await import('../../src/services/adminPermissionService.js');
+  const adminIndexSource = readFileSync(fileURLToPath(new URL('../../src/routes/admin/index.js', import.meta.url)), 'utf8');
+  const settingsRouteSource = readFileSync(fileURLToPath(new URL('../../src/routes/admin/settingsRoutes.js', import.meta.url)), 'utf8');
+  const permCatalogSource = readFileSync(fileURLToPath(new URL('../../src/services/adminPermissionService.js', import.meta.url)), 'utf8');
+
+  assert.equal(SUPER_ONLY_PERMISSION_KEYS.has('commerce:cdk'), true);
+  assert.equal(matchPathPermission('GET', '/cdks'), 'super');
+  assert.equal(matchPathPermission('GET', '/cdks/products'), 'super');
+  assert.equal(matchPathPermission('POST', '/cdks/generate'), 'super');
+  assert.equal(matchPathPermission('POST', '/cdks/delete'), 'super');
+  assert.match(adminIndexSource, /sanitizeAdminProductRow/);
+  assert.match(adminIndexSource, /const effectiveCdkEnabled = isSuperAdmin/);
+  assert.match(settingsRouteSource, /router\.get\('\/settings\/late-offset\/records'/);
+
+  for (const label of ['商品管理', '考勤激励与互动活动', '年会管理', '内容与反馈', '通知模板', '系统与资源', '审计与权限']) {
+    assert.ok(permCatalogSource.includes(`group: '${label}'`), `权限目录缺少同步分组：${label}`);
+  }
+});
+
+test('公益助力记录未筛选项目时也返回全量汇总数据', async () => {
+  const { listAdminCharityContributions } = await import('../../src/services/charityService.js');
+  const fakeDb = {
+    all: async () => [{
+      id: 1,
+      project_id: 'P1',
+      project_name: '测试公益',
+      userid: 'u1',
+      user_name_snapshot: '张三',
+      bob_amount: 50,
+      created_at: 1700000000,
+    }],
+    get: async (sql, params) => {
+      assert.doesNotMatch(sql, /WHERE project_id = \?/);
+      assert.deepEqual(params, []);
+      return { total_bob_amount: 3006, donor_count: 15, contribution_count: 62 };
+    },
+  };
+  const result = await listAdminCharityContributions(fakeDb, { projectId: '', limit: 200 });
+  assert.deepEqual(result.summary, {
+    project_id: null,
+    total_bob_amount: 3006,
+    donor_count: 15,
+    contribution_count: 62,
+  });
+  assert.equal(result.rows.length, 1);
+});

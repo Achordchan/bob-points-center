@@ -546,6 +546,50 @@ export function registerAdminSettingsRoutes(router) {
     }
   });
 
+  router.get('/settings/late-offset/records', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const rawStatus = String(req.query?.status || 'all').trim();
+      const statusFilter = ['pending', 'succeeded', 'failed'].includes(rawStatus) ? rawStatus : 'all';
+      const limitNum = Number(req.query?.limit || 60);
+      const limit = Number.isFinite(limitNum) ? Math.min(200, Math.max(1, Math.floor(limitNum))) : 60;
+      const whereClause = statusFilter === 'all' ? '' : 'WHERE o.status = ?';
+      const params = statusFilter === 'all' ? [limit] : [statusFilter, limit];
+      const [rows, counts] = await Promise.all([
+        db.all(
+          `SELECT o.id, o.exchange_id, o.userid, u.name AS user_name, o.product_id, o.product_name,
+                  o.max_minutes, o.work_date, o.punch_id, o.plan_check_time, o.original_check_time,
+                  o.late_minutes, o.status, o.error_message, o.created_at, o.completed_at
+           FROM attendance_late_offsets o
+           LEFT JOIN users u ON u.userid = o.userid
+           ${whereClause}
+           ORDER BY o.created_at DESC, o.id DESC
+           LIMIT ?`,
+          params,
+        ),
+        db.get(
+          `SELECT
+             SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
+             SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded,
+             SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
+           FROM attendance_late_offsets`,
+        ),
+      ]);
+      return res.json({
+        ok: true,
+        data: rows || [],
+        summary: {
+          pending: Number(counts?.pending || 0),
+          succeeded: Number(counts?.succeeded || 0),
+          failed: Number(counts?.failed || 0),
+        },
+      });
+    } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
   router.get('/settings/attendance-reward', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     try {
