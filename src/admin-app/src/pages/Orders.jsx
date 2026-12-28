@@ -224,7 +224,7 @@ function RedeemCenter({ onRedeemed, active }) {
         userid: targetOrder.userid || result.userid || payload.userid || '-',
         product_name: targetOrder.product_name || payload.product_name || '-',
         product_image_url: targetOrder.product_image_url || '',
-        amount: orderAmount(targetOrder.product_name ? targetOrder : payload),
+        amount: orderAmount(targetOrder),
         balance: result.balance,
       };
       setSessionLogs((prev) => [entry, ...prev].slice(0, 30));
@@ -437,11 +437,16 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     const initialCount = accumulated.length;
     let cursor = nextCursor;
     let more = hasMore;
+    const seenCursors = new Set();
     try {
       while (more) {
         if (!cursor) {
           throw new Error('缺少翻页游标，无法加载全部订单');
         }
+        if (seenCursors.has(cursor)) {
+          throw new Error('翻页游标重复，已停止加载，请刷新后重试');
+        }
+        seenCursors.add(cursor);
         const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
         if (reqId !== loadReqIdRef.current) return null;
         const pageRows = data.data || [];
