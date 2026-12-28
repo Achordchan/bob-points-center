@@ -118,11 +118,18 @@ function orderIdentity(row) {
   return String(row?.exchange_id || '').trim();
 }
 
-function extractOrderPageRows(resp) {
-  if (!resp || !Array.isArray(resp.data)) {
+function parseOrderPageResponse(resp) {
+  if (!resp || !Array.isArray(resp.data) || typeof resp.hasMore !== 'boolean') {
     throw new Error('订单列表响应格式异常，请刷新后重试');
   }
-  return resp.data;
+  if (resp.nextCursor !== undefined && resp.nextCursor !== null && typeof resp.nextCursor !== 'string') {
+    throw new Error('订单列表分页游标格式异常，请刷新后重试');
+  }
+  return {
+    pageRows: resp.data,
+    nextMore: resp.hasMore,
+    nextPageCursor: typeof resp.nextCursor === 'string' ? resp.nextCursor : '',
+  };
 }
 
 function dedupeOrdersById(rows, seenIds = new Set()) {
@@ -441,9 +448,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     try {
       const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
       if (reqId !== loadReqIdRef.current) return;
-      const pageRows = extractOrderPageRows(data);
-      const nextPageCursor = data.nextCursor || '';
-      const nextMore = Boolean(data.hasMore);
+      const { pageRows, nextMore, nextPageCursor } = parseOrderPageResponse(data);
       let merged;
       if (append) {
         const seenIds = new Set(rowsRef.current.map(orderIdentity).filter(Boolean));
@@ -509,14 +514,14 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
         const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
         if (reqId !== loadReqIdRef.current) return null;
         let pageRows;
+        let nextPageCursor;
+        let nextMore;
         try {
-          pageRows = extractOrderPageRows(data);
+          ({ pageRows, nextMore, nextPageCursor } = parseOrderPageResponse(data));
         } catch (integrityErr) {
           integrityFailed = true;
           throw integrityErr;
         }
-        const nextPageCursor = data.nextCursor || '';
-        const nextMore = Boolean(data.hasMore);
         let uniqueNewRows;
         try {
           uniqueNewRows = validatePaginationPage(pageRows, {
@@ -925,8 +930,9 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
     api('/admin/redeem/pending?limit=200')
       .then((res) => {
         if (cancelled || pendingTableOwnedRef.current) return;
-        const list = dedupeOrdersById(extractOrderPageRows(res));
-        setPendingBadge({ count: list.length, hasMore: Boolean(res?.hasMore) });
+        const { pageRows, nextMore } = parseOrderPageResponse(res);
+        const list = dedupeOrdersById(pageRows);
+        setPendingBadge({ count: list.length, hasMore: nextMore });
       })
       .catch(() => {
         if (!cancelled && !pendingTableOwnedRef.current) setPendingBadge(null);
