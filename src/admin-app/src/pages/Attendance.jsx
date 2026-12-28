@@ -292,7 +292,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
               {dingtalk?.connected ? (
                 <Form.Item
                   name="departmentIds"
-                  label={deptLoadFailed ? <Space size={8}><span>部门多选</span><Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={loadDepartments}>重试加载部门</Button></Space> : '部门多选'}
+                  label={deptLoadFailed ? <Space size={8}><span>部门多选</span><Button type="link" size="small" disabled={saving} style={{ padding: 0, height: 'auto' }} onClick={loadDepartments}>重试加载部门</Button></Space> : '部门多选'}
                 >
                   <Select mode="multiple" disabled={!canEdit || saving || deptLoadFailed} placeholder={deptLoadFailed ? '部门列表加载失败，请点击重试' : '选择部门'} options={departments.map((d) => ({ value: String(d.dept_id), label: `${'　'.repeat(Number(d.depth || 0))}${d.name}` }))} />
                 </Form.Item>
