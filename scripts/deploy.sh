@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 部署到生产服务器（腾讯云香港轻量，SSH 别名 bob-hk）。
+# 部署到生产服务器（香港生产机，SSH 别名 glow-hk）。
 #
 # 流程：
 #   本机 npm run build 构建管理端
@@ -14,10 +14,10 @@
 #   DRY_RUN=1 npm run deploy       # 只预览 rsync 会改动哪些文件，不改应用目录、不重启
 #
 # 部署前建议先在服务器做一次数据库备份：
-#   ssh bob-hk 'sudo /usr/local/sbin/bob-backup.sh'
+#   ssh glow-hk 'sudo /usr/local/sbin/bob-backup.sh'
 set -euo pipefail
 
-DEPLOY_SSH="${DEPLOY_SSH:-bob-hk}"
+DEPLOY_SSH="${DEPLOY_SSH:-glow-hk}"
 DEPLOY_PATH="${DEPLOY_PATH:-/srv/bob/app}"
 DEPLOY_APP_USER="${DEPLOY_APP_USER:-bob}"
 DEPLOY_SERVICE="${DEPLOY_SERVICE:-bob}"

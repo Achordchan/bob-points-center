@@ -276,26 +276,22 @@ export async function listAdminCharityContributions(db, { projectId = '', limit 
     params,
   );
 
-  const summary = pid
-    ? await db.get(
-      `SELECT COALESCE(SUM(bob_amount), 0) AS total_bob_amount,
-          COUNT(DISTINCT userid) AS donor_count,
-          COUNT(*) AS contribution_count
-        FROM charity_contributions
-        WHERE project_id = ?`,
-      [pid],
-    )
-    : null;
+  const summary = await db.get(
+    `SELECT COALESCE(SUM(bob_amount), 0) AS total_bob_amount,
+        COUNT(DISTINCT userid) AS donor_count,
+        COUNT(*) AS contribution_count
+      FROM charity_contributions
+      ${pid ? 'WHERE project_id = ?' : ''}`,
+    pid ? [pid] : [],
+  );
 
   return {
-    summary: summary
-      ? {
-        project_id: pid,
-        total_bob_amount: Number(summary?.total_bob_amount || 0),
-        donor_count: Number(summary?.donor_count || 0),
-        contribution_count: Number(summary?.contribution_count || 0),
-      }
-      : null,
+    summary: {
+      project_id: pid || null,
+      total_bob_amount: Number(summary?.total_bob_amount || 0),
+      donor_count: Number(summary?.donor_count || 0),
+      contribution_count: Number(summary?.contribution_count || 0),
+    },
     rows: (rows || []).map((row) => ({
       id: Number(row?.id || 0),
       project_id: String(row?.project_id || ''),

@@ -2326,7 +2326,7 @@ test('路由、备份与前端静态安全约束：时间预算对账、备份�
   assert.match(redeemRoute, /message === 'order has pending late offset'[\s\S]*?status\(409\)/);
   assert.match(adminRoute, /message === 'order has pending late offset'[\s\S]*?status\(409\)/);
   assert.match(adminRoute, /err\?\.code === 'pending_late_offset'[\s\S]*?status\(409\)/);
-  assert.match(adminRoute, /SELECT id, late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = \? LIMIT 1 FOR UPDATE/);
+  assert.match(adminRoute, /SELECT id, cdk_enabled, late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = \? LIMIT 1 FOR UPDATE/);
   assert.match(adminRoute, /if \(!creating && !hasLateEnabled && !hasLateMax\)/);
   assert.match(adminRoute, /normalizeMallProductInput\(body, exists \|\| null\)/);
 

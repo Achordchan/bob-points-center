@@ -186,6 +186,19 @@ export async function resolveHostIp(host) {
   }
 }
 
+function readSystemAvailableMemoryMb() {
+  if (process.platform === 'linux') {
+    try {
+      const meminfo = readFileSync('/proc/meminfo', 'utf8');
+      const match = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+      if (match) return Math.round(Number(match[1]) / 1024);
+    } catch {
+      // 回退到 os.freemem()
+    }
+  }
+  return Math.round(os.freemem() / 1024 / 1024);
+}
+
 export async function getServerInfo(req, cfg) {
   const packageMeta = getPackageMeta();
   const interfaces = os.networkInterfaces();
@@ -196,6 +209,10 @@ export async function getServerInfo(req, cfg) {
     .filter(Boolean);
   const host = req.hostname || '';
   const cpus = os.cpus() || [];
+  const memoryTotalMb = Math.round(os.totalmem() / 1024 / 1024);
+  const memoryFreeMb = Math.round(os.freemem() / 1024 / 1024);
+  const memoryAvailableMb = readSystemAvailableMemoryMb();
+  const processMemoryMb = Math.round((process.memoryUsage?.().rss || 0) / 1024 / 1024);
   return {
     service: 'BOB 币发行管理',
     version: packageMeta.version,
@@ -216,8 +233,10 @@ export async function getServerInfo(req, cfg) {
     arch: os.arch(),
     cpu: cpus[0]?.model || '',
     cpuCores: cpus.length,
-    memoryTotalMb: Math.round(os.totalmem() / 1024 / 1024),
-    memoryFreeMb: Math.round(os.freemem() / 1024 / 1024),
+    memoryTotalMb,
+    memoryFreeMb,
+    memoryAvailableMb,
+    processMemoryMb,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
     pid: process.pid,
     uptimeSeconds: Math.floor(process.uptime()),

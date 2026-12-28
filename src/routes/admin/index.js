@@ -631,14 +631,23 @@ export function adminRouter() {
     }
   });
 
+  function sanitizeAdminProductRow(row, isSuperAdmin) {
+    if (!row || typeof row !== 'object') return row;
+    if (isSuperAdmin) return row;
+    const { cdk_enabled: _hiddenCdk, ...rest } = row;
+    return rest;
+  }
+
   router.get('/mall/self/products', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
+    const isSuperAdmin = req.adminAccess?.isSuperAdmin === true;
     try {
       res.setHeader('Cache-Control', 'no-store');
       const rows = await db.all(
         "SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at FROM mall_products ORDER BY (sort IS NULL), sort ASC, product_id COLLATE NOCASE",
       );
-      return res.json({ ok: true, count: (rows || []).length, data: rows || [] });
+      const data = (rows || []).map((row) => sanitizeAdminProductRow(row, isSuperAdmin));
+      return res.json({ ok: true, count: data.length, data });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
     }
@@ -646,6 +655,7 @@ export function adminRouter() {
 
   router.post('/mall/self/products', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
+    const isSuperAdmin = req.adminAccess?.isSuperAdmin === true;
     const publishToGroup = toBool(req.body?.publish_to_group);
     const body = req.body || {};
     const rawProductId = body?.product_id ? String(body.product_id).trim() : '';
@@ -663,12 +673,16 @@ export function adminRouter() {
         const saved = await runInTransaction(db, async (tx) => {
           const exists = rawProductId
             ? await tx.get(
-              'SELECT id, late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = ? LIMIT 1 FOR UPDATE',
+              'SELECT id, cdk_enabled, late_offset_enabled, late_offset_max_minutes FROM mall_products WHERE product_id = ? LIMIT 1 FOR UPDATE',
               [rawProductId],
             )
             : null;
           const creating = !exists?.id;
           const normalized = normalizeMallProductInput(body, exists || null);
+          // CDK 为仅超级管理员可见/可配置的隐藏能力：普通管理员不可修改既有商品的 cdk_enabled，新建商品固定为 0。
+          const effectiveCdkEnabled = isSuperAdmin
+            ? normalized.cdk_enabled
+            : (creating ? 0 : (Number(exists?.cdk_enabled) === 1 ? 1 : 0));
           if (!creating && !hasLateEnabled && !hasLateMax) {
             // 旧版管理端省略迟到抵扣两列时直接不改写对应列，避免并发编辑商品时覆写新配置。
             await tx.run(
@@ -678,7 +692,7 @@ export function adminRouter() {
                 normalized.bob_amount,
                 normalized.stock,
                 normalized.limit_per_user,
-                normalized.cdk_enabled,
+                effectiveCdkEnabled,
                 normalized.status,
                 normalized.sort,
                 normalized.image_url || null,
@@ -694,7 +708,7 @@ export function adminRouter() {
                 normalized.bob_amount,
                 normalized.stock,
                 normalized.limit_per_user,
-                normalized.cdk_enabled,
+                effectiveCdkEnabled,
                 normalized.late_offset_enabled,
                 normalized.late_offset_max_minutes,
                 normalized.status,
@@ -713,7 +727,7 @@ export function adminRouter() {
                 normalized.bob_amount,
                 normalized.stock,
                 normalized.limit_per_user,
-                normalized.cdk_enabled,
+                effectiveCdkEnabled,
                 normalized.late_offset_enabled,
                 normalized.late_offset_max_minutes,
                 normalized.status,
@@ -727,7 +741,7 @@ export function adminRouter() {
             'SELECT product_id, product_name, bob_amount, stock, limit_per_user, limit_round, cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at FROM mall_products WHERE product_id = ? LIMIT 1',
             [normalized.product_id],
           );
-          return { input: normalized, isCreate: creating, row: current };
+          return { input: { ...normalized, cdk_enabled: effectiveCdkEnabled }, isCreate: creating, row: sanitizeAdminProductRow(current, isSuperAdmin) };
         });
         input = saved.input;
         isCreate = saved.isCreate;
@@ -783,6 +797,7 @@ export function adminRouter() {
 
   router.post('/mall/self/products/limit-round', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
+    const isSuperAdmin = req.adminAccess?.isSuperAdmin === true;
     const productId = req.body?.product_id ? String(req.body.product_id).trim() : '';
     if (!productId) {
       return res.status(400).json({ error: 'missing product_id' });
@@ -796,7 +811,7 @@ export function adminRouter() {
           WHERE product_id = ?
             AND COALESCE(limit_per_user, 0) > 0
           RETURNING product_id, product_name, bob_amount, stock, limit_per_user, limit_round,
-                    cdk_enabled, status, sort, image_url, remark, created_at, updated_at`,
+                    cdk_enabled, late_offset_enabled, late_offset_max_minutes, status, sort, image_url, remark, created_at, updated_at`,
         [productId],
       );
       if (!row) {
@@ -807,7 +822,7 @@ export function adminRouter() {
         return res.status(400).json({ error: '该商品未启用限购' });
       }
       publishMallProductsChanged({ product_id: productId, reason: 'limit_round' });
-      return res.json({ ok: true, data: row });
+      return res.json({ ok: true, data: sanitizeAdminProductRow(row, isSuperAdmin) });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
     }
@@ -1165,30 +1180,108 @@ export function adminRouter() {
   router.get('/dashboard/summary', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
+    const isSuperAdmin = req.adminAccess?.isSuperAdmin === true;
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const [usersRow, balanceRow, pendingRow, fulfilledRow, productRow, cdkRow, charityRow] = await Promise.all([
+      const now = Math.floor(Date.now() / 1000);
+      const dateParts = Object.fromEntries(
+        new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Shanghai',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).formatToParts(new Date()).map((part) => [part.type, part.value]),
+      );
+      const todayDate = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+      const todayStartTs = Math.floor(Date.parse(`${todayDate}T00:00:00+08:00`) / 1000);
+      const [
+        usersRow,
+        balanceRow,
+        pendingRow,
+        fulfilledRow,
+        productRow,
+        cdkRow,
+        charityRow,
+        openingRow,
+        feedbackRow,
+        lateOffsetRow,
+        attendanceTodayRow,
+        redeemTodayRow,
+        redPacketRow,
+        auctionRow,
+        galaRow,
+      ] = await Promise.all([
         db.get('SELECT COUNT(1) AS c FROM users'),
         db.get('SELECT COALESCE(SUM(balance), 0) AS c FROM accounts'),
         db.get("SELECT COUNT(1) AS c FROM redeems WHERE fulfilled_at IS NULL AND COALESCE(product_id, '') NOT IN ('ADMIN_DEDUCT', 'API_DEDUCT')"),
         db.get("SELECT COUNT(1) AS c FROM redeems WHERE fulfilled_at IS NOT NULL AND COALESCE(hidden, 0) = 0 AND COALESCE(product_id, '') NOT IN ('ADMIN_DEDUCT', 'API_DEDUCT')"),
-        db.get("SELECT COUNT(1) AS c FROM mall_products WHERE status = 'on'"),
-        db.get("SELECT COUNT(1) AS c FROM redeem_cdks WHERE status = 'unused'"),
+        db.get(
+          `SELECT
+             SUM(CASE WHEN status = 'on' THEN 1 ELSE 0 END) AS active_count,
+             SUM(CASE WHEN status = 'on' AND stock IS NOT NULL AND stock <= 0 THEN 1 ELSE 0 END) AS sold_out_count,
+             SUM(CASE WHEN status = 'on' AND stock IS NOT NULL AND stock > 0 AND stock <= 5 THEN 1 ELSE 0 END) AS low_stock_count
+           FROM mall_products`,
+        ),
+        isSuperAdmin ? db.get("SELECT COUNT(1) AS c FROM redeem_cdks WHERE status = 'unused'") : Promise.resolve(null),
         db.get('SELECT COALESCE(SUM(bob_amount), 0) AS c FROM charity_contributions'),
+        db.get('SELECT is_open, auto_enabled, next_open_at, open_duration_minutes, open_notify_for_open_at FROM mall_opening_schedule WHERE id = 1 LIMIT 1'),
+        db.get("SELECT COUNT(1) AS c FROM user_feedback WHERE status IN ('pending', 'processing')"),
+        db.get(
+          `SELECT
+             SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+             SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded_count,
+             SUM(CASE WHEN status = 'succeeded' AND COALESCE(completed_at, created_at) >= ? THEN 1 ELSE 0 END) AS today_count
+           FROM attendance_late_offsets`,
+          [todayStartTs],
+        ),
+        db.get(
+          `SELECT COUNT(1) AS rewarded_count, COALESCE(SUM(reward_amount), 0) AS reward_amount
+           FROM attendance_reward_records
+           WHERE work_date = ? AND status = 'rewarded'`,
+          [todayDate],
+        ),
+        db.get(
+          `SELECT
+             SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_orders,
+             SUM(CASE WHEN fulfilled_at >= ? AND COALESCE(hidden, 0) = 0 THEN 1 ELSE 0 END) AS today_fulfilled
+           FROM redeems
+           WHERE COALESCE(product_id, '') NOT IN ('ADMIN_DEDUCT', 'API_DEDUCT')`,
+          [todayStartTs, todayStartTs],
+        ),
+        db.get("SELECT COUNT(1) AS c FROM red_packet_activity WHERE status IN ('scheduled', 'active') AND end_at > ?", [now]),
+        db.get("SELECT COUNT(1) AS c FROM auction_activities WHERE status IN ('scheduled', 'active') AND end_at > ?", [now]),
+        db.get("SELECT COUNT(1) AS c FROM gala_events WHERE status = 'live'"),
       ]);
       const settings = await getDingtalkConnectionSettings(db, cfg);
+      const data = {
+        users: Number(usersRow?.c || 0),
+        balanceTotal: Number(balanceRow?.c || 0),
+        pendingOrders: Number(pendingRow?.c || 0),
+        fulfilledOrders: Number(fulfilledRow?.c || 0),
+        activeProducts: Number(productRow?.active_count || 0),
+        soldOutProducts: Number(productRow?.sold_out_count || 0),
+        lowStockProducts: Number(productRow?.low_stock_count || 0),
+        charityTotal: Number(charityRow?.c || 0),
+        mallOpen: openingRow ? Number(openingRow.is_open || 0) === 1 : true,
+        pendingFeedback: Number(feedbackRow?.c || 0),
+        pendingLateOffsets: Number(lateOffsetRow?.pending_count || 0),
+        succeededLateOffsets: Number(lateOffsetRow?.succeeded_count || 0),
+        todayLateOffsets: Number(lateOffsetRow?.today_count || 0),
+        todayAttendanceRewarded: Number(attendanceTodayRow?.rewarded_count || 0),
+        todayAttendanceAmount: Number(attendanceTodayRow?.reward_amount || 0),
+        todayOrders: Number(redeemTodayRow?.today_orders || 0),
+        todayFulfilled: Number(redeemTodayRow?.today_fulfilled || 0),
+        activeRedPackets: Number(redPacketRow?.c || 0),
+        activeAuctions: Number(auctionRow?.c || 0),
+        liveGalaEvents: Number(galaRow?.c || 0),
+        dingtalk: toPublicDingtalkConnectionSettings(settings),
+      };
+      if (isSuperAdmin) {
+        data.unusedCdks = Number(cdkRow?.c || 0);
+      }
       return res.json({
         ok: true,
-        data: {
-          users: Number(usersRow?.c || 0),
-          balanceTotal: Number(balanceRow?.c || 0),
-          pendingOrders: Number(pendingRow?.c || 0),
-          fulfilledOrders: Number(fulfilledRow?.c || 0),
-          activeProducts: Number(productRow?.c || 0),
-          unusedCdks: Number(cdkRow?.c || 0),
-          charityTotal: Number(charityRow?.c || 0),
-          dingtalk: toPublicDingtalkConnectionSettings(settings),
-        },
+        data,
       });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
@@ -1314,6 +1407,7 @@ export function adminRouter() {
       res.setHeader('Cache-Control', 'no-store');
       const order = await db.get(
         `SELECT r.exchange_id, r.userid, COALESCE(u.name, '') AS name, r.product_id, r.product_name,
+                COALESCE(p.image_url, '') AS product_image_url,
                 r.bob_amount, r.fulfilled_at, r.created_at,
                 COALESCE(r.fulfilled_by, audit.actor_id, '') AS fulfilled_by,
                 COALESCE(r.fulfilled_name, audit.actor_name, '') AS fulfilled_name,
@@ -1322,6 +1416,7 @@ export function adminRouter() {
                 c.cdk_code, c.batch_id
          FROM redeems r
          LEFT JOIN users u ON u.userid = r.userid
+         LEFT JOIN mall_products p ON p.product_id = r.product_id
          LEFT JOIN redeem_cdks c ON c.redeem_exchange_id = r.exchange_id
          LEFT JOIN LATERAL (
            SELECT a.actor_id, a.actor_name
@@ -1428,6 +1523,7 @@ export function adminRouter() {
 
       const rows = await db.all(
         `SELECT r.exchange_id, r.userid, COALESCE(u.name, '') AS name, r.product_id, r.product_name,
+                COALESCE(p.image_url, '') AS product_image_url,
                 r.bob_amount, r.fulfilled_at, r.created_at,
                 COALESCE(r.fulfilled_by, audit.actor_id, '') AS fulfilled_by,
                 COALESCE(r.fulfilled_name, audit.actor_name, '') AS fulfilled_name,
@@ -1435,6 +1531,7 @@ export function adminRouter() {
                 c.product_bob_amount AS cdk_product_bob_amount
          FROM redeems r
          LEFT JOIN users u ON u.userid = r.userid
+         LEFT JOIN mall_products p ON p.product_id = r.product_id
          LEFT JOIN redeem_cdks c ON c.redeem_exchange_id = r.exchange_id
          LEFT JOIN LATERAL (
            SELECT a.actor_id, a.actor_name
@@ -1491,12 +1588,14 @@ export function adminRouter() {
 
       const rows = await db.all(
         `SELECT r.exchange_id, r.userid, COALESCE(u.name, '') AS name, r.product_id, r.product_name,
+                COALESCE(p.image_url, '') AS product_image_url,
                 r.bob_amount, r.fulfilled_at, r.created_at,
                 lower(COALESCE(r.product_name, '')) || chr(31) || lower(COALESCE(u.name, '')) || chr(31) || md5(r.exchange_id) AS queue_sort_key,
                 CASE WHEN r.exchange_id LIKE 'AUCTION_%' THEN 'auction' WHEN c.id IS NULL THEN 'purchase' ELSE 'cdk' END AS redeem_source,
                 c.product_bob_amount AS cdk_product_bob_amount
          FROM redeems r
          LEFT JOIN users u ON u.userid = r.userid
+         LEFT JOIN mall_products p ON p.product_id = r.product_id
          LEFT JOIN redeem_cdks c ON c.redeem_exchange_id = r.exchange_id
          WHERE r.fulfilled_at IS NULL
            AND COALESCE(r.product_id, '') NOT IN ('ADMIN_DEDUCT', 'API_DEDUCT')${whereCursorSql}
