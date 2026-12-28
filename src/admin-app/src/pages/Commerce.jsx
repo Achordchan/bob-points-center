@@ -391,7 +391,7 @@ export default function Commerce({ me, onNavigate }) {
               status,
               ...(canCdk ? { cdk_enabled: Number(rowCdkEnabled) === 1 ? 1 : 0 } : {}),
               late_offset_enabled: Number(row.late_offset_enabled) === 1 ? 1 : 0,
-              late_offset_max_minutes: Number(row.late_offset_enabled) === 1 ? row.late_offset_max_minutes : null,
+              late_offset_max_minutes: row.late_offset_max_minutes ?? null,
             },
           });
         }));
@@ -520,7 +520,7 @@ export default function Commerce({ me, onNavigate }) {
               <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="不限" />
             </Form.Item>
             <Form.Item label="每人限购" name="limit_per_user" style={{ marginBottom: showLimitRoundPanel ? 10 : 0 }}>
-              <InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="不限" />
+              <InputNumber min={0} precision={0} style={{ width: '100%' }} placeholder="不限" />
             </Form.Item>
           </div>
           {showLimitRoundPanel && (
