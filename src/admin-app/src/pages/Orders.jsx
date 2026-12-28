@@ -101,8 +101,15 @@ function normalizedProductName(row) {
   return String(row?.product_name || '未命名商品').trim() || '未命名商品';
 }
 
+function productFilterKey(row) {
+  const id = String(row?.product_id || '').trim();
+  if (id) return `id:${id}`;
+  return `name:${normalizedProductName(row)}`;
+}
+
 function ProductCell({ row }) {
   const thumb = String(row?.product_image_url || '').trim();
+  const productId = String(row?.product_id || '').trim();
   return (
     <div className="order-product-cell">
       {thumb
@@ -113,6 +120,7 @@ function ProductCell({ row }) {
           <Typography.Text strong>{row?.product_name || '-'}</Typography.Text>
           {isAuctionOrder(row) && <Tag color="gold">竞拍</Tag>}
         </Space>
+        {productId && <Typography.Text type="secondary" className="order-cell-mono" style={{ display: 'block' }}>{productId}</Typography.Text>}
       </div>
     </div>
   );
@@ -139,6 +147,7 @@ function RedeemCenter({ onRedeemed, active }) {
   const [preview, setPreview] = useState(null);
   const [previewError, setPreviewError] = useState('');
   const [sessionLogs, setSessionLogs] = useState([]);
+  const [sessionCount, setSessionCount] = useState(0);
   const payload = useMemo(() => parseEncodedPayload(encoded), [encoded]);
   const trimmedEncoded = encoded.trim();
 
@@ -212,6 +221,7 @@ function RedeemCenter({ onRedeemed, active }) {
         balance: result.balance,
       };
       setSessionLogs((prev) => [entry, ...prev].slice(0, 30));
+      setSessionCount((count) => count + 1);
       message.success(`已核销：${entry.name || entry.userid} · ${entry.product_name}`);
       resetScan(true);
       onRedeemed?.();
@@ -277,7 +287,10 @@ function RedeemCenter({ onRedeemed, active }) {
                       <span className="redeem-ticket-product-name">{order.product_name || '-'}</span>
                       {isAuctionOrder(order) && <Tag color="gold">竞拍竞得</Tag>}
                     </Space>
-                    <div className="redeem-ticket-amount">{amountText(orderAmount(order))}</div>
+                    <Space size={10} wrap style={{ marginTop: 4 }}>
+                      <span className="redeem-ticket-amount" style={{ marginTop: 0 }}>{amountText(orderAmount(order))}</span>
+                      {order.product_id && <Typography.Text type="secondary" className="order-cell-mono">{order.product_id}</Typography.Text>}
+                    </Space>
                   </div>
                 </div>
 
@@ -318,8 +331,8 @@ function RedeemCenter({ onRedeemed, active }) {
           <Card
             size="small"
             className="redeem-session-card"
-            title={<Space size={8}><span>本次已核销</span><Tag color="green">{sessionLogs.length} 单</Tag></Space>}
-            extra={<Button type="link" size="small" onClick={() => setSessionLogs([])}>清空列表</Button>}
+            title={<Space size={8}><span>本次已核销</span><Tag color="green">{sessionCount} 单</Tag>{sessionCount > sessionLogs.length && <Typography.Text type="secondary" style={{ fontSize: 12 }}>仅展示最近 {sessionLogs.length} 条</Typography.Text>}</Space>}
+            extra={<Button type="link" size="small" onClick={() => { setSessionLogs([]); setSessionCount(0); }}>清空列表</Button>}
           >
             <div className="redeem-session-list">
               {sessionLogs.map((item) => (
@@ -354,6 +367,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   const [verifierFilter, setVerifierFilter] = useState('');
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingAll, setLoadingAll] = useState(false);
   const [nextCursor, setNextCursor] = useState('');
   const [hasMore, setHasMore] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
@@ -363,13 +377,14 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   const rowsRef = useRef([]);
 
   const load = async ({ append = false, cursor = '' } = {}) => {
-    if (append && (loading || loadingMore)) return;
+    if (append && (loading || loadingMore || loadingAll)) return;
     const reqId = ++loadReqIdRef.current;
     if (append) {
       setLoadingMore(true);
     } else {
       setLoading(true);
       setLoadingMore(false);
+      setLoadingAll(false);
     }
     try {
       const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
@@ -394,6 +409,48 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   };
   useEffect(() => { load(); }, [type, reloadKey]);
 
+  const loadAllRemaining = async () => {
+    if (!hasMore) return rowsRef.current;
+    if (loading || loadingMore || loadingAll) return null;
+    const reqId = ++loadReqIdRef.current;
+    setLoadingAll(true);
+    setLoadingMore(false);
+    try {
+      let merged = [...rowsRef.current];
+      let cursor = nextCursor;
+      let more = hasMore;
+      while (more) {
+        if (!cursor) {
+          throw new Error('缺少翻页游标，无法加载全部订单');
+        }
+        const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
+        if (reqId !== loadReqIdRef.current) return null;
+        const pageRows = data.data || [];
+        merged = [...merged, ...pageRows];
+        cursor = data.nextCursor || '';
+        more = Boolean(data.hasMore);
+        rowsRef.current = merged;
+        setRows(merged);
+        setNextCursor(cursor);
+        setHasMore(more);
+        if (type === 'pending') onCountChange?.(merged.length, more);
+        if (more && pageRows.length === 0) {
+          throw new Error('分页响应异常，请刷新后重试');
+        }
+      }
+      return merged;
+    } catch (err) {
+      if (reqId === loadReqIdRef.current) {
+        message.error(err?.message || '加载全部订单失败');
+      }
+      return null;
+    } finally {
+      if (reqId === loadReqIdRef.current) {
+        setLoadingAll(false);
+      }
+    }
+  };
+
   const clearHistory = async () => {
     if (clearing) return;
     if (clearText !== CLEAR_HISTORY_CONFIRM) {
@@ -414,20 +471,32 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     }
   };
 
-  // 按商品聚合待领取件数，方便人事快速备货与筛选。
+  // 按商品 ID（无 ID 时按规范化名称）聚合待领取件数，避免同名不同商品被合并统计。
   const prepSummary = useMemo(() => {
     const map = new Map();
     rows.forEach((row) => {
+      const key = productFilterKey(row);
       const name = normalizedProductName(row);
-      map.set(name, (map.get(name) || 0) + 1);
+      const productId = String(row?.product_id || '').trim();
+      const existing = map.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(key, { key, productId, name, count: 1 });
+      }
     });
-    return Array.from(map.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+    const list = Array.from(map.values())
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN') || a.productId.localeCompare(b.productId));
+    const nameCounts = new Map();
+    list.forEach((item) => nameCounts.set(item.name, (nameCounts.get(item.name) || 0) + 1));
+    return list.map((item) => ({
+      ...item,
+      label: nameCounts.get(item.name) > 1 && item.productId ? `${item.name} (${item.productId})` : item.name,
+    }));
   }, [rows]);
 
   useEffect(() => {
-    if (productFilter && !prepSummary.some((item) => item.name === productFilter)) {
+    if (productFilter && !prepSummary.some((item) => item.key === productFilter)) {
       setProductFilter('');
     }
   }, [prepSummary, productFilter]);
@@ -442,25 +511,38 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     return Array.from(set).map((label) => ({ value: label, label }));
   }, [rows, type]);
 
-  const filteredRows = useMemo(() => {
+  const filterList = (list) => {
     const q = String(keyword || '').trim().toLowerCase();
-    return rows.filter((row) => {
-      if (productFilter && normalizedProductName(row) !== productFilter) return false;
+    return list.filter((row) => {
+      if (productFilter && productFilterKey(row) !== productFilter) return false;
       if (type === 'history' && verifierFilter && verifierText(row) !== verifierFilter) return false;
       if (!q) return true;
-      const hay = `${row.name || ''} ${row.userid || ''} ${row.exchange_id || ''} ${row.product_name || ''} ${row.fulfilled_name || ''}`.toLowerCase();
+      const hay = `${row.name || ''} ${row.userid || ''} ${row.exchange_id || ''} ${row.product_name || ''} ${row.product_id || ''} ${row.fulfilled_name || ''}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [keyword, productFilter, rows, type, verifierFilter]);
+  };
 
-  const exportPendingCsv = () => {
-    if (!filteredRows.length) {
+  const filteredRows = useMemo(
+    () => filterList(rows),
+    [keyword, productFilter, rows, type, verifierFilter],
+  );
+
+  const exportPendingCsv = async () => {
+    let sourceRows = rows;
+    if (hasMore) {
+      const loadedAll = await loadAllRemaining();
+      if (!loadedAll) return;
+      sourceRows = loadedAll;
+    }
+    const targetRows = filterList(sourceRows);
+    if (!targetRows.length) {
       message.info('当前没有可导出的待领取记录');
       return;
     }
-    const header = ['商品', '领取人', 'UserID', '兑换单号', '金额'].map(csvCell).join(',');
-    const body = filteredRows.map((row) => [
+    const header = ['商品', '商品ID', '领取人', 'UserID', '兑换单号', '金额'].map(csvCell).join(',');
+    const body = targetRows.map((row) => [
       row.product_name || '',
+      row.product_id || '',
       row.name || '',
       row.userid || '',
       row.exchange_id || '',
@@ -470,7 +552,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     const pad = (v) => String(v).padStart(2, '0');
     const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
     downloadText(`待领备货清单_${stamp}.csv`, `\uFEFF${[header, ...body].join('\n')}`);
-    message.success(`已导出 ${filteredRows.length} 条待领记录`);
+    message.success(`已导出 ${targetRows.length} 条待领记录`);
   };
 
   const columns = [];
@@ -504,7 +586,16 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
       {type === 'pending' && prepSummary.length > 0 && (
         <div className="pending-prep-bar">
           <div className="pending-prep-head">
-            <span className="pending-prep-title">待领备货汇总</span>
+            <Space size={8} wrap>
+              <span className="pending-prep-title">
+                {hasMore ? `待领备货汇总（仅已加载 ${rows.length} 单）` : '待领备货汇总'}
+              </span>
+              {hasMore && (
+                <Button type="link" size="small" loading={loadingAll} disabled={loading || loadingMore} onClick={loadAllRemaining} style={{ paddingInline: 0 }}>
+                  加载全部待领
+                </Button>
+              )}
+            </Space>
             {productFilter && <Button type="link" size="small" onClick={() => setProductFilter('')}>显示全部</Button>}
           </div>
           <div className="pending-prep-chips">
@@ -519,12 +610,12 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             {prepSummary.map((item) => (
               <button
                 type="button"
-                key={item.name}
-                className={`prep-chip${productFilter === item.name ? ' is-active' : ''}`}
-                onClick={() => setProductFilter((cur) => (cur === item.name ? '' : item.name))}
+                key={item.key}
+                className={`prep-chip${productFilter === item.key ? ' is-active' : ''}`}
+                onClick={() => setProductFilter((cur) => (cur === item.key ? '' : item.key))}
               >
-                <span>{item.name}</span>
-                <b>×{item.count}</b>
+                <span>{item.label}</span>
+                <b>×{item.count}{hasMore ? '+' : ''}</b>
               </button>
             ))}
           </div>
@@ -549,7 +640,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
                   style={{ width: 170 }}
                   value={productFilter || undefined}
                   onChange={(v) => setProductFilter(v || '')}
-                  options={prepSummary.map((item) => ({ value: item.name, label: `${item.name} (${item.count})` }))}
+                  options={prepSummary.map((item) => ({ value: item.key, label: `${item.label} (${item.count})` }))}
                 />
               )}
               {type === 'history' && verifierOptions.length > 0 && (
@@ -566,8 +657,8 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             </Space>
             <Space wrap>
               {type === 'pending' && (
-                <Button icon={<DownloadOutlined />} disabled={!filteredRows.length} onClick={exportPendingCsv}>
-                  导出备货清单
+                <Button icon={<DownloadOutlined />} loading={loadingAll} disabled={loading || loadingMore || (!filteredRows.length && !hasMore)} onClick={exportPendingCsv}>
+                  {hasMore ? '加载全部并导出' : '导出备货清单'}
                 </Button>
               )}
               {type === 'history' && me?.isSuperAdmin && (
@@ -584,7 +675,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             scroll={{ x: type === 'history' ? 960 : 760 }}
             columns={columns}
           />
-          {hasMore && <Button block loading={loadingMore} onClick={() => load({ append: true, cursor: nextCursor })}>加载更多</Button>}
+          {hasMore && <Button block loading={loadingMore} disabled={loading || loadingAll} onClick={() => load({ append: true, cursor: nextCursor })}>加载更多</Button>}
         </Space>
         <Modal
           title="清空已核销历史"
@@ -611,6 +702,7 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
   const [detail, setDetail] = useState(null);
   const [redeemVersion, setRedeemVersion] = useState(0);
   const [pendingBadge, setPendingBadge] = useState(null);
+  const pendingTableOwnedRef = useRef(false);
   const detailReqIdRef = useRef(0);
   const open = async (id) => {
     const reqId = ++detailReqIdRef.current;
@@ -632,17 +724,22 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
   }, [initialTab, validKeysSignature]);
 
   useEffect(() => {
-    if (activeTab === 'pending') return undefined;
+    if (activeTab === 'pending' || pendingTableOwnedRef.current) return undefined;
     let cancelled = false;
     api('/admin/redeem/pending?limit=200')
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || pendingTableOwnedRef.current) return;
         const list = Array.isArray(res?.data) ? res.data : [];
         setPendingBadge({ count: list.length, hasMore: Boolean(res?.hasMore) });
       })
       .catch(() => null);
     return () => { cancelled = true; };
   }, [activeTab, redeemVersion]);
+
+  const handlePendingCountChange = (count, hasMore) => {
+    pendingTableOwnedRef.current = true;
+    setPendingBadge({ count, hasMore });
+  };
 
   const items = [];
   if (canRedeem) {
@@ -659,7 +756,11 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
         <Space size={6}>
           <span>待领取</span>
           {pendingBadge && pendingBadge.count > 0 && (
-            <Badge count={pendingBadge.hasMore ? `${pendingBadge.count}+` : pendingBadge.count} color="#d97706" />
+            <Badge
+              count={pendingBadge.hasMore ? `${pendingBadge.count}+` : pendingBadge.count}
+              overflowCount={999999}
+              color="#d97706"
+            />
           )}
         </Space>
       ),
@@ -669,7 +770,7 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
           onOpen={open}
           reloadKey={redeemVersion}
           me={me}
-          onCountChange={(count, hasMore) => setPendingBadge({ count, hasMore })}
+          onCountChange={handlePendingCountChange}
         />
       ),
     },

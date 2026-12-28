@@ -187,7 +187,7 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
   const rafRef = useRef(0);
   const scanningRef = useRef(false);
   const busyFrameRef = useRef(false);
-  const scanSessionRef = useRef(0);
+  const opGenRef = useRef(0);
   const activeRef = useRef(active);
   const disabledRef = useRef(disabled);
   const mountedRef = useRef(true);
@@ -199,10 +199,14 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
   activeRef.current = active;
   disabledRef.current = disabled;
 
-  const stopCamera = useCallback(() => {
-    scanSessionRef.current += 1;
+  const stopCamera = useCallback((invalidateOp = true) => {
+    if (invalidateOp) {
+      opGenRef.current += 1;
+      if (mountedRef.current) setDetecting(false);
+    }
     scanningRef.current = false;
-    setScanning(false);
+    busyFrameRef.current = false;
+    if (mountedRef.current) setScanning(false);
     if (rafRef.current) {
       window.cancelAnimationFrame(rafRef.current);
       rafRef.current = 0;
@@ -238,13 +242,16 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
     return true;
   }, [message, onEncodedChange]);
 
-  const scanFrame = useCallback(async () => {
-    if (!scanningRef.current) return;
+  const scanFrame = useCallback(async (gen) => {
+    if (!scanningRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return;
     const video = videoRef.current;
     if (video && video.readyState >= 2 && video.videoWidth > 0 && !busyFrameRef.current) {
       busyFrameRef.current = true;
       try {
         const value = await detectFromImageSource(video);
+        if (!scanningRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
+          return;
+        }
         if (value) {
           stopCamera();
           applyDetected(value);
@@ -253,22 +260,25 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
       } catch {
         // 连续扫码中，当前帧没有二维码时继续下一帧。
       } finally {
-        busyFrameRef.current = false;
+        if (gen === opGenRef.current) {
+          busyFrameRef.current = false;
+        }
       }
     }
-    if (scanningRef.current) {
-      rafRef.current = window.requestAnimationFrame(scanFrame);
+    if (scanningRef.current && gen === opGenRef.current && activeRef.current && !disabledRef.current) {
+      rafRef.current = window.requestAnimationFrame(() => { scanFrame(gen); });
     }
   }, [applyDetected, stopCamera]);
 
   const startCameraScan = async () => {
     if (detecting || disabledRef.current || !activeRef.current) return;
     stopCamera();
-    const sessionId = ++scanSessionRef.current;
+    if (encoded.trim()) onEncodedChange('');
+    const gen = ++opGenRef.current;
     setDetecting(true);
     try {
       const ddResult = await tryDingtalkScan();
-      if (!mountedRef.current || sessionId !== scanSessionRef.current || !activeRef.current || disabledRef.current) return;
+      if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return;
       if (ddResult.attempted) {
         if (ddResult.value) applyDetected(ddResult.value);
         return;
@@ -286,7 +296,7 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
       } catch {
         stream = await getCameraStreamWithTimeout({ video: true, audio: false });
       }
-      if (!mountedRef.current || sessionId !== scanSessionRef.current || !activeRef.current || disabledRef.current) {
+      if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
         stream?.getTracks().forEach((track) => track.stop());
         return;
       }
@@ -294,69 +304,86 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
       scanningRef.current = true;
       setScanning(true);
       await new Promise((resolve) => window.requestAnimationFrame(resolve));
-      if (!mountedRef.current || sessionId !== scanSessionRef.current || !activeRef.current || disabledRef.current) {
-        stopCamera();
+      if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) {
+        stopCamera(false);
         return;
       }
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
       }
-      if (scanningRef.current && sessionId === scanSessionRef.current) {
-        rafRef.current = window.requestAnimationFrame(scanFrame);
+      if (scanningRef.current && gen === opGenRef.current && activeRef.current && !disabledRef.current) {
+        rafRef.current = window.requestAnimationFrame(() => { scanFrame(gen); });
       }
     } catch (err) {
-      if (sessionId === scanSessionRef.current) {
+      if (gen === opGenRef.current) {
         stopCamera();
         message.warning(formatBrowserPermissionError(err, '摄像头'));
       }
     } finally {
-      if (mountedRef.current && sessionId === scanSessionRef.current) {
+      if (mountedRef.current && gen === opGenRef.current) {
         setDetecting(false);
       }
     }
   };
 
   const handleFile = useCallback(async (file) => {
-    if (disabledRef.current) return false;
+    if (disabledRef.current || !activeRef.current) return false;
     stopCamera();
+    const gen = ++opGenRef.current;
     setDetecting(true);
     try {
       const value = await detectFromFile(file);
+      if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return false;
       applyDetected(value, '二维码图片识别成功');
     } catch (err) {
-      message.warning(err.message || '未识别到二维码');
+      if (mountedRef.current && gen === opGenRef.current && activeRef.current) {
+        message.warning(err.message || '未识别到二维码');
+      }
     } finally {
-      if (mountedRef.current) setDetecting(false);
+      if (mountedRef.current && gen === opGenRef.current) setDetecting(false);
     }
     return false;
   }, [applyDetected, message, stopCamera]);
 
   const readClipboard = async () => {
-    if (detecting || disabledRef.current) return;
+    if (detecting || disabledRef.current || !activeRef.current) return;
     if (!navigator.clipboard?.read) {
       message.warning('请直接按 Ctrl/Cmd + V 粘贴二维码截图');
       return;
     }
+    stopCamera();
+    const gen = ++opGenRef.current;
     setDetecting(true);
     try {
       const items = await navigator.clipboard.read();
+      if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return;
       for (const item of items) {
         const imageType = item.types.find((type) => type.startsWith('image/'));
         if (imageType) {
-          applyDetected(await detectFromFile(await item.getType(imageType)), '已识别剪贴板二维码');
+          const blob = await item.getType(imageType);
+          if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return;
+          const decoded = await detectFromFile(blob);
+          if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return;
+          applyDetected(decoded, '已识别剪贴板二维码');
           return;
         }
         if (item.types.includes('text/plain')) {
-          const text = await (await item.getType('text/plain')).text();
+          const textBlob = await item.getType('text/plain');
+          const text = await textBlob.text();
+          if (!mountedRef.current || gen !== opGenRef.current || !activeRef.current || disabledRef.current) return;
           if (applyDetected(text, '已读取核销码')) return;
         }
       }
-      message.warning('剪贴板中没有二维码图片或核销码');
+      if (mountedRef.current && gen === opGenRef.current) {
+        message.warning('剪贴板中没有二维码图片或核销码');
+      }
     } catch (err) {
-      message.warning(formatBrowserPermissionError(err, '剪贴板'));
+      if (mountedRef.current && gen === opGenRef.current && activeRef.current) {
+        message.warning(formatBrowserPermissionError(err, '剪贴板'));
+      }
     } finally {
-      if (mountedRef.current) setDetecting(false);
+      if (mountedRef.current && gen === opGenRef.current) setDetecting(false);
     }
   };
 
@@ -380,12 +407,13 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
       const text = event.clipboardData?.getData('text/plain');
       if (text && text.trim().length >= 16) {
         event.preventDefault();
+        stopCamera();
         applyDetected(text, '已粘贴核销码');
       }
     };
     window.addEventListener('paste', onGlobalPaste);
     return () => window.removeEventListener('paste', onGlobalPaste);
-  }, [active, applyDetected, disabled, handleFile]);
+  }, [active, applyDetected, disabled, handleFile, stopCamera]);
 
   const handleDrop = async (event) => {
     event.preventDefault();
@@ -465,7 +493,10 @@ export default function RedeemScanner({ encoded, onEncodedChange, active = true,
             <Input.TextArea
               value={encoded}
               disabled={disabled}
-              onChange={(event) => onEncodedChange(event.target.value)}
+              onChange={(event) => {
+                stopCamera();
+                onEncodedChange(event.target.value);
+              }}
               placeholder="粘贴核销码后自动识别"
               rows={2}
               allowClear
