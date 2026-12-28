@@ -20,7 +20,7 @@ function normalizeEncoded(raw) {
 }
 
 function isPermissionDeniedOrTimeout(error) {
-  const lower = String(error?.name || error?.message || error || '').trim().toLowerCase();
+  const lower = `${error?.name || ''} ${error?.message || ''} ${error || ''}`.trim().toLowerCase();
   return lower.includes('notallowederror')
     || lower.includes('permission denied')
     || lower.includes('permission dismissed')
@@ -28,8 +28,7 @@ function isPermissionDeniedOrTimeout(error) {
 }
 
 function formatBrowserPermissionError(error, actionText) {
-  const raw = String(error?.name || error?.message || error || '').trim();
-  const lower = raw.toLowerCase();
+  const lower = `${error?.name || ''} ${error?.message || ''} ${error || ''}`.trim().toLowerCase();
   if (lower.includes('notallowederror') || lower.includes('permission denied') || lower.includes('permission dismissed')) {
     return `${actionText}权限未开启，请在浏览器地址栏允许后重试。`;
   }
@@ -97,6 +96,7 @@ async function tryDingtalkScan() {
 
 async function getCameraStreamWithTimeout(constraints, timeoutMs = 30000) {
   let timedOut = false;
+  let timer = 0;
   const request = navigator.mediaDevices.getUserMedia(constraints)
     .then((stream) => {
       if (timedOut) {
@@ -110,14 +110,18 @@ async function getCameraStreamWithTimeout(constraints, timeoutMs = 30000) {
       throw err;
     });
   const timeout = new Promise((resolve) => {
-    window.setTimeout(() => {
+    timer = window.setTimeout(() => {
       timedOut = true;
       resolve(null);
     }, timeoutMs);
   });
-  const stream = await Promise.race([request, timeout]);
-  if (!stream) throw new Error('摄像头授权超时，请重新点击扫码');
-  return stream;
+  try {
+    const stream = await Promise.race([request, timeout]);
+    if (!stream) throw new Error('摄像头授权超时，请重新点击扫码');
+    return stream;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 async function createDetector() {

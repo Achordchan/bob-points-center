@@ -502,10 +502,10 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   }, [rows]);
 
   useEffect(() => {
-    if (productFilter && !prepSummary.some((item) => item.key === productFilter)) {
+    if (!hasMore && !stale && productFilter && !prepSummary.some((item) => item.key === productFilter)) {
       setProductFilter('');
     }
-  }, [prepSummary, productFilter]);
+  }, [hasMore, prepSummary, productFilter, stale]);
 
   const verifierOptions = useMemo(() => {
     if (type !== 'history') return [];
@@ -518,9 +518,25 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   }, [rows, type]);
 
   useEffect(() => {
-    if (verifierFilter && !verifierOptions.some((item) => item.value === verifierFilter)) {
+    if (!hasMore && !stale && verifierFilter && !verifierOptions.some((item) => item.value === verifierFilter)) {
       setVerifierFilter('');
     }
+  }, [hasMore, stale, verifierFilter, verifierOptions]);
+
+  const historyProductOptions = useMemo(() => {
+    const opts = prepSummary.map((item) => ({ value: item.key, label: `${item.label} (${item.count})` }));
+    if (productFilter && !opts.some((opt) => opt.value === productFilter)) {
+      opts.unshift({ value: productFilter, label: `${productFilter.replace(/^(id|name):/, '')} (已选)` });
+    }
+    return opts;
+  }, [prepSummary, productFilter]);
+
+  const historyVerifierOptions = useMemo(() => {
+    const opts = [...verifierOptions];
+    if (verifierFilter && !opts.some((opt) => opt.value === verifierFilter)) {
+      opts.unshift({ value: verifierFilter, label: `${verifierFilter} (已选)` });
+    }
+    return opts;
   }, [verifierFilter, verifierOptions]);
 
   const filterList = (list) => {
@@ -607,7 +623,7 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
           action={<Button size="small" loading={loading} onClick={() => load()}>重新加载</Button>}
         />
       )}
-      {type === 'pending' && prepSummary.length > 0 && (
+      {type === 'pending' && (prepSummary.length > 0 || Boolean(productFilter)) && (
         <div className="pending-prep-bar">
           <div className="pending-prep-head">
             <Space size={8} wrap>
@@ -631,6 +647,16 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
               <span>全部待领</span>
               <b>{rows.length}{hasMore ? '+' : ''}</b>
             </button>
+            {productFilter && !prepSummary.some((item) => item.key === productFilter) && (
+              <button
+                type="button"
+                className="prep-chip is-active"
+                onClick={() => setProductFilter('')}
+              >
+                <span>{productFilter.replace(/^(id|name):/, '')}</span>
+                <b>已选</b>
+              </button>
+            )}
             {prepSummary.map((item) => (
               <button
                 type="button"
@@ -646,6 +672,15 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
         </div>
       )}
 
+      {type === 'history' && hasMore && (
+        <Alert
+          type="info"
+          showIcon
+          message={`当前仅加载了 ${rows.length} 条已核销记录，搜索与筛选仅覆盖已加载数据`}
+          action={<Button size="small" loading={loadingAll} disabled={stale || loading || loadingMore} onClick={loadAllRemaining}>加载全部历史</Button>}
+        />
+      )}
+
       <Card>
         <Space direction="vertical" style={{ width: '100%' }} size={12}>
           <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
@@ -657,24 +692,24 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
                 onChange={(e) => setKeyword(e.target.value)}
                 style={{ width: 290 }}
               />
-              {type === 'history' && prepSummary.length > 0 && (
+              {type === 'history' && historyProductOptions.length > 0 && (
                 <Select
                   allowClear
                   placeholder="按商品筛选"
                   style={{ width: 170 }}
                   value={productFilter || undefined}
                   onChange={(v) => setProductFilter(v || '')}
-                  options={prepSummary.map((item) => ({ value: item.key, label: `${item.label} (${item.count})` }))}
+                  options={historyProductOptions}
                 />
               )}
-              {type === 'history' && verifierOptions.length > 0 && (
+              {type === 'history' && historyVerifierOptions.length > 0 && (
                 <Select
                   allowClear
                   placeholder="按核销人筛选"
                   style={{ width: 170 }}
                   value={verifierFilter || undefined}
                   onChange={(v) => setVerifierFilter(v || '')}
-                  options={verifierOptions}
+                  options={historyVerifierOptions}
                 />
               )}
               <Button onClick={() => load()} loading={loading}>刷新</Button>
@@ -694,7 +729,15 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
             rowKey="exchange_id"
             loading={loading}
             dataSource={filteredRows}
-            locale={{ emptyText: <Empty description={type === 'pending' ? '当前没有待领取订单' : '暂无已核销记录'} /> }}
+            locale={{
+              emptyText: (
+                <Empty
+                  description={hasMore && (keyword || productFilter || verifierFilter)
+                    ? `当前已加载的 ${rows.length} 条记录中无匹配项，可点击上方加载全部后再查`
+                    : (type === 'pending' ? '当前没有待领取订单' : '暂无已核销记录')}
+                />
+              ),
+            }}
             pagination={localTablePagination('单', 30)}
             scroll={{ x: type === 'history' ? 960 : 760 }}
             columns={columns}
@@ -756,7 +799,9 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
         const list = Array.isArray(res?.data) ? res.data : [];
         setPendingBadge({ count: list.length, hasMore: Boolean(res?.hasMore) });
       })
-      .catch(() => null);
+      .catch(() => {
+        if (!cancelled && !pendingTableOwnedRef.current) setPendingBadge(null);
+      });
     return () => { cancelled = true; };
   }, [activeTab, redeemVersion]);
 
