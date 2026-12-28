@@ -463,6 +463,15 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
         const isPage2 = url.includes('cursor=');
         if (!isPage2) {
           if (pendingPage1Mode === 'fail') throw new Error('network down');
+          if (pendingPage1Mode === 'updated') {
+            return {
+              data: [
+                { exchange_id: 'ORD_FRESH', product_id: 'P8', product_name: '最新下单礼盒', bob_amount: 50, name: '新同事', userid: 'u8' },
+              ],
+              hasMore: false,
+              nextCursor: '',
+            };
+          }
           return {
             data: [
               { exchange_id: 'ORD_1 ', product_id: '00123', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: '02396660622119994766' },
@@ -807,6 +816,18 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     assert.match(csv, /"'=cmd\(\)"/, 'CSV cell starting with = must be formula-escaped');
     assert.match(csv, /"00123\t"/, 'leading-zero product ID must preserve exact text in spreadsheets without formulas');
     assert.match(csv, /"02396660622119994766\t"/, 'long numeric DingTalk user ID must preserve exact digits in spreadsheets without formulas');
+
+    // 3b-2) 若其他同事在导出前核销了旧单并产生了新单，再次导出会从首页重拉最新队列而非导出旧缓存
+    pendingPage1Mode = 'updated';
+    const exportUpdatedBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '导出备货清单' && !n.disabled)[0],
+      'export button after all pages loaded',
+    );
+    await clickNode(exportUpdatedBtn);
+    await waitFor(() => globalThis.__ORDERS_TEST__.downloads.length === 2, 'freshly refreshed CSV download');
+    const freshCsv = globalThis.__ORDERS_TEST__.downloads[1].text;
+    assert.match(freshCsv, /"ORD_FRESH"/, 'export must include orders added after initial load');
+    assert.doesNotMatch(freshCsv, /"ORD_2"/, 'export must exclude orders redeemed by another operator before export');
 
     // 3c) 刷新失败标记数据过期并禁用导出按钮
     pendingPage1Mode = 'fail';

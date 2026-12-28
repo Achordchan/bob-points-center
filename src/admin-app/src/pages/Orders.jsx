@@ -481,30 +481,33 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
   useEffect(() => { load(); }, [type, reloadKey]);
   useEffect(() => () => { loadReqIdRef.current += 1; }, []);
 
-  const loadAllRemaining = async () => {
-    if (!hasMore) return rowsRef.current;
+  const loadAllRemaining = async ({ fromScratch = false } = {}) => {
+    if (!fromScratch && !hasMore) return rowsRef.current;
     if (loading || loadingMore || loadingAll) return null;
     const reqId = ++loadReqIdRef.current;
     setLoadingAll(true);
     setLoadingMore(false);
-    const accumulated = [...rowsRef.current];
+    const accumulated = fromScratch ? [] : [...rowsRef.current];
     const initialCount = accumulated.length;
     const seenIds = new Set(accumulated.map(orderIdentity).filter(Boolean));
-    let cursor = nextCursor;
-    let more = hasMore;
+    let cursor = fromScratch ? '' : nextCursor;
+    let more = true;
     const seenCursors = new Set();
     let integrityFailed = false;
+    let fetchedAnyPage = false;
     try {
       while (more) {
-        if (!cursor) {
-          integrityFailed = true;
-          throw new Error('缺少翻页游标，无法加载全部订单');
+        if (fetchedAnyPage || !fromScratch) {
+          if (!cursor) {
+            integrityFailed = true;
+            throw new Error('缺少翻页游标，无法加载全部订单');
+          }
+          if (seenCursors.has(cursor)) {
+            integrityFailed = true;
+            throw new Error('翻页游标重复，已停止加载，请刷新后重试');
+          }
+          seenCursors.add(cursor);
         }
-        if (seenCursors.has(cursor)) {
-          integrityFailed = true;
-          throw new Error('翻页游标重复，已停止加载，请刷新后重试');
-        }
-        seenCursors.add(cursor);
         const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
         if (reqId !== loadReqIdRef.current) return null;
         let uniqueNewRows;
@@ -521,18 +524,23 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
           if (id) seenIds.add(id);
           accumulated.push(row);
         }
+        fetchedAnyPage = true;
         cursor = nextPageCursor;
         more = nextMore;
       }
       rowsRef.current = accumulated;
       setRows(accumulated);
+      setStale(false);
       setNextCursor(cursor);
       setHasMore(more);
       if (type === 'pending') onCountChange?.(accumulated.length, more);
       return accumulated;
     } catch (err) {
       if (reqId === loadReqIdRef.current) {
-        if (!integrityFailed && accumulated.length > initialCount && (!more || Boolean(cursor))) {
+        if (fromScratch && !fetchedAnyPage) {
+          setStale(true);
+          if (type === 'pending') onCountChange?.(null, false);
+        } else if (!fromScratch && !integrityFailed && accumulated.length > initialCount && (!more || Boolean(cursor))) {
           rowsRef.current = accumulated;
           setRows(accumulated);
           setNextCursor(cursor);
@@ -658,13 +666,9 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
       message.warning('当前待领数据已过期，请先刷新列表后再导出');
       return;
     }
-    let sourceRows = rows;
-    if (hasMore) {
-      const loadedAll = await loadAllRemaining();
-      if (!loadedAll) return;
-      sourceRows = loadedAll;
-    }
-    const targetRows = filterList(sourceRows);
+    const freshRows = await loadAllRemaining({ fromScratch: true });
+    if (!freshRows) return;
+    const targetRows = filterList(freshRows);
     if (!targetRows.length) {
       message.info('当前没有可导出的待领取记录');
       return;
