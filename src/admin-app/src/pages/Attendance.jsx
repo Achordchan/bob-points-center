@@ -140,9 +140,9 @@ function AttendanceRewardTab({ dingtalk, me }) {
   const loadStatus = async (nextDays = daysRef.current, { clearExisting = false } = {}) => {
     const reqId = ++statusReqIdRef.current;
     setStatusLoading(true);
+    setStatusLoaded(false);
     if (clearExisting) {
       setSummaryRows([]);
-      setStatusLoaded(false);
     }
     try {
       const data = await api(`/admin/settings/attendance-reward/status?days=${nextDays}`);
@@ -266,27 +266,27 @@ function AttendanceRewardTab({ dingtalk, me }) {
     <Card title="打卡奖励规则" extra={canEdit ? <Space><Button danger loading={saving} disabled={loading || saving} onClick={resetSettings}>恢复默认</Button><Button type="primary" loading={saving} disabled={loading || !loaded || saving} onClick={() => form.submit()}>保存</Button></Space> : null} loading={loading}>
       <Form form={form} layout="vertical" disabled={!canEdit || saving} onFinish={save} className="attendance-settings-form">
         <Row gutter={[16, 8]} align="middle">
-          <Col xs={24} md={8} lg={6}><Form.Item name="enabled" label="启用打卡奖励" valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item></Col>
-          <Col xs={24} md={8} lg={6}><Form.Item name="testMode" label="测试模式" valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item></Col>
-          <Col xs={24} md={8} lg={6}><Form.Item name="onlyCheckin" label="仅上班打卡" valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item></Col>
+          <Col xs={24} md={8} lg={6}><Form.Item name="enabled" label="启用打卡奖励" valuePropName="checked"><Switch /></Form.Item></Col>
+          <Col xs={24} md={8} lg={6}><Form.Item name="testMode" label="测试模式" valuePropName="checked"><Switch /></Form.Item></Col>
+          <Col xs={24} md={8} lg={6}><Form.Item name="onlyCheckin" label="仅上班打卡" valuePropName="checked"><Switch /></Form.Item></Col>
           <Col xs={24} md={8} lg={6}><Form.Item name="startDate" label="生效日期"><Input type="date" readOnly={!canEdit} /></Form.Item></Col>
         </Row>
         <Row gutter={[16, 8]}>
           <Col xs={24} sm={12} lg={6}><Form.Item name="workStartTime" label="上班时间"><Input placeholder="08:30" readOnly={!canEdit} /></Form.Item></Col>
-          <Col xs={24} sm={12} lg={6}><Form.Item name="lateGraceMinutes" label="宽限分钟数"><InputNumber min={0} precision={0} disabled={!canEdit} style={{ width: '100%' }} /></Form.Item></Col>
-          <Col xs={24} sm={12} lg={6}><Form.Item name="maxPerDay" label="每日上限"><InputNumber min={1} precision={0} disabled={!canEdit} style={{ width: '100%' }} /></Form.Item></Col>
+          <Col xs={24} sm={12} lg={6}><Form.Item name="lateGraceMinutes" label="宽限分钟数"><InputNumber min={0} precision={0} style={{ width: '100%' }} /></Form.Item></Col>
+          <Col xs={24} sm={12} lg={6}><Form.Item name="maxPerDay" label="每日上限"><InputNumber min={1} precision={0} style={{ width: '100%' }} /></Form.Item></Col>
           <Col xs={24} sm={12} lg={6}>
             <Form.Item label="奖励范围（BOB）">
               <div className="range-number-pair">
-                <Form.Item name="rewardMin" noStyle><InputNumber min={1} precision={0} disabled={!canEdit} style={{ width: '100%' }} placeholder="最小" /></Form.Item>
+                <Form.Item name="rewardMin" noStyle><InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="最小" /></Form.Item>
                 <span className="range-number-sep">~</span>
-                <Form.Item name="rewardMax" noStyle><InputNumber min={1} precision={0} disabled={!canEdit} style={{ width: '100%' }} placeholder="最大" /></Form.Item>
+                <Form.Item name="rewardMax" noStyle><InputNumber min={1} precision={0} style={{ width: '100%' }} placeholder="最大" /></Form.Item>
               </div>
             </Form.Item>
           </Col>
         </Row>
         <Row gutter={[16, 8]}>
-          <Col xs={24} md={8} lg={6}><Form.Item label="适用部门"><Select value={mode} onChange={setMode} disabled={!canEdit} options={[{ value: 'all', label: '全部部门' }, { value: 'selected', label: '指定部门' }]} /></Form.Item></Col>
+          <Col xs={24} md={8} lg={6}><Form.Item label="适用部门"><Select value={mode} onChange={setMode} options={[{ value: 'all', label: '全部部门' }, { value: 'selected', label: '指定部门' }]} /></Form.Item></Col>
           {mode === 'selected' && (
             <Col xs={24} md={16} lg={10}>
               {dingtalk?.connected ? (
@@ -294,7 +294,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
                   name="departmentIds"
                   label={deptLoadFailed ? <Space size={8}><span>部门多选</span><Button type="link" size="small" style={{ padding: 0, height: 'auto' }} onClick={loadDepartments}>重试加载部门</Button></Space> : '部门多选'}
                 >
-                  <Select mode="multiple" disabled={!canEdit || deptLoadFailed} placeholder={deptLoadFailed ? '部门列表加载失败，请点击重试' : '选择部门'} options={departments.map((d) => ({ value: String(d.dept_id), label: `${'　'.repeat(Number(d.depth || 0))}${d.name}` }))} />
+                  <Select mode="multiple" disabled={!canEdit || saving || deptLoadFailed} placeholder={deptLoadFailed ? '部门列表加载失败，请点击重试' : '选择部门'} options={departments.map((d) => ({ value: String(d.dept_id), label: `${'　'.repeat(Number(d.depth || 0))}${d.name}` }))} />
                 </Form.Item>
               ) : (
                 <Form.Item label="已选部门">
@@ -444,12 +444,12 @@ function LateOffsetTab({ me, onNavigate }) {
         <Row gutter={[16, 8]} align="middle">
           <Col xs={24} sm={12} lg={6}>
             <Form.Item name="lookbackDays" label="可抵扣近期天数" rules={[{ required: true, message: '请输入 1–31 天' }]}>
-              <InputNumber min={1} max={31} precision={0} disabled={!canEdit} style={{ width: '100%' }} addonAfter="天" />
+              <InputNumber min={1} max={31} precision={0} style={{ width: '100%' }} addonAfter="天" />
             </Form.Item>
           </Col>
           <Col xs={24} sm={12} lg={6}>
             <Form.Item name="currentMonthOnly" label="仅限当月考勤" valuePropName="checked">
-              <Switch disabled={!canEdit} />
+              <Switch />
             </Form.Item>
           </Col>
         </Row>
