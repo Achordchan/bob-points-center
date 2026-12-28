@@ -463,6 +463,15 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
         const isPage2 = url.includes('cursor=');
         if (!isPage2) {
           if (pendingPage1Mode === 'fail') throw new Error('network down');
+          if (pendingPage1Mode === 'changed_then_page2_fail') {
+            return {
+              data: [
+                { exchange_id: 'ORD_CHANGED_P1', product_id: 'P7', product_name: '变更首单', bob_amount: 30, name: '新领人', userid: 'u7' },
+              ],
+              hasMore: true,
+              nextCursor: 'c2',
+            };
+          }
           if (pendingPage1Mode === 'updated') {
             return {
               data: [
@@ -713,7 +722,20 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
       'load-all-and-export button when hasMore=true',
     );
 
-    // 3a) 分页失败时禁止生成不完整 CSV
+    const reloadAfterFailure = async () => {
+      const reloadBtn = await waitFor(
+        () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载' && !n.disabled)[0],
+        'reload button after export failure marked list stale',
+      );
+      await clickNode(reloadBtn);
+      await waitFor(
+        () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出' && !n.disabled)[0],
+        're-enabled export button after reload',
+      );
+    };
+
+    // 3a) 首单变化且第二页失败时：禁止生成不完整 CSV，并标记旧数据过期、清空角标、禁用导出
+    pendingPage1Mode = 'changed_then_page2_fail';
     pendingPage2Mode = 'fail';
     const exportFailBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '加载全部并导出')[0];
     await clickNode(exportFailBtn);
@@ -722,6 +744,9 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
       'page2 failure error message',
     );
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'failed pagination must not export partial CSV');
+    assert.equal(findNodes(container, (n) => n.getAttribute('data-testid') === 'badge').length, 0, 'pending badge must be cleared when from-scratch export fails after page 1');
+    pendingPage1Mode = 'ok';
+    await reloadAfterFailure();
 
     // 3a-2) 手动点击「加载更多」遇到重复分页应拒绝追加，不产生重复行
     pendingPage2Requests = 0;
@@ -751,6 +776,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     assert.equal(pendingPage2Requests, 1, 'duplicate page must stop immediately on first repeated page');
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'duplicate page must not export CSV');
+    await reloadAfterFailure();
 
     // 3a-4) 返回缺少 exchange_id 的异常分页时应立即中止批量加载且不导出 CSV
     pendingPage2Requests = 0;
@@ -767,6 +793,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     assert.equal(pendingPage2Requests, 1, 'missing exchange_id page must stop bulk loading immediately');
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'missing exchange_id page must not export CSV');
+    await reloadAfterFailure();
 
     // 3a-5) 后续分页响应缺少 data 数组（如 { ok: true }）时必须报错并禁止导出残缺 CSV
     pendingPage2Requests = 0;
@@ -783,6 +810,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     assert.equal(pendingPage2Requests, 1, 'malformed page must stop bulk loading immediately');
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'malformed page must not export CSV');
+    await reloadAfterFailure();
 
     // 3a-6) 后续分页返回有效 data 和 nextCursor 但缺少布尔 hasMore 时必须报错并禁止导出残缺 CSV
     pendingPage2Requests = 0;
@@ -799,6 +827,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     );
     assert.equal(pendingPage2Requests, 1, 'missing hasMore page must stop bulk loading immediately');
     assert.equal(globalThis.__ORDERS_TEST__.downloads.length, 0, 'missing hasMore page must not export CSV');
+    await reloadAfterFailure();
 
     // 3b) 分页恢复后导出应包含全部 3 单、同页重复 ORD_3 仅导出 1 次、含商品 ID 列以及公式注入转义
     pendingPage2Mode = 'ok';

@@ -537,10 +537,10 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
       return accumulated;
     } catch (err) {
       if (reqId === loadReqIdRef.current) {
-        if (fromScratch && !fetchedAnyPage) {
+        if (fromScratch) {
           setStale(true);
           if (type === 'pending') onCountChange?.(null, false);
-        } else if (!fromScratch && !integrityFailed && accumulated.length > initialCount && (!more || Boolean(cursor))) {
+        } else if (!integrityFailed && accumulated.length > initialCount && (!more || Boolean(cursor))) {
           rowsRef.current = accumulated;
           setRows(accumulated);
           setNextCursor(cursor);
