@@ -78,7 +78,6 @@ export default function ResourceManager({ canEdit }) {
       <div className="resource-type-summary">
         {byType.map((item) => <Tag key={item.type}>{typeText(item.type)}：{item.count} 个 / {formatBytes(item.size)}</Tag>)}
       </div>
-      <Typography.Text type="secondary">这里只做审计建议，不会自动删除文件；高风险资源必须人工确认后再处理。</Typography.Text>
     </Card>
 
     <Card title="疑似未使用资源">

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, App, Button, Card, Checkbox, Drawer, Form, Input, InputNumber, Modal, Space, Switch, Table, Tabs, Tag, Typography } from 'antd';
 import { api, qs } from '../api.js';
 import { formatTs } from '../utils.js';
+import MyOperations from './MyOperations.jsx';
 
 function statusTag(code) {
   if (code === null || code === undefined || code === '' || Number(code) === 0) return <Tag>已记录</Tag>;
@@ -93,18 +94,34 @@ function RoleManagement() {
       { title: '成员数', dataIndex: 'user_count', width: 100 },
       { title: '状态', dataIndex: 'is_enabled', render: (v) => Number(v) === 1 ? <Tag color="green">启用</Tag> : <Tag>停用</Tag>, width: 100 },
       { title: '权限数', render: (_, r) => `${r.permissions?.length || 0} 项`, width: 100 },
-      { title: '操作', width: 160, render: (_, r) => <Space><Button onClick={() => open(r)}>编辑</Button>{Number(r.is_builtin) !== 1 && <Button danger disabled={Number(r.is_enabled) !== 1} onClick={() => disable(r)}>停用</Button>}</Space> },
+      { title: '操作', width: 120, render: (_, r) => <Space size={4}><Button type="link" size="small" onClick={() => open(r)}>编辑</Button>{Number(r.is_builtin) !== 1 && <Button type="link" size="small" danger disabled={Number(r.is_enabled) !== 1} onClick={() => disable(r)}>停用</Button>}</Space> },
     ]} />
-    <Drawer title={editing?.id ? '编辑角色' : '新增角色'} open={Boolean(editing)} onClose={() => setEditing(null)} width={720} extra={<Button type="primary" onClick={() => form.submit()}>保存角色</Button>}>
-      <Form form={form} layout="vertical" onFinish={save}>
+    <Drawer
+      title={editing?.id ? '编辑角色' : '新增角色'}
+      open={Boolean(editing)}
+      onClose={() => setEditing(null)}
+      width={600}
+      className="product-edit-drawer"
+      footer={<div className="product-drawer-footer"><Button onClick={() => setEditing(null)}>取消</Button><Button type="primary" onClick={() => form.submit()}>保存角色</Button></div>}
+    >
+      <Form form={form} layout="vertical" onFinish={save} className="product-edit-form">
         <Form.Item name="name" label="角色名称" rules={[{ required: true, message: '请输入角色名称' }]}><Input placeholder="例如：区域运营" /></Form.Item>
-        <Form.Item name="permissions" label="权限范围">
+        <Form.Item name="permissions" label="权限范围" style={{ marginBottom: 0 }}>
           <Checkbox.Group style={{ width: '100%' }}>
-            <Space direction="vertical" style={{ width: '100%' }} size={12}>
-              {catalog.map((group) => <Card size="small" key={group.group} title={group.group}>
-                <Space wrap>{(group.permissions || []).map((item) => <Checkbox key={item.key} value={item.key} disabled={item.superOnly}>{item.label}{item.superOnly ? '（仅超级管理员）' : ''}</Checkbox>)}</Space>
-              </Card>)}
-            </Space>
+            <div className="perm-group-list">
+              {catalog.map((group) => (
+                <div className="perm-group" key={group.group}>
+                  <div className="perm-group-title">{group.group}</div>
+                  <div className="perm-group-items">
+                    {(group.permissions || []).map((item) => (
+                      <Checkbox key={item.key} value={item.key} disabled={item.superOnly}>
+                        {item.label}{item.superOnly ? '（仅超管）' : ''}
+                      </Checkbox>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           </Checkbox.Group>
         </Form.Item>
       </Form>
@@ -131,18 +148,17 @@ function DangerZone() {
     }
   };
 
-  return <Card title="危险操作" className="danger-card">
+  return <Card title="重置业务数据" className="danger-card">
     <Space direction="vertical" style={{ width: '100%' }} size={12}>
       <Alert
         type="warning"
         showIcon
-        message="仅清空积分与订单业务数据"
-        description="会删除余额流水、兑换订单、公益助力记录，并把用户余额重置为 0；不会删除用户、商品、CDK、内容、系统配置和角色权限。"
+        message="将清空全部余额流水、订单与公益记录并将余额归零（保留用户、商品、CDK 与配置）。"
       />
       <Button danger onClick={() => setOpen(true)}>清空积分与订单业务数据</Button>
     </Space>
     <Modal
-      title="确认清空积分与订单业务数据"
+      title="确认清空业务数据"
       open={open}
       onCancel={() => setOpen(false)}
       onOk={() => form.submit()}
@@ -155,7 +171,6 @@ function DangerZone() {
         type="error"
         showIcon
         message="此操作不可撤销"
-        description="执行后，所有用户余额流水、兑换订单、公益助力记录会被删除，所有用户余额会重置为 0。"
         style={{ marginBottom: 12 }}
       />
       <Form form={form} layout="vertical" onFinish={submit}>
@@ -171,8 +186,20 @@ function DangerZone() {
   </Card>;
 }
 
-export default function AuditSecurity({ me }) {
-  const items = [{ key: 'logs', label: '审计日志', children: <AuditLogs /> }];
+export default function AuditSecurity({ me, onTabChange, initialTab }) {
+  const items = [
+    { key: 'logs', label: '审计日志', children: <AuditLogs /> },
+    { key: 'operations', label: '操作记录', children: <MyOperations me={me} /> },
+  ];
   if (me?.isSuperAdmin) items.push({ key: 'roles', label: '角色与权限', children: <RoleManagement /> }, { key: 'danger', label: '危险区', children: <DangerZone /> });
-  return <Tabs items={items} />;
+  const validKeys = items.map((item) => item.key);
+  const [activeTab, setActiveTab] = useState(validKeys.includes(initialTab) ? initialTab : 'logs');
+  useEffect(() => {
+    if (validKeys.includes(initialTab)) setActiveTab(initialTab);
+  }, [initialTab]);
+  const changeTab = (next) => {
+    setActiveTab(next);
+    onTabChange?.(next);
+  };
+  return <Tabs className="page-tabs" activeKey={activeTab} onChange={changeTab} items={items} />;
 }

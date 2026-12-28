@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Alert, App, Avatar, Button, Card, Descriptions, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Table, Tabs, Tag, Tooltip, Typography } from 'antd';
 import { api, qs, translateErrorMessage } from '../api.js';
 import DataToolbar from '../components/DataToolbar.jsx';
+import ExternalLoginControl from '../components/ExternalLoginControl.jsx';
 import { amountText, formatTs, orderAmount } from '../utils.js';
 import { hasPermission } from '../permissions.js';
 
@@ -86,7 +87,7 @@ function dingtalkItems(profile) {
   ];
 }
 
-export default function Users({ me }) {
+function UsersTable({ me }) {
   const { message, modal } = App.useApp();
   const [rows, setRows] = useState([]);
   const [total, setTotal] = useState(0);
@@ -484,32 +485,56 @@ export default function Users({ me }) {
   };
 
   const columns = [
-    { title: '姓名', dataIndex: 'name', render: (v, r) => <Button type="link" onClick={() => openDetail(r.userid)}>{v || '-'}</Button> },
-    { title: 'Userid', dataIndex: 'userid', ellipsis: true },
+    {
+      title: '用户',
+      dataIndex: 'name',
+      width: 190,
+      render: (v, r) => (
+        <div className="order-person-cell">
+          <Button type="link" size="small" style={{ padding: 0, height: 'auto', lineHeight: 1.4, justifyContent: 'flex-start', fontWeight: 600 }} onClick={() => openDetail(r.userid)}>
+            {v || r.userid || '-'}
+          </Button>
+          {r.userid && (
+            <Typography.Text type="secondary" ellipsis className="order-cell-mono" style={{ maxWidth: 168 }}>
+              {r.userid}
+            </Typography.Text>
+          )}
+        </div>
+      ),
+    },
     {
       title: '来源',
       dataIndex: 'source',
-      width: 240,
+      width: 112,
       render: (v, r) => (isExternalUser(r)
-        ? <Space size={4} wrap><Tag color="purple">外部活动</Tag>{r.batch_id ? <Tag>{r.batch_id}</Tag> : null}{r.external_status === 'disabled' ? <Tag color="red">已禁用</Tag> : null}{r.phone ? <Typography.Text type="secondary">{r.phone}</Typography.Text> : null}</Space>
+        ? (
+          <div className="order-person-cell">
+            <Space size={4} wrap>
+              <Tag color="purple">外部</Tag>
+              {r.batch_id ? <Tag>{r.batch_id}</Tag> : null}
+              {r.external_status === 'disabled' ? <Tag color="red">禁用</Tag> : null}
+            </Space>
+            {r.phone ? <Typography.Text type="secondary" className="order-cell-mono">{r.phone}</Typography.Text> : null}
+          </div>
+        )
         : <Tag>钉钉</Tag>),
     },
-    { title: '余额', dataIndex: 'balance', render: amountText, sorter: (a, b) => Number(a.balance) - Number(b.balance) },
-    { title: '状态', dataIndex: 'banned_at', width: 90, render: (_, r) => banStatusTag(r) },
-    { title: '身份', width: 130, render: (_, r) => r.is_fixed_admin ? <Tag color="gold">超级管理员</Tag> : (r.role?.name ? <Tag color="blue">{r.role.name}</Tag> : <Tag>普通用户</Tag>) },
-    { title: '更新时间', dataIndex: 'updated_at', render: formatTs },
-    { title: '操作', fixed: 'right', width: 330, render: (_, r) => <Space>{canGrant && <Button onClick={() => { setOp({ type: 'grant', userid: r.userid }); form.resetFields(); }}>发币</Button>}{canDeduct && <Button onClick={() => { setOp({ type: 'deduct', userid: r.userid }); form.resetFields(); }}>减币</Button>}{canNotify && (isExternalUser(r)
-      ? <Tooltip title="外部账号无钉钉，无法发送"><Button disabled>发消息</Button></Tooltip>
-      : <Button onClick={() => openNotify(r)}>发消息</Button>)}{banButton(r)}</Space> },
+    { title: '余额', dataIndex: 'balance', width: 96, render: amountText, sorter: (a, b) => Number(a.balance) - Number(b.balance) },
+    { title: '状态', dataIndex: 'banned_at', width: 74, render: (_, r) => banStatusTag(r) },
+    { title: '身份', width: 108, render: (_, r) => r.is_fixed_admin ? <Tag color="gold">超级管理员</Tag> : (r.role?.name ? <Tag color="blue">{r.role.name}</Tag> : <Tag>普通用户</Tag>) },
+    { title: '更新时间', dataIndex: 'updated_at', width: 148, render: formatTs },
+    { title: '操作', fixed: 'right', width: 176, render: (_, r) => <Space size={2}>{canGrant && <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => { setOp({ type: 'grant', userid: r.userid }); form.resetFields(); }}>发币</Button>}{canDeduct && <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => { setOp({ type: 'deduct', userid: r.userid }); form.resetFields(); }}>减币</Button>}{canNotify && (isExternalUser(r)
+      ? <Tooltip title="外部账号无钉钉，无法发送"><Button type="link" size="small" style={{ paddingInline: 4 }} disabled>消息</Button></Tooltip>
+      : <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => openNotify(r)}>消息</Button>)}{banButton(r, { type: 'link', size: 'small', style: { paddingInline: 4 } })}</Space> },
   ];
 
   return (
     <Card>
-      <DataToolbar keyword={keyword} onKeyword={setKeyword} onRefresh={() => load(1, keyword)} searchPlaceholder="姓名 / Userid / 手机号">
+      <DataToolbar keyword={keyword} onKeyword={setKeyword} onRefresh={() => load(1, keyword)} searchPlaceholder="姓名 / UserID / 手机号">
         <Select
           allowClear
           placeholder="来源"
-          style={{ minWidth: 130 }}
+          style={{ minWidth: 120 }}
           value={source || undefined}
           onChange={(value) => setSource(value || '')}
           options={[{ value: 'dingtalk', label: '钉钉员工' }, { value: 'external', label: '外部活动账号' }]}
@@ -517,21 +542,29 @@ export default function Users({ me }) {
         <Select
           allowClear
           placeholder="状态"
-          style={{ minWidth: 110 }}
+          style={{ minWidth: 100 }}
           value={status || undefined}
           onChange={(value) => setStatus(value || '')}
           options={[{ value: 'active', label: '正常' }, { value: 'banned', label: '已封禁' }]}
         />
         {canEdit && <Button onClick={() => api('/admin/users/sync', { method: 'POST', body: {} }).then(() => { message.success('通讯录同步完成'); load(1, keyword); })}>同步通讯录</Button>}
-        {selected.length > 0 && <Tag color="blue">已选 {selected.length} 人</Tag>}
-        <Button onClick={selectAllMatchedUsers}>全选当前搜索结果</Button>
-        {canGrant && <Button disabled={!selected.length} onClick={() => { setOp({ type: 'grant' }); form.resetFields(); }}>批量发币</Button>}
-        {canDeduct && <Button disabled={!selected.length} onClick={() => { setOp({ type: 'deduct' }); form.resetFields(); }}>批量减币</Button>}
-        {canNotify && <Button disabled={!selected.length} onClick={() => openNotify({})}>批量发消息</Button>}
-        {canAssignRole && <Button disabled={!selected.length} onClick={() => setRoleTarget({})}>分配后台角色</Button>}
-        {canDelete && <Button danger disabled={!selected.length} onClick={() => deleteUsers(selected)}>危险区：删除</Button>}
-        <Button disabled={!selected.length} onClick={clearSelected}>清空选择</Button>
       </DataToolbar>
+      {selected.length > 0 && (
+        <div className="batch-selection-bar">
+          <Space size={8} wrap>
+            <Typography.Text strong>已选 {selected.length} 人</Typography.Text>
+            {total > selected.length && <Button type="link" size="small" onClick={selectAllMatchedUsers}>全选全部 {total} 人</Button>}
+          </Space>
+          <Space size={8} wrap>
+            {canGrant && <Button size="small" type="primary" onClick={() => { setOp({ type: 'grant' }); form.resetFields(); }}>批量发币</Button>}
+            {canDeduct && <Button size="small" onClick={() => { setOp({ type: 'deduct' }); form.resetFields(); }}>批量减币</Button>}
+            {canNotify && <Button size="small" onClick={() => openNotify({})}>发消息</Button>}
+            {canAssignRole && <Button size="small" onClick={() => setRoleTarget({})}>分配角色</Button>}
+            {canDelete && <Button size="small" danger onClick={() => deleteUsers(selected)}>删除</Button>}
+            <Button size="small" onClick={clearSelected}>取消</Button>
+          </Space>
+        </div>
+      )}
       <Table
         rowKey="userid"
         loading={loading}
@@ -550,7 +583,7 @@ export default function Users({ me }) {
           },
           showTotal: (n) => `共 ${n} 人`,
         }}
-        scroll={{ x: 1280 }}
+        scroll={{ x: 940 }}
       />
       <Drawer title="用户账户详情" open={Boolean(detail)} onClose={() => setDetail(null)} width={860}>
         {detail && <Tabs key={detail.user?.userid} items={[
@@ -566,7 +599,7 @@ export default function Users({ me }) {
             />}
             <Descriptions bordered column={2} items={[
               { key: 'name', label: '姓名', children: detail.user?.name || '-' },
-              { key: 'userid', label: 'Userid', children: detail.user?.userid || '-' },
+              { key: 'userid', label: 'UserID', children: detail.user?.userid || '-' },
               { key: 'source', label: '来源', children: isExternalUser(detail.user) ? <Tag color="purple">外部活动账号</Tag> : <Tag>钉钉员工</Tag> },
               ...(isExternalUser(detail.user) ? [{ key: 'phone', label: '手机号', children: detail.user?.phone || '-' }] : []),
               { key: 'balance', label: '余额', children: amountText(detail.account?.balance) },
@@ -576,7 +609,7 @@ export default function Users({ me }) {
             <Space wrap>
               {canAssignRole && (!isExternalUser(detail.user) || detail.user?.role) && !detail.user?.is_fixed_admin && <Button onClick={() => setRoleTarget(detail.user)}>修改后台角色</Button>}
               {banButton(detail.user)}
-              {canDelete && !detail.user?.is_fixed_admin && <Button danger onClick={() => openResetUser(detail.user)}>危险区：清空该用户业务数据</Button>}
+              {canDelete && !detail.user?.is_fixed_admin && <Button danger onClick={() => openResetUser(detail.user)}>清空业务数据</Button>}
             </Space>
           </Space> },
           isExternalUser(detail.user)
@@ -620,8 +653,7 @@ export default function Users({ me }) {
         <Alert
           type="warning"
           showIcon
-          message="封禁立即生效"
-          description="该用户正在打开的页面会立刻弹出封禁提示并停止访问（含实时连接），之后的请求和重新登录都会被拒绝。余额与订单数据保留不变，解封后可恢复使用。"
+          message="封禁后将立即中断前台访问，余额与订单保留，解封可恢复。"
           style={{ marginBottom: 16 }}
         />
         <Form form={banForm} layout="vertical" onFinish={submitBan}>
@@ -682,7 +714,7 @@ export default function Users({ me }) {
         okText="确认重置"
         cancelText="取消"
       >
-        <Alert type="info" showIcon message="重置后旧密码立即失效，同时清除登录失败计数与锁定。" style={{ marginBottom: 12 }} />
+        <Alert type="info" showIcon message="重置后旧密码立即失效并解除登录锁定。" style={{ marginBottom: 12 }} />
         {passwordTarget && <Tag>{passwordTarget.name ? `${passwordTarget.name}（${passwordTarget.userid}）` : passwordTarget.userid}</Tag>}
         <Form form={passwordForm} layout="vertical" onFinish={submitPasswordReset} style={{ marginTop: 12 }}>
           <Form.Item name="password" label="新密码" rules={[{ required: true, message: '请输入新密码' }, { min: 3, max: 64, message: '密码长度为 3-64 位' }]}>
@@ -703,8 +735,7 @@ export default function Users({ me }) {
         <Alert
           type="error"
           showIcon
-          message="仅清空该用户的业务数据"
-          description="会删除该用户余额流水、兑换订单、公益助力记录，并把余额重置为 0；不会删除用户本人、后台角色、商品、CDK 和系统配置。"
+          message="将清空该用户的流水、订单、公益记录并把余额归零（不删除账号本身）。"
           style={{ marginBottom: 12 }}
         />
         {resetTarget && <Tag color="red">{resetTarget.name ? `${resetTarget.name}（${resetTarget.userid}）` : resetTarget.userid}</Tag>}
@@ -729,4 +760,16 @@ export default function Users({ me }) {
       </Modal>
     </Card>
   );
+}
+
+export default function Users({ me }) {
+  const canViewExternal = hasPermission(me, 'integrations:view');
+  const canEditExternal = hasPermission(me, 'integrations:edit');
+  if (!canViewExternal) {
+    return <UsersTable me={me} />;
+  }
+  return <Tabs className="page-tabs" items={[
+    { key: 'accounts', label: '账户列表', children: <UsersTable me={me} /> },
+    { key: 'external', label: '对外活动注册', children: <ExternalLoginControl canEdit={canEditExternal} isSuperAdmin={me?.isSuperAdmin === true} /> },
+  ]} />;
 }

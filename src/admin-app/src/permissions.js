@@ -3,6 +3,8 @@ export const navPermissionMap = {
   users: 'users:view',
   orders: 'orders:view',
   commerce: 'commerce:view',
+  cdks: 'super',
+  attendance: 'activities:view',
   activities: 'activities:view',
   gala: 'gala:view',
   messages: 'messages:view',
@@ -13,6 +15,7 @@ export const navPermissionMap = {
 
 export function hasPermission(user, permission) {
   if (user?.isSuperAdmin) return true;
+  if (permission === 'super') return false;
   return Array.isArray(user?.permissions) && user.permissions.includes(permission);
 }
 

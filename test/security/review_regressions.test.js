@@ -512,3 +512,22 @@ test('公益助力记录未筛选项目时也返回全量汇总数据', async ()
   });
   assert.equal(result.rows.length, 1);
 });
+
+test('后台信息架构分组、CDK 导航超管隔离与考勤/备份页面接线一致', async () => {
+  const { canAccessNav, navPermissionMap } = await import('../../src/admin-app/src/permissions.js');
+  const appShellSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/components/AppShell.jsx', import.meta.url)), 'utf8');
+  const attendanceSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Attendance.jsx', import.meta.url)), 'utf8');
+  const integrationsSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Integrations.jsx', import.meta.url)), 'utf8');
+  const dashboardSource = readFileSync(fileURLToPath(new URL('../../src/admin-app/src/pages/Dashboard.jsx', import.meta.url)), 'utf8');
+
+  assert.match(appShellSource, /export const navGroups = \[/);
+  assert.match(appShellSource, /key:\s*'cdks'/);
+  assert.match(appShellSource, /key:\s*'attendance'/);
+  assert.equal(navPermissionMap.cdks, 'super');
+  assert.equal(canAccessNav({ isSuperAdmin: false, permissions: ['commerce:view', 'commerce:edit', 'commerce:cdk'] }, 'cdks'), false);
+  assert.equal(canAccessNav({ isSuperAdmin: true, permissions: [] }, 'cdks'), true);
+  assert.match(attendanceSource, /\/admin\/settings\/late-offset\/records/);
+  assert.match(integrationsSource, /attendance_late_offsets/);
+  assert.match(integrationsSource, /confirm_clear_late_offsets/);
+  assert.match(dashboardSource, /const showCdkMetric = me\?\.isSuperAdmin === true;/);
+});
