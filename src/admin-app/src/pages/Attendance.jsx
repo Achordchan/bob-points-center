@@ -84,6 +84,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
   const daysRef = useRef(7);
   const [summaryRows, setSummaryRows] = useState([]);
   const [statusLoaded, setStatusLoaded] = useState(false);
+  const [statusLoading, setStatusLoading] = useState(false);
   const [deptLoadFailed, setDeptLoadFailed] = useState(false);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -136,8 +137,13 @@ function AttendanceRewardTab({ dingtalk, me }) {
     }
   };
 
-  const loadStatus = async (nextDays = daysRef.current) => {
+  const loadStatus = async (nextDays = daysRef.current, { clearExisting = false } = {}) => {
     const reqId = ++statusReqIdRef.current;
+    setStatusLoading(true);
+    if (clearExisting) {
+      setSummaryRows([]);
+      setStatusLoaded(false);
+    }
     try {
       const data = await api(`/admin/settings/attendance-reward/status?days=${nextDays}`);
       if (reqId === statusReqIdRef.current) {
@@ -149,6 +155,10 @@ function AttendanceRewardTab({ dingtalk, me }) {
         setSummaryRows([]);
         setStatusLoaded(false);
         message.error(err?.message || '打卡奖励历史加载失败');
+      }
+    } finally {
+      if (reqId === statusReqIdRef.current) {
+        setStatusLoading(false);
       }
     }
   };
@@ -205,7 +215,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
     const next = Number(value || 7);
     daysRef.current = next;
     setDays(next);
-    await loadStatus(next);
+    await loadStatus(next, { clearExisting: true });
   };
 
   const openDetail = async (date) => {
@@ -253,8 +263,8 @@ function AttendanceRewardTab({ dingtalk, me }) {
 
   return <Space direction="vertical" style={{ width: '100%' }} size={12}>
     {!dingtalk?.connected && <Alert type="warning" showIcon message="钉钉未连接，部门选择和实时打卡奖励不可用" />}
-    <Card title="打卡奖励规则" extra={canEdit ? <Space><Button danger loading={saving} disabled={loading} onClick={resetSettings}>恢复默认</Button><Button type="primary" loading={saving} disabled={loading || !loaded} onClick={() => form.submit()}>保存</Button></Space> : null} loading={loading}>
-      <Form form={form} layout="vertical" onFinish={save} className="attendance-settings-form">
+    <Card title="打卡奖励规则" extra={canEdit ? <Space><Button danger loading={saving} disabled={loading || saving} onClick={resetSettings}>恢复默认</Button><Button type="primary" loading={saving} disabled={loading || !loaded || saving} onClick={() => form.submit()}>保存</Button></Space> : null} loading={loading}>
+      <Form form={form} layout="vertical" disabled={!canEdit || saving} onFinish={save} className="attendance-settings-form">
         <Row gutter={[16, 8]} align="middle">
           <Col xs={24} md={8} lg={6}><Form.Item name="enabled" label="启用打卡奖励" valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item></Col>
           <Col xs={24} md={8} lg={6}><Form.Item name="testMode" label="测试模式" valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item></Col>
@@ -303,7 +313,7 @@ function AttendanceRewardTab({ dingtalk, me }) {
       </Form>
     </Card>
 
-    <Card title="今日摘要" extra={<Button onClick={() => loadStatus(daysRef.current)}>刷新</Button>}>
+    <Card title="今日摘要" loading={statusLoading && !statusLoaded} extra={<Button loading={statusLoading} onClick={() => loadStatus(daysRef.current)}>刷新</Button>}>
       <Row gutter={[16, 16]}>
         <Col xs={12} md={5}><Statistic title="已奖励" value={statusLoaded ? Number(today?.rewarded_count || 0) : '-'} /></Col>
         <Col xs={12} md={5}><Statistic title="自动补发" value={statusLoaded ? Number(today?.auto_compensated_count || 0) : '-'} /></Col>
@@ -313,8 +323,8 @@ function AttendanceRewardTab({ dingtalk, me }) {
       </Row>
     </Card>
 
-    <Card title="打卡奖励历史" extra={<Space><Select value={days} onChange={changeDays} style={{ width: 120 }} options={[{ value: 7, label: '近 7 天' }, { value: 14, label: '近 14 天' }]} /><Button onClick={() => loadStatus(daysRef.current)}>刷新</Button></Space>}>
-      <Table rowKey="work_date" dataSource={summaryRows} pagination={localTablePagination('天')} columns={[
+    <Card title="打卡奖励历史" extra={<Space><Select value={days} onChange={changeDays} style={{ width: 120 }} options={[{ value: 7, label: '近 7 天' }, { value: 14, label: '近 14 天' }]} /><Button loading={statusLoading} onClick={() => loadStatus(daysRef.current)}>刷新</Button></Space>}>
+      <Table rowKey="work_date" loading={statusLoading} dataSource={summaryRows} pagination={localTablePagination('天')} columns={[
         { title: '日期', dataIndex: 'work_date' },
         { title: '总记录', dataIndex: 'total_records' },
         { title: '已奖励', dataIndex: 'rewarded_count' },
@@ -430,7 +440,7 @@ function LateOffsetTab({ me, onNavigate }) {
         {canEdit && <Button type="primary" loading={saving} disabled={loading || !loaded} onClick={() => form.submit()}>保存</Button>}
       </Space>}
     >
-      <Form form={form} layout="vertical" onFinish={save}>
+      <Form form={form} layout="vertical" disabled={!canEdit || saving} onFinish={save}>
         <Row gutter={[16, 8]} align="middle">
           <Col xs={24} sm={12} lg={6}>
             <Form.Item name="lookbackDays" label="可抵扣近期天数" rules={[{ required: true, message: '请输入 1–31 天' }]}>
