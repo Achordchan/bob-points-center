@@ -465,7 +465,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
           if (pendingPage1Mode === 'fail') throw new Error('network down');
           return {
             data: [
-              { exchange_id: 'ORD_1 ', product_id: 'P1', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: 'u1' },
+              { exchange_id: 'ORD_1 ', product_id: '00123', product_name: '同款礼盒', bob_amount: 10, name: '=cmd()', userid: '02396660622119994766' },
               { exchange_id: 'ORD_2', product_id: 'P2', product_name: '同款礼盒', bob_amount: 20, name: '王五', userid: 'u2' },
             ],
             hasMore: true,
@@ -805,6 +805,8 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     assert.match(csv, /"ORD_2"/);
     assert.equal((csv.match(/"ORD_3"/g) || []).length, 1, 'duplicate exchange_id within the same page must be exported only once');
     assert.match(csv, /"'=cmd\(\)"/, 'CSV cell starting with = must be formula-escaped');
+    assert.match(csv, /"00123\t"/, 'leading-zero product ID must preserve exact text in spreadsheets without formulas');
+    assert.match(csv, /"02396660622119994766\t"/, 'long numeric DingTalk user ID must preserve exact digits in spreadsheets without formulas');
 
     // 3c) 刷新失败标记数据过期并禁用导出按钮
     pendingPage1Mode = 'fail';

@@ -104,6 +104,16 @@ function csvCell(value) {
   return `"${text.replace(/"/g, '""')}"`;
 }
 
+function csvIdCell(value) {
+  const text = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(text)) return csvCell(text);
+  // 含前导 0 或 15 位以上纯数字标识（如钉钉 UserID）追加制表符，避免 Excel 转科学计数法截断且不引入可执行公式。
+  if (/^0\d+$/.test(text) || /^\d{15,}$/.test(text)) {
+    return `"${text.replace(/"/g, '""')}\t"`;
+  }
+  return csvCell(text);
+}
+
 function normalizedProductName(row) {
   return String(row?.product_name || '未命名商品').trim() || '未命名商品';
 }
@@ -661,13 +671,13 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     }
     const header = ['商品', '商品ID', '领取人', 'UserID', '兑换单号', '金额'].map(csvCell).join(',');
     const body = targetRows.map((row) => [
-      row.product_name || '',
-      row.product_id || '',
-      row.name || '',
-      row.userid || '',
-      row.exchange_id || '',
-      orderAmount(row),
-    ].map(csvCell).join(','));
+      csvCell(row.product_name || ''),
+      csvIdCell(row.product_id || ''),
+      csvCell(row.name || ''),
+      csvIdCell(row.userid || ''),
+      csvIdCell(row.exchange_id || ''),
+      csvCell(orderAmount(row)),
+    ].join(','));
     const d = new Date();
     const pad = (v) => String(v).padStart(2, '0');
     const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
