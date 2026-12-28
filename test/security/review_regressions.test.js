@@ -407,8 +407,72 @@ test('CDK 权限与商品接口行为回归：普通管理员不可查看或改�
   assert.equal(store.get('P_EXIST').cdk_enabled, 0);
   assert.equal(superEditRes.body.data.cdk_enabled, 0);
 
-  // 7. 工作台汇总查询遇到数据库异常时返回 500，不静默伪造 0 或 mallOpen=true
+  // 7. 工作台汇总成功路径：普通管理员不查 redeem_cdks 且不返回 unusedCdks，超级管理员返回完整库存；各指标字段严格对应
   const dashboardSummary = findHandler('get', '/dashboard/summary');
+  const buildDashboardDb = (onQuery) => ({
+    async get(sql, params = []) {
+      onQuery?.(sql, params);
+      if (/FROM users$/i.test(sql)) return { c: 42 };
+      if (/FROM accounts$/i.test(sql)) return { c: 9876 };
+      if (/fulfilled_at IS NULL/i.test(sql)) return { c: 11 };
+      if (/fulfilled_at IS NOT NULL/i.test(sql)) return { c: 234 };
+      if (/FROM mall_products/i.test(sql)) return { active_count: 9, sold_out_count: 2, low_stock_count: 3 };
+      if (/FROM redeem_cdks/i.test(sql)) return { c: 17 };
+      if (/FROM charity_contributions/i.test(sql)) return { c: 3006 };
+      if (/FROM mall_opening_schedule/i.test(sql)) return { is_open: 0 };
+      if (/FROM user_feedback/i.test(sql)) return { c: 4 };
+      if (/FROM attendance_late_offsets/i.test(sql)) return { pending_count: 1, succeeded_count: 8, today_count: 2 };
+      if (/FROM attendance_reward_records/i.test(sql)) return { rewarded_count: 19, reward_amount: 95 };
+      if (/AS today_orders/i.test(sql)) return { today_orders: 6, today_fulfilled: 5 };
+      if (/FROM red_packet_activity/i.test(sql)) return { c: 1 };
+      if (/FROM auction_activities/i.test(sql)) return { c: 2 };
+      if (/FROM gala_events/i.test(sql)) return { c: 1 };
+      if (/FROM system_settings/i.test(sql)) return null;
+      return { c: 0 };
+    },
+  });
+
+  const normalSqls = [];
+  const normalSummaryRes = createRes();
+  await dashboardSummary(
+    { adminAccess: { isSuperAdmin: false }, app: { locals: { db: buildDashboardDb((sql) => normalSqls.push(sql)), cfg: {} } } },
+    normalSummaryRes,
+  );
+  assert.equal(normalSummaryRes.statusCode, 200);
+  assert.equal(normalSqls.some((sql) => /redeem_cdks/i.test(sql)), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalSummaryRes.body.data, 'unusedCdks'), false);
+  assert.equal(normalSummaryRes.body.data.users, 42);
+  assert.equal(normalSummaryRes.body.data.balanceTotal, 9876);
+  assert.equal(normalSummaryRes.body.data.pendingOrders, 11);
+  assert.equal(normalSummaryRes.body.data.fulfilledOrders, 234);
+  assert.equal(normalSummaryRes.body.data.activeProducts, 9);
+  assert.equal(normalSummaryRes.body.data.soldOutProducts, 2);
+  assert.equal(normalSummaryRes.body.data.lowStockProducts, 3);
+  assert.equal(normalSummaryRes.body.data.charityTotal, 3006);
+  assert.equal(normalSummaryRes.body.data.mallOpen, false);
+  assert.equal(normalSummaryRes.body.data.pendingFeedback, 4);
+  assert.equal(normalSummaryRes.body.data.pendingLateOffsets, 1);
+  assert.equal(normalSummaryRes.body.data.succeededLateOffsets, 8);
+  assert.equal(normalSummaryRes.body.data.todayLateOffsets, 2);
+  assert.equal(normalSummaryRes.body.data.todayAttendanceRewarded, 19);
+  assert.equal(normalSummaryRes.body.data.todayAttendanceAmount, 95);
+  assert.equal(normalSummaryRes.body.data.todayOrders, 6);
+  assert.equal(normalSummaryRes.body.data.todayFulfilled, 5);
+  assert.equal(normalSummaryRes.body.data.activeRedPackets, 1);
+  assert.equal(normalSummaryRes.body.data.activeAuctions, 2);
+  assert.equal(normalSummaryRes.body.data.liveGalaEvents, 1);
+
+  const superSqls = [];
+  const superSummaryRes = createRes();
+  await dashboardSummary(
+    { adminAccess: { isSuperAdmin: true }, app: { locals: { db: buildDashboardDb((sql) => superSqls.push(sql)), cfg: {} } } },
+    superSummaryRes,
+  );
+  assert.equal(superSummaryRes.statusCode, 200);
+  assert.equal(superSqls.some((sql) => /redeem_cdks/i.test(sql)), true);
+  assert.equal(superSummaryRes.body.data.unusedCdks, 17);
+
+  // 8. 工作台汇总查询遇到数据库异常时返回 500，不静默伪造 0 或 mallOpen=true
   const failingDb = {
     async get(sql) {
       if (/mall_opening_schedule/i.test(sql)) throw new Error('db_timeout');

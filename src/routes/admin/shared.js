@@ -210,6 +210,7 @@ export async function getServerInfo(req, cfg) {
   const host = req.hostname || '';
   const cpus = os.cpus() || [];
   const memoryTotalMb = Math.round(os.totalmem() / 1024 / 1024);
+  const memoryFreeMb = Math.round(os.freemem() / 1024 / 1024);
   const memoryAvailableMb = readSystemAvailableMemoryMb();
   const processMemoryMb = Math.round((process.memoryUsage?.().rss || 0) / 1024 / 1024);
   return {
@@ -233,7 +234,7 @@ export async function getServerInfo(req, cfg) {
     cpu: cpus[0]?.model || '',
     cpuCores: cpus.length,
     memoryTotalMb,
-    memoryFreeMb: memoryAvailableMb,
+    memoryFreeMb,
     memoryAvailableMb,
     processMemoryMb,
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
