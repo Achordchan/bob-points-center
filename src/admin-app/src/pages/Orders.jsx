@@ -118,20 +118,6 @@ function orderIdentity(row) {
   return String(row?.exchange_id || '').trim();
 }
 
-function parseOrderPageResponse(resp) {
-  if (!resp || !Array.isArray(resp.data) || typeof resp.hasMore !== 'boolean') {
-    throw new Error('订单列表响应格式异常，请刷新后重试');
-  }
-  if (resp.nextCursor !== undefined && resp.nextCursor !== null && typeof resp.nextCursor !== 'string') {
-    throw new Error('订单列表分页游标格式异常，请刷新后重试');
-  }
-  return {
-    pageRows: resp.data,
-    nextMore: resp.hasMore,
-    nextPageCursor: typeof resp.nextCursor === 'string' ? resp.nextCursor : '',
-  };
-}
-
 function dedupeOrdersById(rows, seenIds = new Set()) {
   const pageSeen = new Set();
   const unique = [];
@@ -147,7 +133,16 @@ function dedupeOrdersById(rows, seenIds = new Set()) {
   return unique;
 }
 
-function validatePaginationPage(pageRows, { seenIds, seenCursors, nextPageCursor, nextMore }) {
+function parseAndValidateOrderPage(resp, { seenIds = new Set(), seenCursors = new Set() } = {}) {
+  if (!resp || !Array.isArray(resp.data) || typeof resp.hasMore !== 'boolean') {
+    throw new Error('订单列表响应格式异常，请刷新后重试');
+  }
+  if (resp.nextCursor !== undefined && resp.nextCursor !== null && typeof resp.nextCursor !== 'string') {
+    throw new Error('订单列表分页游标格式异常，请刷新后重试');
+  }
+  const pageRows = resp.data;
+  const nextMore = resp.hasMore;
+  const nextPageCursor = typeof resp.nextCursor === 'string' ? resp.nextCursor.trim() : '';
   if (nextMore && pageRows.length === 0) {
     throw new Error('分页响应异常，请刷新后重试');
   }
@@ -158,7 +153,7 @@ function validatePaginationPage(pageRows, { seenIds, seenCursors, nextPageCursor
   if (pageRows.length > 0 && uniqueNewRows.length === 0) {
     throw new Error('分页返回重复订单，已停止加载，请刷新后重试');
   }
-  return uniqueNewRows;
+  return { uniqueNewRows, nextMore, nextPageCursor };
 }
 
 function ProductCell({ row }) {
@@ -448,21 +443,10 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
     try {
       const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
       if (reqId !== loadReqIdRef.current) return;
-      const { pageRows, nextMore, nextPageCursor } = parseOrderPageResponse(data);
-      let merged;
-      if (append) {
-        const seenIds = new Set(rowsRef.current.map(orderIdentity).filter(Boolean));
-        const seenCursors = new Set([String(cursor)]);
-        const uniqueNewRows = validatePaginationPage(pageRows, {
-          seenIds,
-          seenCursors,
-          nextPageCursor,
-          nextMore,
-        });
-        merged = [...rowsRef.current, ...uniqueNewRows];
-      } else {
-        merged = dedupeOrdersById(pageRows);
-      }
+      const seenIds = append ? new Set(rowsRef.current.map(orderIdentity).filter(Boolean)) : new Set();
+      const seenCursors = append ? new Set([String(cursor).trim()]) : new Set();
+      const { uniqueNewRows, nextMore, nextPageCursor } = parseAndValidateOrderPage(data, { seenIds, seenCursors });
+      const merged = append ? [...rowsRef.current, ...uniqueNewRows] : uniqueNewRows;
       rowsRef.current = merged;
       setRows(merged);
       setStale(false);
@@ -513,23 +497,11 @@ function OrderTable({ type, onOpen, reloadKey, me, onCountChange }) {
         seenCursors.add(cursor);
         const data = await api(`/admin/redeem/${type}?${qs({ limit: 200, cursor })}`);
         if (reqId !== loadReqIdRef.current) return null;
-        let pageRows;
+        let uniqueNewRows;
         let nextPageCursor;
         let nextMore;
         try {
-          ({ pageRows, nextMore, nextPageCursor } = parseOrderPageResponse(data));
-        } catch (integrityErr) {
-          integrityFailed = true;
-          throw integrityErr;
-        }
-        let uniqueNewRows;
-        try {
-          uniqueNewRows = validatePaginationPage(pageRows, {
-            seenIds,
-            seenCursors,
-            nextPageCursor,
-            nextMore,
-          });
+          ({ uniqueNewRows, nextMore, nextPageCursor } = parseAndValidateOrderPage(data, { seenIds, seenCursors }));
         } catch (integrityErr) {
           integrityFailed = true;
           throw integrityErr;
@@ -930,9 +902,8 @@ export default function Orders({ me, onNavigate, onTabChange, initialTab }) {
     api('/admin/redeem/pending?limit=200')
       .then((res) => {
         if (cancelled || pendingTableOwnedRef.current) return;
-        const { pageRows, nextMore } = parseOrderPageResponse(res);
-        const list = dedupeOrdersById(pageRows);
-        setPendingBadge({ count: list.length, hasMore: nextMore });
+        const { uniqueNewRows, nextMore } = parseAndValidateOrderPage(res);
+        setPendingBadge({ count: uniqueNewRows.length, hasMore: nextMore });
       })
       .catch(() => {
         if (!cancelled && !pendingTableOwnedRef.current) setPendingBadge(null);
