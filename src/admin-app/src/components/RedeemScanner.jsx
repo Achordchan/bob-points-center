@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CameraOutlined, CopyOutlined, StopOutlined, UploadOutlined } from '@ant-design/icons';
+import { CameraOutlined, CopyOutlined, FormOutlined, QrcodeOutlined, StopOutlined, UploadOutlined } from '@ant-design/icons';
 import { App, Button, Card, Grid, Input, Space, Typography, Upload } from 'antd';
 import jsQR from 'jsqr';
 import { translateErrorMessage } from '../api.js';
@@ -164,128 +164,178 @@ async function detectFromFile(file) {
       bitmap.close?.();
     }
   }
-
   const url = URL.createObjectURL(file);
   try {
-    const image = await new Promise((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('图片读取失败'));
-      img.src = url;
+    const img = await new Promise((resolve, reject) => {
+      const el = document.createElement('img');
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('二维码图片读取失败'));
+      el.src = url;
     });
-    return await detectFromImageSource(image);
+    return await detectFromImageSource(img);
   } finally {
     URL.revokeObjectURL(url);
   }
 }
 
-export default function RedeemScanner({ encoded, onEncodedChange }) {
+export default function RedeemScanner({ encoded, onEncodedChange, active = true, disabled = false }) {
   const { message } = App.useApp();
   const screens = useBreakpoint();
   const isMobile = screens.md === false;
   const videoRef = useRef(null);
   const streamRef = useRef(null);
-  const scanActiveRef = useRef(false);
-  const frameRef = useRef(0);
+  const rafRef = useRef(0);
+  const scanningRef = useRef(false);
+  const busyFrameRef = useRef(false);
+  const scanSessionRef = useRef(0);
+  const activeRef = useRef(active);
+  const disabledRef = useRef(disabled);
+  const mountedRef = useRef(true);
   const [scanning, setScanning] = useState(false);
   const [detecting, setDetecting] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+
+  activeRef.current = active;
+  disabledRef.current = disabled;
 
   const stopCamera = useCallback(() => {
-    scanActiveRef.current = false;
-    if (frameRef.current) {
-      window.cancelAnimationFrame(frameRef.current);
-      frameRef.current = 0;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) videoRef.current.srcObject = null;
+    scanSessionRef.current += 1;
+    scanningRef.current = false;
     setScanning(false);
+    if (rafRef.current) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    const stream = streamRef.current;
+    streamRef.current = null;
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
   }, []);
 
-  useEffect(() => stopCamera, [stopCamera]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopCamera();
+    };
+  }, [stopCamera]);
 
-  const applyDetected = useCallback((value, successText = '已识别二维码，正在读取订单信息') => {
-    const next = normalizeEncoded(value);
+  useEffect(() => {
+    if (!active || disabled) stopCamera();
+  }, [active, disabled, stopCamera]);
+
+  const applyDetected = useCallback((raw, successMsg = '二维码识别成功') => {
+    if (disabledRef.current) return false;
+    const next = normalizeEncoded(raw);
     if (!next) return false;
     onEncodedChange(next);
-    message.success(successText);
+    message.success(successMsg);
     return true;
   }, [message, onEncodedChange]);
 
-  const scanVideoFrame = useCallback(async () => {
+  const scanFrame = useCallback(async () => {
+    if (!scanningRef.current) return;
     const video = videoRef.current;
-    if (!scanActiveRef.current || !video) return;
-    if (video.videoWidth && video.videoHeight) {
+    if (video && video.readyState >= 2 && video.videoWidth > 0 && !busyFrameRef.current) {
+      busyFrameRef.current = true;
       try {
         const value = await detectFromImageSource(video);
-        if (applyDetected(value)) {
+        if (value) {
           stopCamera();
+          applyDetected(value);
           return;
         }
-      } catch (err) {
-        if (String(err?.message || '').includes('不支持二维码识别')) {
-          message.warning(err.message);
-          stopCamera();
-          return;
-        }
+      } catch {
+        // 连续扫码中，当前帧没有二维码时继续下一帧。
+      } finally {
+        busyFrameRef.current = false;
       }
     }
-    frameRef.current = window.requestAnimationFrame(scanVideoFrame);
-  }, [applyDetected, message, stopCamera]);
+    if (scanningRef.current) {
+      rafRef.current = window.requestAnimationFrame(scanFrame);
+    }
+  }, [applyDetected, stopCamera]);
 
   const startCameraScan = async () => {
-    if (encoded.trim()) onEncodedChange('');
+    if (detecting || disabledRef.current || !activeRef.current) return;
+    stopCamera();
+    const sessionId = ++scanSessionRef.current;
     setDetecting(true);
     try {
-      const nativeScan = await tryDingtalkScan();
-      if (nativeScan.value) {
-        applyDetected(nativeScan.value, '已通过钉钉扫码识别');
+      const ddResult = await tryDingtalkScan();
+      if (!mountedRef.current || sessionId !== scanSessionRef.current || !activeRef.current || disabledRef.current) return;
+      if (ddResult.attempted) {
+        if (ddResult.value) applyDetected(ddResult.value);
         return;
       }
-      if (nativeScan.attempted) {
-        message.info('已取消扫码');
-        return;
-      }
-
       if (!navigator.mediaDevices?.getUserMedia) {
-        message.warning('当前浏览器不支持摄像头，请换用支持扫码的浏览器。');
+        message.warning('当前浏览器不支持摄像头扫码，请上传二维码图片');
         return;
       }
-      stopCamera();
-      const stream = await getCameraStreamWithTimeout({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      let stream = null;
+      try {
+        stream = await getCameraStreamWithTimeout({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false,
+        });
+      } catch {
+        stream = await getCameraStreamWithTimeout({ video: true, audio: false });
+      }
+      if (!mountedRef.current || sessionId !== scanSessionRef.current || !activeRef.current || disabledRef.current) {
+        stream?.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
-      scanActiveRef.current = true;
+      scanningRef.current = true;
       setScanning(true);
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      if (!mountedRef.current || sessionId !== scanSessionRef.current || !activeRef.current || disabledRef.current) {
+        stopCamera();
+        return;
+      }
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
       }
-      frameRef.current = window.requestAnimationFrame(scanVideoFrame);
+      if (scanningRef.current && sessionId === scanSessionRef.current) {
+        rafRef.current = window.requestAnimationFrame(scanFrame);
+      }
     } catch (err) {
-      message.error(formatBrowserPermissionError(err, '摄像头'));
-      stopCamera();
+      if (sessionId === scanSessionRef.current) {
+        stopCamera();
+        message.warning(formatBrowserPermissionError(err, '摄像头'));
+      }
     } finally {
-      setDetecting(false);
+      if (mountedRef.current && sessionId === scanSessionRef.current) {
+        setDetecting(false);
+      }
     }
   };
 
-  const handleFile = async (file) => {
+  const handleFile = useCallback(async (file) => {
+    if (disabledRef.current) return false;
+    stopCamera();
     setDetecting(true);
     try {
-      applyDetected(await detectFromFile(file));
+      const value = await detectFromFile(file);
+      applyDetected(value, '二维码图片识别成功');
     } catch (err) {
-      message.warning(err.message || '二维码识别失败');
+      message.warning(err.message || '未识别到二维码');
     } finally {
-      setDetecting(false);
+      if (mountedRef.current) setDetecting(false);
     }
     return false;
-  };
+  }, [applyDetected, message, stopCamera]);
 
   const readClipboard = async () => {
+    if (detecting || disabledRef.current) return;
     if (!navigator.clipboard?.read) {
-      message.warning('当前浏览器不支持读取剪贴板，请点击粘贴区域后使用 Ctrl/⌘+V。');
+      message.warning('请直接按 Ctrl/Cmd + V 粘贴二维码截图');
       return;
     }
     setDetecting(true);
@@ -294,64 +344,135 @@ export default function RedeemScanner({ encoded, onEncodedChange }) {
       for (const item of items) {
         const imageType = item.types.find((type) => type.startsWith('image/'));
         if (imageType) {
-          applyDetected(await detectFromFile(await item.getType(imageType)));
+          applyDetected(await detectFromFile(await item.getType(imageType)), '已识别剪贴板二维码');
           return;
         }
         if (item.types.includes('text/plain')) {
           const text = await (await item.getType('text/plain')).text();
-          if (applyDetected(text, '已读取剪贴板内容')) return;
+          if (applyDetected(text, '已读取核销码')) return;
         }
       }
-      message.warning('剪贴板中没有二维码图片或 encoded 内容');
+      message.warning('剪贴板中没有二维码图片或核销码');
     } catch (err) {
       message.warning(formatBrowserPermissionError(err, '剪贴板'));
     } finally {
-      setDetecting(false);
+      if (mountedRef.current) setDetecting(false);
     }
   };
 
-  const handlePaste = async (event) => {
-    const text = event.clipboardData?.getData('text/plain');
-    if (text && applyDetected(text, '已粘贴 encoded 内容')) return;
-    const imageItem = Array.from(event.clipboardData?.items || []).find((item) => item.type.startsWith('image/'));
-    const file = imageItem?.getAsFile();
-    if (!file) return;
-    setDetecting(true);
-    try {
-      applyDetected(await detectFromFile(file));
-    } catch (err) {
-      message.warning(err.message || '二维码识别失败');
-    } finally {
-      setDetecting(false);
+  // 页面级全局粘贴：仅在核销台激活且未处于核销提交锁定时生效，避免切走 Tab 后误截获粘贴。
+  useEffect(() => {
+    if (!active || disabled) return undefined;
+    const onGlobalPaste = async (event) => {
+      if (disabledRef.current || !activeRef.current) return;
+      const target = event.target;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const items = Array.from(event.clipboardData?.items || []);
+      const imageItem = items.find((item) => item.type.startsWith('image/'));
+      const file = imageItem?.getAsFile();
+      if (file) {
+        event.preventDefault();
+        await handleFile(file);
+        return;
+      }
+      const text = event.clipboardData?.getData('text/plain');
+      if (text && text.trim().length >= 16) {
+        event.preventDefault();
+        applyDetected(text, '已粘贴核销码');
+      }
+    };
+    window.addEventListener('paste', onGlobalPaste);
+    return () => window.removeEventListener('paste', onGlobalPaste);
+  }, [active, applyDetected, disabled, handleFile]);
+
+  const handleDrop = async (event) => {
+    event.preventDefault();
+    setDragActive(false);
+    if (disabledRef.current) return;
+    const file = event.dataTransfer?.files?.[0];
+    if (file && file.type.startsWith('image/')) {
+      await handleFile(file);
     }
   };
 
   const hasEncoded = Boolean(encoded.trim());
 
-  return <Card className="redeem-scanner-card" size="small" title="扫码核销">
-    <Space className="redeem-scanner-actions" wrap>
-      <Button type={hasEncoded ? 'default' : 'primary'} size="large" icon={<CameraOutlined />} loading={detecting} onClick={startCameraScan}>
-        {hasEncoded ? '重新扫码' : '打开摄像头扫码'}
-      </Button>
-      {scanning && <Button icon={<StopOutlined />} onClick={stopCamera}>停止扫码</Button>}
-      {/* 手机端也要能从相册选图：用户转发来的核销码图片在同一台手机上无法用摄像头扫。 */}
-      <Upload accept="image/*" showUploadList={false} beforeUpload={handleFile}>
-        <Button size={isMobile ? 'large' : 'middle'} icon={<UploadOutlined />} loading={detecting}>{isMobile ? '从相册选二维码图片' : '上传二维码图片'}</Button>
-      </Upload>
-      {!isMobile && <Button icon={<CopyOutlined />} onClick={readClipboard}>读取剪贴板</Button>}
-    </Space>
-    {(!isMobile || scanning) && <div className="redeem-scanner-grid">
-      <div className={`redeem-scanner-camera${scanning ? ' is-scanning' : ''}`}>
-        <video ref={videoRef} className={scanning ? 'redeem-scanner-video' : 'redeem-scanner-video is-hidden'} muted playsInline />
-        {!scanning && !isMobile && <div className="redeem-scanner-placeholder">
-          <Typography.Text strong>手机端优先扫码</Typography.Text>
-          <Typography.Text type="secondary">电脑端可上传或粘贴二维码图片。</Typography.Text>
-        </div>}
+  return (
+    <Card className="redeem-desk-scanner">
+      {scanning ? (
+        <div className="redeem-camera-active">
+          <div className="redeem-camera-frame">
+            <video ref={videoRef} className="redeem-camera-video" muted playsInline />
+            <div className="redeem-camera-reticle" aria-hidden="true" />
+          </div>
+          <Button block size="large" icon={<StopOutlined />} onClick={stopCamera}>停止扫码</Button>
+        </div>
+      ) : (
+        <div
+          className={`redeem-scan-stage${dragActive ? ' is-drag' : ''}`}
+          onDragOver={(e) => { e.preventDefault(); setDragActive(true); }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={handleDrop}
+        >
+          <div className="redeem-scan-emblem" aria-hidden="true"><QrcodeOutlined /></div>
+          <div className="redeem-scan-title">扫码或传图核销</div>
+          <Button
+            type="primary"
+            size="large"
+            block
+            icon={<CameraOutlined />}
+            loading={detecting}
+            disabled={disabled}
+            onClick={startCameraScan}
+            className="redeem-scan-primary"
+          >
+            {hasEncoded ? '重新扫码' : '开启扫码'}
+          </Button>
+          <div className="redeem-scan-secondary">
+            <Upload accept="image/*" showUploadList={false} disabled={disabled || detecting} beforeUpload={handleFile}>
+              <Button block icon={<UploadOutlined />} loading={detecting} disabled={disabled}>
+                {isMobile ? '从相册选图' : '上传二维码'}
+              </Button>
+            </Upload>
+            {!isMobile && (
+              <Button block icon={<CopyOutlined />} loading={detecting} disabled={disabled} onClick={readClipboard}>
+                粘贴截图
+              </Button>
+            )}
+          </div>
+          {!isMobile && (
+            <Typography.Text type="secondary" className="redeem-scan-shortcut">
+              可直接拖入二维码图片，或按 Ctrl / ⌘ + V 粘贴
+            </Typography.Text>
+          )}
+        </div>
+      )}
+
+      <div className="redeem-manual-footer">
+        <Button
+          type="link"
+          size="small"
+          icon={<FormOutlined />}
+          onClick={() => setManualOpen((v) => !v)}
+          style={{ paddingInline: 0 }}
+        >
+          {manualOpen ? '收起手动输入' : '手动输入核销码'}
+        </Button>
+        {manualOpen && (
+          <div style={{ marginTop: 8 }}>
+            <Input.TextArea
+              value={encoded}
+              disabled={disabled}
+              onChange={(event) => onEncodedChange(event.target.value)}
+              placeholder="粘贴核销码后自动识别"
+              rows={2}
+              allowClear
+            />
+          </div>
+        )}
       </div>
-      {!isMobile && <div className="redeem-scanner-panel">
-        <div className="redeem-scanner-paste" tabIndex={0} onPaste={handlePaste}>点击后粘贴二维码图片或 encoded 文本</div>
-        <Input.TextArea value={encoded} onChange={(event) => onEncodedChange(event.target.value)} placeholder="二维码 encoded 内容" rows={3} />
-      </div>}
-    </div>}
-  </Card>;
+    </Card>
+  );
 }
