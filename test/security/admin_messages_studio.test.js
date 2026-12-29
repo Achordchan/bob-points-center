@@ -1935,6 +1935,12 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
 
     //    b) 删除预设：确认框必须明确提示删除生效目标群会立即切换推送目标；返回不完整响应恢复时同时保留模板草稿与抽屉内本地 recipients 编辑
     await upsertGroupCardPreset(groupDb, { name: '待删恢复群', openConversationId: 'cid_del_recover' });
+    const refreshAfterRecoverActivate = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0];
+    await clickNode(refreshAfterRecoverActivate);
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：待删恢复群'),
+      'editor must show the newly activated preset before deletion recovery',
+    );
     const drawerOpenBtn9 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
     await clickNode(drawerOpenBtn9);
     const drawer9 = await waitFor(
@@ -1984,6 +1990,17 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     )[0];
     assert.equal(manualTitleAfterDeleteRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete preset delete recovery');
     assert.equal(recipientsAfterDeleteRecovery.value, 'u_admin3', 'incomplete preset delete recovery must reset drawer to authoritative server recipients');
+    const afterDeleteRecover = await getGroupCardSettings(groupDb);
+    assert.equal(
+      afterDeleteRecover.channelPresets.some((item) => item.openConversationId === 'cid_del_recover'),
+      false,
+      'recovered deletion must remove the active preset',
+    );
+    assert.equal(afterDeleteRecover.channel.openConversationId, afterDeleteRecover.channelPresets[0]?.openConversationId);
+    assert.ok(
+      getGroupPanel().textContent.includes(`目标群：${afterDeleteRecover.channelPresets[0]?.name || ''}`),
+      'recovered deletion must display the replacement delivery target',
+    );
     const closePresetModal9Btn = findNodes(presetModal9, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closePresetModal9Btn);
 
