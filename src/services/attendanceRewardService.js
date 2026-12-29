@@ -1148,6 +1148,26 @@ function auditSeedPriority(status, skipReason) {
   return 2; // 终态跳过（如 skipped_approve_source / skipped_late_offset / skipped_late 等）
 }
 
+function auditSeedIsNewer(incoming, prev) {
+  const incomingTs = Number(incoming?.audit_created_at || 0);
+  const prevTs = Number(prev?.audit_created_at || 0);
+  if (incomingTs !== prevTs) return incomingTs > prevTs;
+  return Number(incoming?.audit_id || 0) >= Number(prev?.audit_id || 0);
+}
+
+function mergeSeedMetadata(prev, incoming) {
+  const newer = auditSeedIsNewer(incoming, prev);
+  const primary = newer ? incoming : prev;
+  const secondary = newer ? prev : incoming;
+  return {
+    check_type: primary.check_type || secondary.check_type,
+    source_type: primary.source_type || secondary.source_type,
+    time_result: primary.time_result || secondary.time_result,
+    audit_created_at: primary.audit_created_at || secondary.audit_created_at || 0,
+    audit_id: primary.audit_id || secondary.audit_id || 0,
+  };
+}
+
 function mergeSeedCandidate(map, key, incoming, misdatedWorkDate = '') {
   const prev = map.get(key);
   if (!prev) {
@@ -1160,9 +1180,7 @@ function mergeSeedCandidate(map, key, incoming, misdatedWorkDate = '') {
   const prevPrio = auditSeedPriority(prev.status, prev.skip_reason);
   const nextPrio = auditSeedPriority(incoming.status, incoming.skip_reason);
   const mergedMeta = {
-    check_type: incoming.check_type || prev.check_type,
-    source_type: incoming.source_type || prev.source_type,
-    time_result: incoming.time_result || prev.time_result,
+    ...mergeSeedMetadata(prev, incoming),
     misdatedWorkDates: prev.misdatedWorkDates,
   };
   if (nextPrio >= prevPrio) {
@@ -1170,6 +1188,17 @@ function mergeSeedCandidate(map, key, incoming, misdatedWorkDate = '') {
   } else {
     map.set(key, { ...prev, ...mergedMeta });
   }
+}
+
+function findSeedCandidateByPunch(candidatesByKey, misdatedCandidatesByKey, userid, checkTimeMs) {
+  for (const map of [candidatesByKey, misdatedCandidatesByKey]) {
+    for (const [key, value] of map.entries()) {
+      if (value.userid === userid && Number(value.check_time_ms) === Number(checkTimeMs)) {
+        return { map, key, value };
+      }
+    }
+  }
+  return null;
 }
 
 const SEED_RANK_SQL = (alias) => `CASE
@@ -1255,11 +1284,39 @@ async function confirmCorrectWorkDateRecord(db, candidate) {
   return true;
 }
 
+async function restoreMaxPerDayIfSlotFree(db, { userid, workDate, maxPerDay }) {
+  if (!userid || !workDate || typeof db?.get !== 'function') return;
+  const row = await db.get(
+    `SELECT COUNT(*) AS cnt
+       FROM attendance_reward_records
+      WHERE userid = ? AND work_date = ? AND status = 'rewarded'`,
+    [userid, workDate],
+  );
+  // 内存 mock 的 get() 可能返回普通记录行；只有真实 COUNT 结果才据此重开。
+  if (!row || !Object.prototype.hasOwnProperty.call(row, 'cnt')) return;
+  if (Number(row.cnt || 0) >= Number(maxPerDay || 1)) return;
+  await db.run(
+    `UPDATE attendance_reward_records
+        SET status = 'pending',
+            skip_reason = NULL,
+            notify_status = NULL,
+            updated_at = unixepoch()
+      WHERE userid = ?
+        AND work_date = ?
+        AND status = 'skipped'
+        AND skip_reason = 'max_per_day'`,
+    [userid, workDate],
+  );
+}
+
 async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) {
   const effectiveWorkDate = candidate?.work_date || '';
   if (!misdatedWorkDate || !effectiveWorkDate || misdatedWorkDate === effectiveWorkDate) return;
 
-  const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
+  // 生产库 scoped 事务的 transaction() 会另开连接；已在事务内时必须复用当前连接，才能保住 advisory lock。
+  const runInTx = (db?.__txScoped === true || typeof db?.transaction !== 'function')
+    ? (fn) => fn(db)
+    : (fn) => db.transaction(fn);
   await runInTx(async (tx) => {
     if (typeof tx?.exec === 'function') {
       await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: misdatedWorkDate });
@@ -1309,104 +1366,229 @@ async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) 
   });
 }
 
-export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize = AUDIT_SEED_PAGE_SIZE } = {}) {
-  const range = getDateRange(date);
-  // 不再用 created_at <= range.toTs 截断上限，同时按主键 id 分页读取，
-  // 1) 按 (userid, work_date, check_time_ms) 合并单日目标候选（rewarded > 终态跳过 > deferred > 临时跳过/试运行），
-  //    通过受限 ON CONFLICT DO UPDATE 仅更新旧版回填的 historical 记录，不动在线活记录；
-  // 2) 对确凿跨天错写的 historical 重复行，先确保真实工作日的记录已建立，再原子清理错日 historical 副本并重开受影响的 max_per_day。
-  const lowerBoundTs = range.fromTs - 86400;
-  const limit = Math.max(1, Math.min(2000, Math.floor(Number(pageSize) || AUDIT_SEED_PAGE_SIZE)));
-  const candidatesByKey = new Map();
-  const misdatedCandidatesByKey = new Map();
-  let lastId = 0;
+function parseSeedAuditRow(row) {
+  let payload = null;
+  try { payload = row?.payload ? JSON.parse(String(row.payload)) : null; } catch { payload = null; }
+  const userid = String(row?.actor_id || payload?.userid || '').trim();
+  const checkTimeMs = Number(payload?.checkTimeMs || 0);
+  if (!userid || !Number.isFinite(checkTimeMs) || checkTimeMs <= 0) return null;
 
+  // 按打卡时间本身对应的工作日归属，绝不把跨天补发/迟到抵扣的日志回填到日志产生当天。
+  const payloadWorkDate = typeof payload?.workDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(payload.workDate.trim())
+    ? payload.workDate.trim()
+    : '';
+  const derivedWorkDate = payloadWorkDate || getCstParts(checkTimeMs).workDate;
+  if (!derivedWorkDate) return null;
+
+  const createdAtSec = Number(row?.created_at || 0);
+  const auditCreatedDate = Number.isFinite(createdAtSec) && createdAtSec > 0
+    ? getCstParts(createdAtSec * 1000).workDate
+    : '';
+  const eventType = String(row?.event_type || '');
+  const isReward = eventType === 'attendance_reward';
+  const isTestPassed = eventType === 'attendance_test_passed';
+  return {
+    userid,
+    checkTimeMs,
+    derivedWorkDate,
+    auditCreatedDate,
+    incoming: {
+      userid,
+      user_name_snapshot: String(row?.actor_name || payload?.name || userid),
+      work_date: derivedWorkDate,
+      check_time_ms: checkTimeMs,
+      check_time_text: payload?.checkTimeText ? String(payload.checkTimeText) : formatCstTime(checkTimeMs),
+      check_type: payload?.checkType ? String(payload.checkType) : '',
+      source_type: payload?.sourceType ? String(payload.sourceType).trim() : '',
+      time_result: payload?.timeResult ? String(payload.timeResult).trim() : '',
+      event_source: payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
+      status: isReward ? 'rewarded' : (isTestPassed ? 'test_passed' : 'skipped'),
+      skip_reason: isReward ? null : (isTestPassed ? 'test_mode' : (payload?.reason ? String(payload.reason) : null)),
+      reward_amount: isReward ? Number(payload?.amount || 0) : null,
+      reward_reason: isReward ? (payload?.reason ? String(payload.reason) : null) : null,
+      audit_created_at: Number.isFinite(createdAtSec) ? createdAtSec : 0,
+      audit_id: Number(row?.id || 0),
+    },
+  };
+}
+
+function classifySeedAudit(parsed, rangeDate) {
+  const isTargetWorkDate = parsed.derivedWorkDate === rangeDate;
+  const isMisdatedCreatedOnRangeDate = !isTargetWorkDate && parsed.auditCreatedDate === rangeDate;
+  return { isTargetWorkDate, isMisdatedCreatedOnRangeDate };
+}
+
+async function scanSeedAuditPages(db, { sql, paramsForPage, limit, onRows }) {
+  let lastId = 0;
   for (;;) {
     // eslint-disable-next-line no-await-in-loop
-    const auditRows = await db.all(
-      `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
-         FROM audit_logs
-        WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
-          AND created_at >= ?
-          AND id > ?
-        ORDER BY id ASC
-        LIMIT ?`,
-      [lowerBoundTs, lastId, limit],
-    );
+    const auditRows = await db.all(sql, paramsForPage(lastId, limit));
     if (!Array.isArray(auditRows) || auditRows.length === 0) break;
-
-    for (const row of auditRows) {
-      let payload = null;
-      try { payload = row?.payload ? JSON.parse(String(row.payload)) : null; } catch { payload = null; }
-      const userid = String(row?.actor_id || payload?.userid || '').trim();
-      const checkTimeMs = Number(payload?.checkTimeMs || 0);
-      if (!userid || !Number.isFinite(checkTimeMs) || checkTimeMs <= 0) continue;
-
-      // 按打卡时间本身对应的工作日归属，绝不把跨天补发/迟到抵扣的日志回填到日志产生当天。
-      const payloadWorkDate = typeof payload?.workDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(payload.workDate.trim())
-        ? payload.workDate.trim()
-        : '';
-      const derivedWorkDate = payloadWorkDate || getCstParts(checkTimeMs).workDate;
-      if (!derivedWorkDate) continue;
-
-      const createdAtSec = Number(row?.created_at || 0);
-      const auditCreatedDate = Number.isFinite(createdAtSec) && createdAtSec > 0
-        ? getCstParts(createdAtSec * 1000).workDate
-        : '';
-      const isTargetWorkDate = derivedWorkDate === range.date;
-      const isMisdatedCreatedOnRangeDate = !isTargetWorkDate && auditCreatedDate === range.date;
-      if (!isTargetWorkDate && !isMisdatedCreatedOnRangeDate) continue;
-
-      const eventType = String(row?.event_type || '');
-      const isReward = eventType === 'attendance_reward';
-      const isTestPassed = eventType === 'attendance_test_passed';
-      const incoming = {
-        userid,
-        user_name_snapshot: String(row?.actor_name || payload?.name || userid),
-        work_date: derivedWorkDate,
-        check_time_ms: checkTimeMs,
-        check_time_text: payload?.checkTimeText ? String(payload.checkTimeText) : formatCstTime(checkTimeMs),
-        check_type: payload?.checkType ? String(payload.checkType) : '',
-        source_type: payload?.sourceType ? String(payload.sourceType).trim() : '',
-        time_result: payload?.timeResult ? String(payload.timeResult).trim() : '',
-        event_source: payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
-        status: isReward ? 'rewarded' : (isTestPassed ? 'test_passed' : 'skipped'),
-        skip_reason: isReward ? null : (isTestPassed ? 'test_mode' : (payload?.reason ? String(payload.reason) : null)),
-        reward_amount: isReward ? Number(payload?.amount || 0) : null,
-        reward_reason: isReward ? (payload?.reason ? String(payload.reason) : null) : null,
-      };
-
-      const key = `${userid}:${derivedWorkDate}:${checkTimeMs}`;
-      if (isTargetWorkDate) {
-        const misdated = auditCreatedDate && auditCreatedDate !== derivedWorkDate ? auditCreatedDate : '';
-        mergeSeedCandidate(candidatesByKey, key, incoming, misdated);
-      } else if (isMisdatedCreatedOnRangeDate) {
-        mergeSeedCandidate(misdatedCandidatesByKey, key, incoming, range.date);
-      }
-    }
-
+    onRows(auditRows);
     if (auditRows.length < limit) break;
     const nextLastId = Number(auditRows[auditRows.length - 1]?.id);
     if (!Number.isFinite(nextLastId) || nextLastId <= lastId) break;
     lastId = nextLastId;
   }
+}
+
+async function persistSeedCandidate(db, candidate, maxPerDay) {
+  const lockDates = [...new Set([candidate.work_date, ...candidate.misdatedWorkDates].filter(Boolean))].sort();
+  const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
+  await runInTx(async (tx) => {
+    if (typeof tx?.exec === 'function') {
+      for (const workDate of lockDates) {
+        // eslint-disable-next-line no-await-in-loop
+        await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: workDate });
+      }
+    }
+    await upsertSeedCandidate(tx, candidate);
+    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
+      // eslint-disable-next-line no-await-in-loop
+      await deleteMisdatedHistoricalRow(tx, { candidate, misdatedWorkDate });
+    }
+    await restoreMaxPerDayIfSlotFree(tx, {
+      userid: candidate.userid,
+      workDate: candidate.work_date,
+      maxPerDay,
+    });
+    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
+      // eslint-disable-next-line no-await-in-loop
+      await restoreMaxPerDayIfSlotFree(tx, {
+        userid: candidate.userid,
+        workDate: misdatedWorkDate,
+        maxPerDay,
+      });
+    }
+  });
+}
+
+export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize = AUDIT_SEED_PAGE_SIZE } = {}) {
+  const range = getDateRange(date);
+  // 审计扫描按显式 workDate、请求日 created_at、以及缺少 workDate 的旧载荷收窄，
+  // 同时按主键 id 分页；对已发现的打卡再补扫后续核验日志，避免旧审计覆盖更新后的元数据。
+  // 1) 按 (userid, work_date, check_time_ms) 合并单日目标候选（rewarded > 终态跳过 > deferred > 临时跳过/试运行），
+  //    通过受限 ON CONFLICT DO UPDATE 仅更新旧版回填的 historical 记录，不动在线活记录；
+  // 2) 对确凿跨天错写的 historical 重复行，先确保真实工作日的记录已建立，再原子清理错日 historical 副本并重开受影响的 max_per_day。
+  const lowerBoundTs = range.fromTs - 86400;
+  const limit = Math.max(1, Math.min(2000, Math.floor(Number(pageSize) || AUDIT_SEED_PAGE_SIZE)));
+  const settings = await getAttendanceRewardSettings(db);
+  const maxPerDay = Number(settings?.maxPerDay || 1);
+  const candidatesByKey = new Map();
+  const misdatedCandidatesByKey = new Map();
+  const discoveredPunches = new Map();
+  const workDateLike = `%"workDate":"${range.date}"%`;
+  const workDateLikeSpaced = `%"workDate": "${range.date}"%`;
+
+  const ingestParsed = (parsed, { allowExistingPunch = false } = {}) => {
+    const { isTargetWorkDate, isMisdatedCreatedOnRangeDate } = classifySeedAudit(parsed, range.date);
+    const existing = findSeedCandidateByPunch(
+      candidatesByKey,
+      misdatedCandidatesByKey,
+      parsed.userid,
+      parsed.checkTimeMs,
+    );
+    if (!isTargetWorkDate && !isMisdatedCreatedOnRangeDate && !(allowExistingPunch && existing)) return;
+
+    const key = `${parsed.userid}:${parsed.derivedWorkDate}:${parsed.checkTimeMs}`;
+    if (isTargetWorkDate || (existing && existing.map === candidatesByKey)) {
+      const misdated = parsed.auditCreatedDate && parsed.auditCreatedDate !== parsed.derivedWorkDate
+        ? parsed.auditCreatedDate
+        : '';
+      mergeSeedCandidate(candidatesByKey, existing && existing.map === candidatesByKey ? existing.key : key, parsed.incoming, misdated);
+    } else {
+      mergeSeedCandidate(
+        misdatedCandidatesByKey,
+        existing && existing.map === misdatedCandidatesByKey ? existing.key : key,
+        parsed.incoming,
+        range.date,
+      );
+    }
+    discoveredPunches.set(`${parsed.userid}:${parsed.checkTimeMs}`, {
+      userid: parsed.userid,
+      checkTimeMs: parsed.checkTimeMs,
+    });
+  };
+
+  await scanSeedAuditPages(db, {
+    sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+         FROM audit_logs
+        WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+          AND created_at >= ?
+          AND id > ?
+          AND (
+            payload LIKE ?
+            OR payload LIKE ?
+            OR (created_at >= ? AND created_at <= ?)
+            OR payload NOT LIKE '%"workDate"%'
+          )
+        ORDER BY id ASC
+        LIMIT ?`,
+    limit,
+    paramsForPage: (lastId, pageLimit) => [
+      lowerBoundTs,
+      lastId,
+      workDateLike,
+      workDateLikeSpaced,
+      range.fromTs,
+      range.toTs,
+      pageLimit,
+    ],
+    onRows: (auditRows) => {
+      for (const row of auditRows) {
+        const parsed = parseSeedAuditRow(row);
+        if (parsed) ingestParsed(parsed);
+      }
+    },
+  });
+
+  for (const punch of discoveredPunches.values()) {
+    const checkTimeText = String(punch.checkTimeMs);
+    // eslint-disable-next-line no-await-in-loop
+    await scanSeedAuditPages(db, {
+      sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+           FROM audit_logs
+          WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+            AND (actor_id = ? OR payload LIKE ?)
+            AND id > ?
+            AND (
+              payload LIKE ?
+              OR payload LIKE ?
+              OR payload LIKE ?
+              OR payload LIKE ?
+            )
+          ORDER BY id ASC
+          LIMIT ?`,
+      limit,
+      paramsForPage: (lastId, pageLimit) => [
+        punch.userid,
+        `%"userid":"${punch.userid}"%`,
+        lastId,
+        `%"checkTimeMs":${checkTimeText},%`,
+        `%"checkTimeMs":${checkTimeText}}%`,
+        `%"checkTimeMs": ${checkTimeText},%`,
+        `%"checkTimeMs": ${checkTimeText}}%`,
+        pageLimit,
+      ],
+      onRows: (auditRows) => {
+        for (const row of auditRows) {
+          const parsed = parseSeedAuditRow(row);
+          if (!parsed) continue;
+          if (parsed.userid !== punch.userid || parsed.checkTimeMs !== punch.checkTimeMs) continue;
+          ingestParsed(parsed, { allowExistingPunch: true });
+        }
+      },
+    });
+  }
 
   for (const candidate of candidatesByKey.values()) {
     // eslint-disable-next-line no-await-in-loop
-    await upsertSeedCandidate(db, candidate);
-    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
-      // eslint-disable-next-line no-await-in-loop
-      await deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate });
-    }
+    await persistSeedCandidate(db, candidate, maxPerDay);
   }
 
   for (const candidate of misdatedCandidatesByKey.values()) {
     // eslint-disable-next-line no-await-in-loop
-    await upsertSeedCandidate(db, candidate);
-    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
-      // eslint-disable-next-line no-await-in-loop
-      await deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate });
-    }
+    await persistSeedCandidate(db, candidate, maxPerDay);
   }
 }
 
