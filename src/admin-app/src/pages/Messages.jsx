@@ -643,6 +643,10 @@ function isCompleteSettingsPayload(data, { templates = [], withChannel = false, 
     if (!Object.prototype.hasOwnProperty.call(data.channel, 'recipients')) return false;
     if (!isValidRecipientsValue(data.channel.recipients)) return false;
     if (serverSupportsMode(data, 'channel')) {
+      for (const field of ['cardTemplateId', 'titleKey', 'contentKey', 'searchIcon']) {
+        if (!Object.prototype.hasOwnProperty.call(data.channel, field)) return false;
+        if (data.channel[field] !== null && typeof data.channel[field] !== 'string') return false;
+      }
       if (!data.channelInherited || typeof data.channelInherited !== 'object' || Array.isArray(data.channelInherited)) return false;
       if (typeof data.channelInherited.openConversationId !== 'boolean') return false;
     }
@@ -966,7 +970,12 @@ function SettingsEditor({
   };
 
   useEffect(() => {
+    setActiveField(null);
+  }, [activeKey]);
+
+  useEffect(() => {
     if (active) return;
+    setActiveField(null);
     pickGenRef.current += 1;
     dismissPendingConfirms();
     setTestModalOpen(false);

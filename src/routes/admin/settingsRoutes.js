@@ -91,6 +91,9 @@ export function registerAdminSettingsRoutes(router) {
 
   router.post('/settings/notify', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
+    if (String(req.body?.mode || '').trim()) {
+      return res.status(400).json({ error: 'use /settings/notify/patch for partial updates' });
+    }
     try {
       res.setHeader('Cache-Control', 'no-store');
       const data = await saveNotifySettings(db, req.body || {});
@@ -195,6 +198,9 @@ export function registerAdminSettingsRoutes(router) {
   router.post('/settings/group-card', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
+    if (String(req.body?.mode || '').trim()) {
+      return res.status(400).json({ error: 'use /settings/group-card/patch for partial updates' });
+    }
     try {
       res.setHeader('Cache-Control', 'no-store');
       const saved = await saveGroupCardSettings(db, req.body || {}, {

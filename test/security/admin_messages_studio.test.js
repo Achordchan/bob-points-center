@@ -897,6 +897,27 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   });
   assert.equal(badDeletePatch.statusCode, 400);
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
+
+  // e) 旧全量端点 /settings/group-card 与 /settings/notify 拒绝 partial mode（避免绕过 /patch 的并发校验）
+  const legacyPartialChannel = await invokeRoute('POST /settings/group-card', {
+    mode: 'channel',
+    channel: { openConversationId: 'cid_route_b' },
+  });
+  assert.equal(legacyPartialChannel.statusCode, 400);
+  const legacyPartialDelete = await invokeRoute('POST /settings/group-card', {
+    mode: 'delete_preset',
+    openConversationId: 'cid_route_legacy',
+  });
+  assert.equal(legacyPartialDelete.statusCode, 400);
+  const legacyPartialNotify = await invokeRoute('POST /settings/notify', {
+    mode: 'templates',
+    templates: {},
+  });
+  assert.equal(legacyPartialNotify.statusCode, 400);
+  assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
+  // 旧全量端点 reset: true 仍正常放行
+  const legacyResetOk = await invokeRoute('POST /settings/group-card', { reset: true });
+  assert.equal(legacyResetOk.statusCode, 200);
 });
 
 test('通知模板双栏工作台：未加载锁保存、变量插入与提交、群配置抽屉取消回滚、测试搜索防竞态与 Tab Hash 重置', async () => {
@@ -3744,6 +3765,56 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         (n) => n.tagName === 'INPUT',
       )[0];
       assert.equal(titleKeyAfterInactiveDel.value, '', 'confirmed inactive preset delete syncs drawer to authoritative server config');
+      await clickNode(findNodes(presetModalR29, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+      await clickNode(findNodes(drawerR29, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+
+      // d) 缺失高级通道字段（如 cardTemplateId）的响应必须视为不完整并锁定编辑
+      const missingCardTemplateSnap = {
+        ...toFrontendGroupCard(await getGroupCardSettings(groupDb)),
+        channel: { ...toFrontendGroupCard(await getGroupCardSettings(groupDb)).channel },
+      };
+      delete missingCardTemplateSnap.channel.cardTemplateId;
+      customNextGroupGetData = missingCardTemplateSnap;
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('配置响应不完整'))[0],
+        'group response missing advanced channel field cardTemplateId must be rejected as incomplete',
+      );
+      assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true);
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0]);
+      await waitFor(() => !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, 'reloaded after missing cardTemplateId');
+
+      // e) 切换模板时自动清空旧选区 activeField：在模板 A 标题选中文字 -> 切到模板 B -> 切回模板 A -> 点击变量胶囊，
+      //    不得替换模板 A 标题文字，应追加到正文
+      const manualNavBtnR31 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent.includes('手动群通知'))[0];
+      const mallOpenNavBtnR31 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent.includes('商城开启'))[0];
+      await clickNativeButton(manualNavBtnR31);
+      const manualTitleR31 = findNodes(
+        findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      const titleBeforeSwitchR31 = manualTitleR31.value;
+      const manualContentR31Before = findNodes(
+        findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.content')[0],
+        (n) => n.tagName === 'TEXTAREA',
+      )[0].value;
+      await React.act(async () => {
+        clicks.get(manualTitleR31.getAttribute('data-select-id'))({ target: { selectionStart: 0, selectionEnd: 4 } });
+      });
+      await clickNativeButton(mallOpenNavBtnR31);
+      await clickNativeButton(manualNavBtnR31);
+      const manualVarPillR31 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent.includes('{{title}}'))[0];
+      await clickNativeButton(manualVarPillR31);
+      const manualTitleR31After = findNodes(
+        findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      const manualContentR31After = findNodes(
+        findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.content')[0],
+        (n) => n.tagName === 'TEXTAREA',
+      )[0];
+      assert.equal(manualTitleR31After.value, titleBeforeSwitchR31, 'switching templates away and back must clear stale title selection');
+      assert.equal(manualContentR31After.value, `${manualContentR31Before}{{title}}`, 'variable pill after template switch must append to body');
     } finally {
       testCfg.dingtalk.groupOpenConversationId = '';
       groupFallbackOpenConversationId = '';
