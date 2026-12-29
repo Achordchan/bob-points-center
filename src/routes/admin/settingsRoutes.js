@@ -115,6 +115,9 @@ export function registerAdminSettingsRoutes(router) {
     if (!isValidTemplatePatch(req.body?.templates)) {
       return res.status(400).json({ error: 'missing or invalid templates' });
     }
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'enabled') && typeof req.body.enabled !== 'boolean') {
+      return res.status(400).json({ error: 'missing or invalid enabled' });
+    }
     try {
       res.setHeader('Cache-Control', 'no-store');
       const data = await saveNotifySettings(db, req.body || {});
@@ -260,6 +263,9 @@ export function registerAdminSettingsRoutes(router) {
     if (mode === 'templates' && !isValidTemplatePatch(req.body?.templates)) {
       return res.status(400).json({ error: 'missing or invalid templates' });
     }
+    if (mode === 'templates' && Object.prototype.hasOwnProperty.call(req.body || {}, 'enabled') && typeof req.body.enabled !== 'boolean') {
+      return res.status(400).json({ error: 'missing or invalid enabled' });
+    }
     if (mode === 'channel') {
       const rawChannel = req.body?.channel;
       if (!rawChannel || typeof rawChannel !== 'object' || Array.isArray(rawChannel)) {
@@ -279,6 +285,15 @@ export function registerAdminSettingsRoutes(router) {
         && typeof ch.broadcastAll !== 'boolean'
       ) {
         return res.status(400).json({ error: 'missing or invalid channel.broadcastAll' });
+      }
+      for (const key of ['cardTemplateId', 'operatorUserid', 'titleKey', 'contentKey', 'searchIcon']) {
+        if (
+          Object.prototype.hasOwnProperty.call(ch, key)
+          && ch[key] !== null
+          && typeof ch[key] !== 'string'
+        ) {
+          return res.status(400).json({ error: `missing or invalid channel.${key}` });
+        }
       }
       if (
         Object.prototype.hasOwnProperty.call(ch, 'recipients')

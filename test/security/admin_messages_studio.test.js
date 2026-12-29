@@ -981,6 +981,40 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     templates: ['invalid'],
   });
   assert.equal(badNotifyTemplates.statusCode, 400, 'notify template patch must reject a non-object templates payload');
+  const groupBeforeBadSwitch = await getGroupCardSettings(routeDb);
+  const notifyBeforeBadSwitch = await getNotifySettings(routeDb);
+  const badEnabled = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'templates',
+    enabled: 'false',
+    templates: { manual: { title: 'Updated' } },
+  });
+  assert.equal(badEnabled.statusCode, 400, 'template patch must reject non-boolean enabled');
+  const groupAfterBadSwitch = await getGroupCardSettings(routeDb);
+  assert.equal(groupAfterBadSwitch.enabled, groupBeforeBadSwitch.enabled, 'malformed group-card switch must not change enabled');
+  assert.equal(groupAfterBadSwitch.templates.manual.title, groupBeforeBadSwitch.templates.manual.title, 'malformed group-card switch must not persist template edits');
+  const badNotifyEnabled = await invokeRoute('POST /settings/notify/patch', {
+    mode: 'templates',
+    enabled: 'false',
+    templates: { manual: { title: 'NotifyUpdated' } },
+  });
+  assert.equal(badNotifyEnabled.statusCode, 400, 'notify template patch must reject non-boolean enabled');
+  const notifyAfterBadSwitch = await getNotifySettings(routeDb);
+  assert.equal(notifyAfterBadSwitch.enabled, notifyBeforeBadSwitch.enabled, 'malformed notify switch must not change enabled');
+  assert.equal(
+    notifyAfterBadSwitch.templates?.manual?.title,
+    notifyBeforeBadSwitch.templates?.manual?.title,
+    'malformed notify switch must not persist template edits',
+  );
+  const badTitleKey = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'channel',
+    channel: { titleKey: { label: 'title' } },
+  });
+  assert.equal(badTitleKey.statusCode, 400, 'channel patch must reject non-string metadata');
+  assert.equal(
+    (await getGroupCardSettings(routeDb)).channel.titleKey,
+    groupBeforeBadSwitch.channel.titleKey,
+    'malformed channel metadata must preserve the existing titleKey',
+  );
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
   assert.equal(
     (await getGroupCardSettings(routeDb)).channelPresets.some((item) => item.openConversationId === 'cid_route_legacy'),
