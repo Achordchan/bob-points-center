@@ -375,6 +375,7 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
 
   useEffect(() => {
     if (open) {
+      form.resetFields();
       form.setFieldsValue({ event: defaultEvent || notifyTemplates[0].key });
     } else {
       searchReqIdRef.current += 1;
@@ -635,6 +636,22 @@ function normalizeConversationIdForCompare(val) {
   return s || null;
 }
 
+function normalizeRecipientsForCompare(val) {
+  if (val === undefined || val === null) return [];
+  const arr = Array.isArray(val)
+    ? val
+    : String(val).split(/[\r\n,，]+/g);
+  return arr
+    .map((item) => (item === null || item === undefined ? '' : String(item).trim()))
+    .filter(Boolean);
+}
+
+function normalizeChannelFieldForCompare(key, val) {
+  if (key === 'openConversationId') return normalizeConversationIdForCompare(val);
+  if (key === 'recipients') return normalizeRecipientsForCompare(val);
+  return val;
+}
+
 function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, { keepLocalConversationId = false } = {}) {
   const next = { ...(savedChannel || {}) };
   if (!backupChannel) return next;
@@ -642,8 +659,8 @@ function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, 
   const keys = new Set([...Object.keys(cur), ...Object.keys(backupChannel)]);
   for (const key of keys) {
     if (key === 'openConversationId' && !keepLocalConversationId) continue;
-    const curVal = key === 'openConversationId' ? normalizeConversationIdForCompare(cur[key]) : cur[key];
-    const bakVal = key === 'openConversationId' ? normalizeConversationIdForCompare(backupChannel[key]) : backupChannel[key];
+    const curVal = normalizeChannelFieldForCompare(key, cur[key]);
+    const bakVal = normalizeChannelFieldForCompare(key, backupChannel[key]);
     if (!valuesEqual(curVal, bakVal)) {
       if (Object.prototype.hasOwnProperty.call(cur, key)) next[key] = cur[key];
       else delete next[key];
@@ -827,8 +844,8 @@ function SettingsEditor({
     }
   };
 
-  const startPartialWriteRecovery = async ({ prevBaseline, kind, deletedPresetId = '' }) => {
-    pendingRecoveryRef.current = { prevBaseline, kind, deletedPresetId };
+  const startPartialWriteRecovery = async ({ prevBaseline, kind, deletedPresetId = '', pickedConversationId = '' }) => {
+    pendingRecoveryRef.current = { prevBaseline, kind, deletedPresetId, pickedConversationId };
     lastSavedDataRef.current = null;
     setLoaded(false);
     if (kind === 'channel_save') {
@@ -862,7 +879,13 @@ function SettingsEditor({
           if (pendingRecovery.kind === 'preset_delete' || pendingRecovery.kind === 'channel_reconcile') {
             applyReconciledPresetDelete(nextData, pendingRecovery.deletedPresetId);
           } else if (pendingRecovery.kind === 'group_pick') {
-            applyReconciledGroupPick(nextData);
+            const authoritativeId = String(nextData?.channel?.openConversationId || '').trim();
+            const pickedId = String(pendingRecovery.pickedConversationId || '').trim();
+            if (!pickedId || authoritativeId === pickedId) {
+              applyReconciledGroupPick(nextData);
+            } else {
+              applyReconciledPresetDelete(nextData, '');
+            }
           } else if (pendingRecovery.kind === 'template_save' && channelBackupRef.current) {
             applyReconciledPresetDelete(nextData, '');
           } else {
@@ -998,10 +1021,12 @@ function SettingsEditor({
     const patch = {};
     const keys = new Set([...Object.keys(nextChannel), ...Object.keys(backup)]);
     for (const key of keys) {
-      const nextVal = key === 'openConversationId' ? normalizeConversationIdForCompare(nextChannel[key]) : nextChannel[key];
-      const prevVal = key === 'openConversationId' ? normalizeConversationIdForCompare(backup[key]) : backup[key];
+      const nextVal = normalizeChannelFieldForCompare(key, nextChannel[key]);
+      const prevVal = normalizeChannelFieldForCompare(key, backup[key]);
       if (!valuesEqual(nextVal, prevVal)) {
-        patch[key] = Object.prototype.hasOwnProperty.call(nextChannel, key) ? nextVal : null;
+        patch[key] = Object.prototype.hasOwnProperty.call(nextChannel, key)
+          ? (key === 'openConversationId' ? nextVal : nextChannel[key])
+          : null;
       }
     }
     return patch;
@@ -1299,7 +1324,11 @@ function SettingsEditor({
       } catch (err) {
         if (isAmbiguousWriteError(err)) {
           message.error(err?.message || '保存群预设状态未知，正在重新同步配置');
-          await startPartialWriteRecovery({ prevBaseline, kind: 'group_pick' });
+          await startPartialWriteRecovery({
+            prevBaseline,
+            kind: 'group_pick',
+            pickedConversationId: conversation.openConversationId,
+          });
           return;
         }
         throw err;
@@ -1307,7 +1336,11 @@ function SettingsEditor({
         postingGroupPickRef.current = false;
       }
       if (!isCompleteSettingsPayload(data?.data, payloadSchema)) {
-        const recovered = await startPartialWriteRecovery({ prevBaseline, kind: 'group_pick' });
+        const recovered = await startPartialWriteRecovery({
+          prevBaseline,
+          kind: 'group_pick',
+          pickedConversationId: conversation.openConversationId,
+        });
         if (recovered) message.success('已保存群预设并立即启用为当前目标群（未保存的接收人等配置需点击“保存配置”生效）');
         return;
       }

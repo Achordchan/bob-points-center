@@ -662,6 +662,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let groupFallbackOpenConversationId = '';
   let dropBeforeNextGroupPost = false;
   let dropAfterNextGroupPost = false;
+  let dropBeforeNextPresetPost = false;
   let customNextGroupGetData = null;
   let customNextGroupPostData = null;
   let customNextPresetPostData = null;
@@ -765,6 +766,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         return { ok: true, data: toFrontendGroupCard(saved) };
       }
       if (url === '/admin/settings/group-card/preset' && opts.method === 'POST') {
+        if (dropBeforeNextPresetPost) {
+          dropBeforeNextPresetPost = false;
+          throw new TypeError('Failed to fetch');
+        }
         if (deferredNextPresetPost) {
           const d = deferredNextPresetPost;
           deferredNextPresetPost = null;
@@ -948,6 +953,22 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     });
     assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_old').length, 0, 'stale user search response must not overwrite newer options');
     assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_new').length, 1);
+    // 选中接收人后关闭再重新打开私聊测试弹窗，之前的接收人必须被清空（需要重新选择）
+    await React.act(async () => {
+      clicks.get(userSelect.getAttribute('data-change-id'))('u_new');
+    });
+    assert.equal(userSelect.getAttribute('data-value'), 'u_new');
+    const closeNotifyModalBtn = findNodes(modal, (n) => n.tagName === 'BUTTON' && n.textContent === '取消')[0];
+    await clickNode(closeNotifyModalBtn);
+    await waitFor(() => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal').length === 0, 'notify test modal closed');
+    const reopenNotifyTestBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0];
+    await clickNode(reopenNotifyTestBtn);
+    const reopenedNotifyModal = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'notify test modal reopened',
+    );
+    const reopenedUserSelect = findNodes(reopenedNotifyModal, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0];
+    assert.equal(reopenedUserSelect.getAttribute('data-value'), '', 'reopening private test modal must clear previous recipient');
 
     // 3) 群卡片模板 Tab：切换后原私聊测试弹窗自动关闭；抽屉修改可选字段 recipients 后取消应彻底回滚
     await React.act(async () => {
@@ -1904,6 +1925,85 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled
         && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新')[0].disabled,
       'group tab must be unlocked and synced after returning from deferred preset POST',
+    );
+
+    // 11) 接收人字符串/数组归一化对比 + 钉钉选群未提交失败保留抽屉草稿目标：
+    //     a) 提交接收人后响应丢失恢复，另一位管理员并发修改接收人为 u_other_admin，本地仅改 titleKey 保存不得覆盖 u_other_admin
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [
+        { name: '群A', openConversationId: 'cid_a' },
+        { name: '群B', openConversationId: 'cid_b' },
+      ],
+      channel: { openConversationId: 'cid_a', broadcastAll: false, recipients: ['u_init'] },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：群A'), 'loaded for r15 recipients check');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR15 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for r15 checks',
+    );
+    const recInputR15 = findNodes(
+      findNodes(drawerR15, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    await React.act(async () => {
+      clicks.get(recInputR15.getAttribute('data-change-id'))({ target: { value: 'u_r15_a, u_r15_b' } });
+    });
+    dropAfterNextGroupPost = true;
+    const payloadsBeforeR15Drop = savedPayloads.length;
+    await clickNode(findNodes(drawerR15, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(
+      () => savedPayloads.length === payloadsBeforeR15Drop + 1 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'r15 ambiguous recipients save recovered',
+    );
+    // 此时另一位管理员将服务端 recipients 改为 ['u_other_admin']，本地仅编辑 titleKey 后点「保存配置」
+    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { recipients: ['u_other_admin'] } });
+    const titleKeyR15 = findNodes(
+      findNodes(drawerR15, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(titleKeyR15.getAttribute('data-change-id'))({ target: { value: 'r15_title_only' } });
+    });
+    const payloadsBeforeR15Title = savedPayloads.length;
+    await clickNode(findNodes(drawerR15, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(() => savedPayloads.length === payloadsBeforeR15Title + 1, 'r15 title-only save posted');
+    assert.deepEqual(savedPayloads[payloadsBeforeR15Title].body.channel, { titleKey: 'r15_title_only' }, 'equivalent string/array recipients must not be re-submitted');
+    assert.deepEqual((await getGroupCardSettings(groupDb)).channel.recipients, ['u_other_admin'], 'concurrent recipients update must survive titleKey-only save');
+
+    //     b) 抽屉内选中未保存草稿预设 B，随后确认钉钉选群 C 但 POST 未达服务端即中断：
+    //        恢复后服务端仍是 A，必须保留抽屉内对有效预设 B 的选中草稿
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR15b = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for uncommitted group pick test',
+    );
+    const presetSelectR15b = findNodes(drawerR15b, (n) => n.getAttribute('data-testid') === 'select')[0];
+    await React.act(async () => {
+      clicks.get(presetSelectR15b.getAttribute('data-change-id'))('cid_b');
+    });
+    assert.ok(getGroupPanel().textContent.includes('目标群：群B'));
+    dingtalkChatQueue.push({ openConversationId: 'cid_unreached_c', title: '未送达群C', chatType: 'group' });
+    dropBeforeNextPresetPost = true;
+    const confirmsBeforeUnreachedPick = globalThis.__MSG_TEST__.confirms.length;
+    let unreachedPickPromise;
+    await React.act(async () => {
+      unreachedPickPromise = clicks.get(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmUnreachedPick = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeUnreachedPick],
+      'confirm opened for unreached pick C',
+    );
+    await React.act(async () => {
+      confirmUnreachedPick.onOk();
+      await unreachedPickPromise;
+    });
+    assert.ok(
+      getGroupPanel().textContent.includes('目标群：群B'),
+      'uncommitted DingTalk group pick failure must preserve valid local draft target B',
     );
   } finally {
     try {
