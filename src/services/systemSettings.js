@@ -494,9 +494,16 @@ export async function upsertGroupCardPreset(db, { name, openConversationId }) {
   });
 }
 
-export async function saveGroupCardSettings(db, input) {
+export async function saveGroupCardSettings(db, input, options = {}) {
   if (!db) return getDefaultGroupCardSettings();
   const mode = String(input?.mode || '').trim();
+  if (mode === 'templates') {
+    return updateGroupCardSettingsAtomically(db, (current) => ({
+      ...current,
+      enabled: input?.enabled !== undefined ? input.enabled : current.enabled,
+      templates: input?.templates && typeof input.templates === 'object' ? input.templates : current.templates,
+    }));
+  }
   if (mode === 'channel') {
     const patch = input?.channel && typeof input.channel === 'object' ? input.channel : {};
     return updateGroupCardSettingsAtomically(db, (current) => ({
@@ -509,12 +516,14 @@ export async function saveGroupCardSettings(db, input) {
   }
   if (mode === 'delete_preset') {
     const targetId = String(input?.openConversationId || '').trim();
+    const fallbackChannelId = String(options?.fallbackOpenConversationId || '').trim();
     return updateGroupCardSettingsAtomically(db, (current) => {
       if (!targetId) return null;
       const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
       const nextPresets = oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== targetId);
       const persistedChannelId = String(current?.channel?.openConversationId || '').trim();
-      const nextChannelId = persistedChannelId === targetId
+      const effectiveChannelId = persistedChannelId || fallbackChannelId;
+      const nextChannelId = effectiveChannelId === targetId
         ? (nextPresets[0]?.openConversationId || null)
         : (current?.channel?.openConversationId ?? null);
       return {

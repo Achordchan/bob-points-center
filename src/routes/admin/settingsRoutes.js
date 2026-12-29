@@ -182,7 +182,9 @@ export function registerAdminSettingsRoutes(router) {
     const cfg = req.app?.locals?.cfg;
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const saved = await saveGroupCardSettings(db, req.body || {});
+      const saved = await saveGroupCardSettings(db, req.body || {}, {
+        fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+      });
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });
     } catch (err) {

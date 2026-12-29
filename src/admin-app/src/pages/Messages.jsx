@@ -762,14 +762,21 @@ function SettingsEditor({
     savingRef.current = true;
     setSaving(true);
     try {
-      const payload = form.getFieldsValue(true);
-      if (withChannel) {
-        payload.channelPresets = channelPresets;
-        payload.channelPresetsEmpty = channelPresets.length === 0;
-        payload.channel = buildChannelPayload();
-      }
+      const rawPayload = form.getFieldsValue(true);
+      const payload = withChannel
+        ? {
+          mode: 'templates',
+          enabled: rawPayload.enabled,
+          templates: rawPayload.templates,
+        }
+        : rawPayload;
+      const prevBaseline = lastSavedDataRef.current;
       const saved = await api(savePath, { method: 'POST', body: payload });
-      const nextBaseline = (saved?.data && typeof saved.data === 'object') ? saved.data : payload;
+      const nextBaseline = (saved?.data && typeof saved.data === 'object')
+        ? saved.data
+        : (withChannel && prevBaseline
+          ? { ...prevBaseline, enabled: payload.enabled, templates: payload.templates }
+          : payload);
       lastSavedDataRef.current = nextBaseline;
       message.success(`${title}已保存`);
       channelBackupRef.current = null;
@@ -856,7 +863,9 @@ function SettingsEditor({
     };
     const handle = modal.confirm({
       title: `恢复「${title}」默认配置？`,
-      content: '将还原所有模板文案为系统默认版本。',
+      content: withChannel
+        ? '将还原全局开关、全部群卡片模板文案，以及群发送配置、群预设列表与指定接收人等设置为系统默认版本。'
+        : '将还原全局开关及全部私聊通知模板文案为系统默认版本。',
       okText: '确认恢复',
       okButtonProps: { danger: true },
       cancelText: '取消',
