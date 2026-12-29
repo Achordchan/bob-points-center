@@ -18,7 +18,11 @@ function cstMs(text) {
   return new Date(`${text}+08:00`).getTime();
 }
 
-test('PostgreSQL 并发：在线重判与历史回填对同一打卡串行，不死锁且不重复发币', async (t) => {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线发奖必须等待并被每日上限拒绝', async (t) => {
   const admin = new pg.Client({ ...PG, database: 'postgres' });
   try {
     await admin.connect();
@@ -29,10 +33,9 @@ test('PostgreSQL 并发：在线重判与历史回填对同一打卡串行，不
 
   const dbName = `bob_review_lock_${Date.now()}`;
   let db;
-  const origFetch = globalThis.fetch;
   try {
     await admin.query(`CREATE DATABASE ${dbName}`);
-    db = await initDb({ kind: 'postgres', ...PG, database: dbName, poolMax: 6 });
+    db = await initDb({ kind: 'postgres', ...PG, database: dbName, poolMax: 8 });
 
     const settings = {
       enabled: true,
@@ -47,7 +50,8 @@ test('PostgreSQL 并发：在线重判与历史回填对同一打卡串行，不
       departmentMode: 'all',
     };
     const userid = 'pg_lock_u1';
-    const checkTimeMs = cstMs('2026-12-26T08:20:00');
+    const paidPunch = cstMs('2026-12-26T08:16:00');
+    const livePunch = cstMs('2026-12-26T08:22:00');
     await db.exec(
       'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch())',
       ['attendance_reward_settings', JSON.stringify(settings)],
@@ -61,22 +65,16 @@ test('PostgreSQL 并发：在线重判与历史回填对同一打卡串行，不
       [userid],
     );
     await db.exec(
-      `INSERT INTO attendance_reward_records(
-        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
-        check_type, source_type, time_result, event_source, status, skip_reason, notify_status, created_at, updated_at
-      ) VALUES(?, '并发员工', '2026-12-26', ?, '2026-12-26 08:20', 'on_duty', 'USER', 'Normal', 'audit_seed', 'skipped', 'department_not_allowed', 'historical', unixepoch(), unixepoch())`,
-      [userid, checkTimeMs],
-    );
-    await db.exec(
       `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
-       VALUES('attendance_skip', 'system', ?, '并发员工', 'dept', ?, ?)`,
+       VALUES('attendance_reward', 'system', ?, '并发员工', 'reward', ?, ?)`,
       [
         userid,
         JSON.stringify({
           userid,
           workDate: '2026-12-26',
-          checkTimeMs,
-          reason: 'department_not_allowed',
+          checkTimeMs: paidPunch,
+          amount: 5,
+          reason: '打卡奖励',
           sourceType: 'USER',
           timeResult: 'Normal',
           checkType: 'on_duty',
@@ -85,45 +83,93 @@ test('PostgreSQL 并发：在线重判与历史回填对同一打卡串行，不
       ],
     );
 
-    globalThis.fetch = async () => {
-      throw new Error('pg lock test should not call DingTalk');
+    let releaseSeed;
+    const seedMayContinue = new Promise((resolve) => { releaseSeed = resolve; });
+    let seedLocked;
+    const seedHasLock = new Promise((resolve) => { seedLocked = resolve; });
+    const gatedDb = {
+      get: (...args) => db.get(...args),
+      all: (...args) => db.all(...args),
+      run: (...args) => db.run(...args),
+      exec: (...args) => db.exec(...args),
+      transaction: (fn) => db.transaction(async (tx) => {
+        const origExec = tx.exec.bind(tx);
+        let announced = false;
+        tx.exec = async (sql, params = []) => {
+          const result = await origExec(sql, params);
+          if (!announced && String(sql).includes('pg_advisory_xact_lock')) {
+            announced = true;
+            seedLocked();
+            await seedMayContinue;
+          }
+          return result;
+        };
+        return fn(tx);
+      }),
     };
 
-    const live = handleAttendanceRecord(
+    const seedPromise = seedAttendanceRewardRecordsFromAudit(gatedDb, { date: '2026-12-26' });
+    await Promise.race([
+      seedHasLock,
+      sleep(5000).then(() => { throw new Error('historical restoration did not acquire slot lock'); }),
+    ]);
+
+    const livePromise = handleAttendanceRecord(
       db,
       {},
       settings,
       {
         userId: userid,
-        userCheckTime: checkTimeMs,
+        userCheckTime: livePunch,
         checkType: 'OnDuty',
         sourceType: 'USER',
         timeResult: 'Normal',
       },
       { eventSource: 'reconcile', notifyOnReward: false },
     );
-    const seed = seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
-    const raced = await Promise.race([
-      Promise.all([live, seed]).then((value) => ({ ok: true, value })),
-      new Promise((resolve) => setTimeout(() => resolve({ ok: false }), 8000)),
-    ]);
-    assert.equal(raced.ok, true, '在线重判与历史回填并发时不得死锁或长时间互相等待');
 
-    const row = await db.get(
-      'SELECT status, reward_amount FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
-      [userid, '2026-12-26', checkTimeMs],
+    const waitDeadline = Date.now() + 4000;
+    let liveWaiting = false;
+    while (Date.now() < waitDeadline) {
+      const waiting = await admin.query(
+        `SELECT COUNT(*)::int AS cnt
+           FROM pg_locks
+          WHERE locktype = 'advisory'
+            AND NOT granted`,
+      );
+      if (Number(waiting.rows[0]?.cnt || 0) > 0) {
+        liveWaiting = true;
+        break;
+      }
+      await sleep(50);
+    }
+    assert.equal(liveWaiting, true, '历史回填持锁期间，在线发奖必须等待同一日槽位锁');
+    releaseSeed();
+
+    const raced = await Promise.race([
+      Promise.all([seedPromise, livePromise]).then((value) => ({ ok: true, value })),
+      sleep(8000).then(() => ({ ok: false })),
+    ]);
+    assert.equal(raced.ok, true, '历史奖励回填与在线发奖并发时不得死锁');
+
+    const paid = await db.get(
+      'SELECT status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      [userid, '2026-12-26', paidPunch],
     );
-    const acc = await db.get('SELECT balance FROM accounts WHERE userid = ?', [userid]);
-    const rewardedCount = await db.get(
+    const live = await db.get(
+      'SELECT status, skip_reason FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      [userid, '2026-12-26', livePunch],
+    );
+    const rewarded = await db.get(
       `SELECT COUNT(*) AS cnt FROM attendance_reward_records
         WHERE userid = ? AND work_date = ? AND status = 'rewarded'`,
       [userid, '2026-12-26'],
     );
-    assert.equal(row.status, 'rewarded');
-    assert.equal(Number(rewardedCount.cnt), 1);
-    assert.equal(Number(acc.balance), 5, '并发回填与在线重判只能发放一次奖励');
+    assert.equal(paid.status, 'rewarded', '历史奖励审计必须先恢复为 rewarded');
+    assert.equal(Number(rewarded.cnt), 1, '同一天只能保留一笔 rewarded');
+    assert.equal(live.status, 'skipped');
+    assert.equal(live.skip_reason, 'max_per_day');
   } finally {
-    globalThis.fetch = origFetch;
     if (db) await db.close();
     try {
       await admin.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`);

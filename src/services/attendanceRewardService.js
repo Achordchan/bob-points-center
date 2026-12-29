@@ -398,10 +398,18 @@ export async function lockAttendanceRewardSlot(tx, normalized) {
 }
 
 async function finalizeAttendanceRecord(tx, recordId, fields) {
-  const keys = Object.keys(fields || {});
+  const nextFields = { ...(fields || {}) };
+  if (!Object.prototype.hasOwnProperty.call(nextFields, 'notify_status') && typeof tx?.get === 'function') {
+    const current = await tx.get(
+      'SELECT notify_status FROM attendance_reward_records WHERE id = ? LIMIT 1',
+      [recordId],
+    );
+    if (String(current?.notify_status || '') === 'historical') nextFields.notify_status = null;
+  }
+  const keys = Object.keys(nextFields);
   if (!keys.length) return;
   const sets = keys.map((key) => `${key} = ?`).join(', ');
-  const values = keys.map((key) => fields[key]);
+  const values = keys.map((key) => nextFields[key]);
   await tx.run(`UPDATE attendance_reward_records SET ${sets}, updated_at = unixepoch() WHERE id = ?`, [...values, recordId]);
 }
 
@@ -1227,15 +1235,12 @@ function mergeSeedCandidate(map, key, incoming, misdatedWorkDate = '') {
   }
 }
 
-function findSeedCandidateByPunch(candidatesByKey, misdatedCandidatesByKey, userid, checkTimeMs) {
-  for (const map of [candidatesByKey, misdatedCandidatesByKey]) {
-    for (const [key, value] of map.entries()) {
-      if (value.userid === userid && Number(value.check_time_ms) === Number(checkTimeMs)) {
-        return { map, key, value };
-      }
-    }
-  }
-  return null;
+function findSeedCandidateByPunch(candidatesByKey, misdatedCandidatesByKey, discoveredPunches, userid, checkTimeMs) {
+  const punch = discoveredPunches?.get(`${userid}:${checkTimeMs}`);
+  if (!punch?.map || !punch?.key) return null;
+  const value = punch.map.get(punch.key);
+  if (!value) return null;
+  return { map: punch.map, key: punch.key, value };
 }
 
 const SEED_RANK_SQL = (alias) => `CASE
@@ -1388,23 +1393,59 @@ async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) 
           AND work_date <> ?`,
       [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
     );
-    // 若清理的是错日 historical 奖励，在同事务内把同员工当日因占额被拒的 max_per_day 重置为在线 pending
-    // 并清除 historical 标记，避免后续审计回填把它重新覆盖回 max_per_day，且任一步失败时整体回滚可重试。
+    // 若清理的是错日 historical 奖励，先恢复该员工该日已有奖励审计，再仅在名额空闲时重开 max_per_day。
     if (String(misdatedRow.status || '') === 'rewarded' && Number(delRes?.changes || 0) > 0) {
-      await tx.run(
-        `UPDATE attendance_reward_records
-            SET status = 'pending',
-                skip_reason = NULL,
-                notify_status = NULL,
-                updated_at = unixepoch()
-          WHERE userid = ?
-            AND work_date = ?
-            AND status = 'skipped'
-            AND skip_reason = 'max_per_day'`,
-        [candidate.userid, misdatedWorkDate],
-      );
+      await restoreRewardAuditsForUserDate(tx, {
+        userid: candidate.userid,
+        workDate: misdatedWorkDate,
+      });
+      const settings = await getAttendanceRewardSettings(tx);
+      await restoreMaxPerDayIfSlotFree(tx, {
+        userid: candidate.userid,
+        workDate: misdatedWorkDate,
+        maxPerDay: Number(settings?.maxPerDay || 1),
+      });
     }
   });
+}
+
+async function restoreRewardAuditsForUserDate(db, { userid, workDate }) {
+  if (!userid || !workDate || typeof db?.all !== 'function') return;
+  const range = getDateRange(workDate);
+  const lowerBoundTs = range.fromTs - 86400;
+  const limit = AUDIT_SEED_PAGE_SIZE;
+  const candidatesByKey = new Map();
+  await scanSeedAuditPages(db, {
+    sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+         FROM audit_logs
+        WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+          AND actor_id = ?
+          AND created_at >= ?
+          AND id > ?
+        ORDER BY id ASC
+        LIMIT ?`,
+    limit,
+    paramsForPage: (lastId, pageLimit) => [userid, lowerBoundTs, lastId, pageLimit],
+    onRows: (auditRows) => {
+      for (const row of auditRows) {
+        const parsed = parseSeedAuditRow(row);
+        if (!parsed || parsed.userid !== userid || parsed.derivedWorkDate !== workDate) continue;
+        mergeSeedCandidate(
+          candidatesByKey,
+          `${parsed.userid}:${parsed.derivedWorkDate}:${parsed.checkTimeMs}`,
+          parsed.incoming,
+        );
+      }
+    },
+  });
+  const ordered = [...candidatesByKey.values()].sort((a, b) => {
+    const rank = (item) => (item.status === 'rewarded' ? 0 : 1);
+    return rank(a) - rank(b);
+  });
+  for (const item of ordered) {
+    // eslint-disable-next-line no-await-in-loop
+    await upsertSeedCandidate(db, item);
+  }
 }
 
 function parseSeedAuditRow(row) {
@@ -1509,21 +1550,26 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
     const existing = findSeedCandidateByPunch(
       candidatesByKey,
       misdatedCandidatesByKey,
+      discoveredPunches,
       parsed.userid,
       parsed.checkTimeMs,
     );
     if (!isTargetWorkDate && !isMisdatedCreatedOnRangeDate && !(allowExistingPunch && existing)) return;
 
     const key = `${parsed.userid}:${parsed.derivedWorkDate}:${parsed.checkTimeMs}`;
+    let storedMap = misdatedCandidatesByKey;
+    let storedKey = existing && existing.map === misdatedCandidatesByKey ? existing.key : key;
     if (isTargetWorkDate || (existing && existing.map === candidatesByKey)) {
       const misdated = parsed.auditCreatedDate && parsed.auditCreatedDate !== parsed.derivedWorkDate
         ? parsed.auditCreatedDate
         : '';
-      mergeSeedCandidate(candidatesByKey, existing && existing.map === candidatesByKey ? existing.key : key, parsed.incoming, misdated);
+      storedMap = candidatesByKey;
+      storedKey = existing && existing.map === candidatesByKey ? existing.key : key;
+      mergeSeedCandidate(candidatesByKey, storedKey, parsed.incoming, misdated);
     } else {
       mergeSeedCandidate(
         misdatedCandidatesByKey,
-        existing && existing.map === misdatedCandidatesByKey ? existing.key : key,
+        storedKey,
         parsed.incoming,
         range.date,
       );
@@ -1531,6 +1577,9 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
     discoveredPunches.set(`${parsed.userid}:${parsed.checkTimeMs}`, {
       userid: parsed.userid,
       checkTimeMs: parsed.checkTimeMs,
+      workDate: parsed.derivedWorkDate,
+      map: storedMap,
+      key: storedKey,
     });
   };
 
@@ -1567,16 +1616,24 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
   });
 
   if (discoveredPunches.size > 0) {
+    const discoveredUsers = [...new Set([...discoveredPunches.values()].map((item) => item.userid))];
+    let verifyLowerBoundTs = lowerBoundTs;
+    for (const punch of discoveredPunches.values()) {
+      const punchRange = getDateRange(punch.workDate || range.date);
+      verifyLowerBoundTs = Math.min(verifyLowerBoundTs, punchRange.fromTs - 86400);
+    }
+    const userPlaceholders = discoveredUsers.map(() => '?').join(', ');
     await scanSeedAuditPages(db, {
       sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
            FROM audit_logs
           WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+            AND actor_id IN (${userPlaceholders})
             AND created_at >= ?
             AND id > ?
           ORDER BY id ASC
           LIMIT ?`,
       limit,
-      paramsForPage: (lastId, pageLimit) => [lowerBoundTs, lastId, pageLimit],
+      paramsForPage: (lastId, pageLimit) => [...discoveredUsers, verifyLowerBoundTs, lastId, pageLimit],
       onRows: (auditRows) => {
         for (const row of auditRows) {
           const parsed = parseSeedAuditRow(row);
@@ -1621,6 +1678,10 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
       if (typeof tx?.exec === 'function') {
         await lockAttendanceRewardSlot(tx, { userid: slot.userid, work_date: slot.workDate });
       }
+      await restoreRewardAuditsForUserDate(tx, {
+        userid: slot.userid,
+        workDate: slot.workDate,
+      });
       await restoreMaxPerDayIfSlotFree(tx, {
         userid: slot.userid,
         workDate: slot.workDate,
