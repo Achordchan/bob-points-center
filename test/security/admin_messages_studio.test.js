@@ -903,6 +903,23 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     expectedReplacementId: null,
   });
   assert.equal(missingDeleteTarget.statusCode, 400, 'delete_preset must reject missing or blank openConversationId');
+  const arrayDeleteTarget = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'delete_preset',
+    openConversationId: ['cid_route_legacy'],
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+    expectedReplacementId: null,
+  });
+  assert.equal(arrayDeleteTarget.statusCode, 400, 'delete_preset must reject non-string openConversationId');
+  assert.equal(
+    (await getGroupCardSettings(routeDb)).channelPresets.some((item) => item.openConversationId === 'cid_route_legacy'),
+    true,
+    'malformed delete_preset must not remove an existing preset',
+  );
+  const malformedChannelPatch = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'channel',
+    channel: 'cid_route_legacy',
+  });
+  assert.equal(malformedChannelPatch.statusCode, 400, 'channel patch must reject non-object channel payloads');
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
 
   // e) 旧全量端点 /settings/group-card 与 /settings/notify 拒绝 partial mode（避免绕过 /patch 的并发校验）

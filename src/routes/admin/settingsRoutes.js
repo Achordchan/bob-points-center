@@ -243,7 +243,11 @@ export function registerAdminSettingsRoutes(router) {
       return res.status(400).json({ error: 'invalid partial mode' });
     }
     if (mode === 'channel') {
-      const ch = req.body?.channel && typeof req.body.channel === 'object' ? req.body.channel : {};
+      const rawChannel = req.body?.channel;
+      if (!rawChannel || typeof rawChannel !== 'object' || Array.isArray(rawChannel)) {
+        return res.status(400).json({ error: 'missing or invalid channel' });
+      }
+      const ch = rawChannel;
       const touchesAudience = ['openConversationId', 'broadcastAll', 'recipients'].some(
         (key) => Object.prototype.hasOwnProperty.call(ch, key),
       );
@@ -252,7 +256,7 @@ export function registerAdminSettingsRoutes(router) {
       }
     }
     if (mode === 'delete_preset') {
-      if (!String(req.body?.openConversationId || '').trim()) {
+      if (typeof req.body?.openConversationId !== 'string' || !req.body.openConversationId.trim()) {
         return res.status(400).json({ error: 'missing or invalid openConversationId' });
       }
       if (!isValidExpectedAudience(req.body?.expectedAudience)) {
