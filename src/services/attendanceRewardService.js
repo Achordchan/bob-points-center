@@ -404,8 +404,17 @@ function punchTimestampLikePatterns(checkTimeMs) {
     `%"checkTimeMs": ${stamp}%`,
     `%"checkTimeMs":"${stamp}"%`,
     `%"checkTimeMs": "${stamp}"%`,
+    `%"checkTimeMs" :${stamp}%`,
+    `%"checkTimeMs" : ${stamp}%`,
+    `%"checkTimeMs" :"${stamp}"%`,
+    `%"checkTimeMs" : "${stamp}"%`,
     `%"checkTimeMs":%${stamp}%`,
+    `%"checkTimeMs" :%${stamp}%`,
   ];
+}
+
+function punchTimestampLikeSql() {
+  return punchTimestampLikePatterns(0).map(() => 'payload LIKE ?').join(' OR ');
 }
 
 function punchAuditLookbackTs(checkTimeMs) {
@@ -423,7 +432,7 @@ async function findPaidAttendanceAudit(db, userid, checkTimeMs) {
        FROM audit_logs
       WHERE event_type = 'attendance_reward'
         AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
-        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)
+        AND (${punchTimestampLikeSql()})
         AND created_at >= ?
       ORDER BY id ASC`,
     [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
@@ -450,7 +459,7 @@ async function findLatestPunchVerification(db, userid, checkTimeMs) {
        FROM audit_logs
       WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
         AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
-        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)
+        AND (${punchTimestampLikeSql()})
         AND created_at >= ?
       ORDER BY id ASC`,
     [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
@@ -481,7 +490,9 @@ async function applyPunchVerification(tx, existing, normalized) {
   const rowUpdatedAt = Number(existing.updated_at || 0);
   const next = {};
   for (const field of ['source_type', 'time_result', 'check_type']) {
-    if (String(normalized?.[field] || '').trim()) continue;
+    if (field === 'check_type') {
+      if (normalized?.check_type_source === 'field' && String(normalized.check_type || '').trim() && normalized.check_type !== 'unknown') continue;
+    } else if (String(normalized?.[field] || '').trim()) continue;
     const audited = String(verification[field] || '').trim();
     if (!audited || audited === 'unknown') continue;
     const stored = String(existing[field] || '').trim();
@@ -1013,9 +1024,12 @@ export async function handleAttendanceRecord(
 
     const isTestMode = settings.testMode === true;
     if (!isTestMode) {
-      const todayCount = await countRewardedToday(tx, effectiveNormalized)
-        + await countUnrestoredPaidPunches(tx, effectiveNormalized);
-      if (todayCount >= Number(settings.maxPerDay || 1)) {
+      const maxPerDay = Number(settings.maxPerDay || 1);
+      let todayCount = await countRewardedToday(tx, effectiveNormalized);
+      if (todayCount < maxPerDay) {
+        todayCount += await countUnrestoredPaidPunches(tx, effectiveNormalized);
+      }
+      if (todayCount >= maxPerDay) {
         await finalizeAttendanceRecord(tx, existing.id, {
           status: 'skipped',
           skip_reason: 'max_per_day',
@@ -1496,7 +1510,7 @@ async function upsertSeedCandidate(db, candidate) {
   );
 }
 
-async function confirmCorrectWorkDateRecord(db, candidate) {
+async function confirmCorrectWorkDateRecord(db, candidate, misdatedRow = null) {
   if (typeof db?.get !== 'function') return false;
   const row = await db.get(
     `SELECT id, status FROM attendance_reward_records
@@ -1505,7 +1519,8 @@ async function confirmCorrectWorkDateRecord(db, candidate) {
     [candidate.userid, candidate.work_date, candidate.check_time_ms],
   );
   if (!row) return false;
-  if (candidate.status === 'rewarded') {
+  const paidDuplicate = String(misdatedRow?.status || '') === 'rewarded' || candidate.status === 'rewarded';
+  if (paidDuplicate) {
     return String(row.status || '') === 'rewarded';
   }
   return true;
@@ -1522,6 +1537,22 @@ async function restoreMaxPerDayIfSlotFree(db, { userid, workDate, maxPerDay }) {
   // 内存 mock 的 get() 可能返回普通记录行；只有真实 COUNT 结果才据此重开。
   if (!row || !Object.prototype.hasOwnProperty.call(row, 'cnt')) return;
   if (Number(row.cnt || 0) >= Number(maxPerDay || 1)) return;
+  if (typeof db?.all === 'function') {
+    const limitRows = await db.all(
+      `SELECT * FROM attendance_reward_records
+        WHERE userid = ? AND work_date = ? AND status = 'skipped' AND skip_reason = 'max_per_day'`,
+      [userid, workDate],
+    );
+    for (const limitRow of limitRows || []) {
+      // eslint-disable-next-line no-await-in-loop
+      await applyPunchVerification(db, limitRow, {
+        source_type: '',
+        time_result: '',
+        check_type: '',
+        check_type_source: 'unknown',
+      });
+    }
+  }
   await db.run(
     `UPDATE attendance_reward_records
         SET status = 'pending',
@@ -1552,10 +1583,6 @@ async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) 
         await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: workDate });
       }
     }
-    // 必须先确认真实工作日的记录已正确落盘（奖励记录须确认为 rewarded），再删除错日 historical 副本。
-    const confirmed = await confirmCorrectWorkDateRecord(tx, candidate);
-    if (!confirmed) return;
-
     const misdatedRow = await tx.get(
       `SELECT id, status FROM attendance_reward_records
         WHERE userid = ?
@@ -1568,6 +1595,10 @@ async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) 
       [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
     );
     if (!misdatedRow) return;
+
+    // 错日行本身若是 rewarded，正确工作日也必须已是 rewarded，不能只看候选审计的状态。
+    const confirmed = await confirmCorrectWorkDateRecord(tx, candidate, misdatedRow);
+    if (!confirmed) return;
 
     const delRes = await tx.run(
       `DELETE FROM attendance_reward_records
@@ -1834,8 +1865,9 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
       const punchBatchSize = 40;
       for (let offset = 0; offset < uniqueTimes.length; offset += punchBatchSize) {
         const punchBatch = uniqueTimes.slice(offset, offset + punchBatchSize);
+        const likeSql = punchTimestampLikeSql();
         const punchPredicates = punchBatch
-          .map(() => '(payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)')
+          .map(() => `(${likeSql})`)
           .join(' OR ');
         const punchParams = punchBatch.flatMap((checkTimeMs) => punchTimestampLikePatterns(checkTimeMs));
         // eslint-disable-next-line no-await-in-loop

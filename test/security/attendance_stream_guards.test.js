@@ -3396,7 +3396,7 @@ test('较旧审计不得覆盖在线行上更新的 APPROVE', async () => {
     await db.run(
       `INSERT INTO attendance_reward_records(
         userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result, status, skip_reason, notify_status, updated_at
-      ) VALUES('u22', '员工二十二', '2026-12-26', ?, 'on_duty', 'APPROVE', 'Normal', 'skipped', 'skipped_approve_source', NULL, ?)`,
+      ) VALUES('u22', '员工二十二', '2026-12-26', ?, 'on_duty', 'APPROVE', 'Normal', 'skipped', 'department_not_allowed', NULL, ?)`,
       [checkTimeMs, rowUpdatedAt],
     );
     await db.run(
@@ -3410,11 +3410,12 @@ test('较旧审计不得覆盖在线行上更新的 APPROVE', async () => {
       { eventSource: 'reconcile', notifyOnReward: false },
     );
     const row = await db.get(
-      'SELECT source_type, status FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
+      'SELECT source_type, status, skip_reason FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
       ['u22', checkTimeMs],
     );
     const balance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u22']);
     assert.equal(row.source_type, 'APPROVE');
+    assert.equal(row.skip_reason, 'skipped_approve_source');
     assert.equal(Number(balance.balance), 0, '较旧的 USER 审计不得把在线 APPROVE 覆盖回去');
   } finally {
     await db.close();
@@ -3451,6 +3452,183 @@ test('另一笔尚未回填的支付审计必须占用每日名额', async () =>
     assert.equal(result.reason, 'max_per_day');
     assert.equal(live.skip_reason, 'max_per_day');
     assert.equal(Number(balance.balance), 0, '未回填的支付审计必须阻止同一天再次发币');
+  } finally {
+    await db.close();
+  }
+});
+
+test('省略 checkType 的重放须吸收审计中的 off_duty', async () => {
+  const db = await createRealSqlAttendanceDb();
+  try {
+    const settings = {
+      enabled: true, testMode: false, onlyCheckin: true, workStartTime: '08:30', lateGraceMinutes: 0,
+      maxPerDay: 1, rewardMin: 5, rewardMax: 5, reason: '打卡奖励', departmentMode: 'all',
+    };
+    await db.run('INSERT INTO system_settings(key, value) VALUES(?, ?)', ['attendance_reward_settings', JSON.stringify(settings)]);
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u24', '员工二十四', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u24']);
+    const checkTimeMs = cstMs('2026-12-26T08:18:00');
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result, status, skip_reason, notify_status
+      ) VALUES('u24', '员工二十四', '2026-12-26', ?, 'on_duty', 'USER', 'Normal', 'skipped', 'department_not_allowed', 'historical')`,
+      [checkTimeMs],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u24', '员工二十四', 'off-duty', ?, ?)`,
+      [JSON.stringify({ userid: 'u24', workDate: '2026-12-26', checkTimeMs, reason: 'skipped_not_onduty', sourceType: 'USER', timeResult: 'Normal', checkType: 'off_duty' }), Math.floor(cstMs('2026-12-27T08:00:00') / 1000)],
+    );
+    await handleAttendanceRecord(
+      db, {}, settings,
+      { userId: 'u24', userCheckTime: checkTimeMs, sourceType: 'USER', timeResult: 'Normal' },
+      { eventSource: 'reconcile', notifyOnReward: false },
+    );
+    const row = await db.get(
+      'SELECT check_type, status FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
+      ['u24', checkTimeMs],
+    );
+    const balance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u24']);
+    assert.equal(row.check_type, 'off_duty');
+    assert.equal(Number(balance.balance), 0, '推断出的 on_duty 不得挡住审计里的 off_duty 修正');
+  } finally {
+    await db.close();
+  }
+});
+
+test('重开在线 max_per_day 前须吸收更新的 APPROVE', async () => {
+  const db = await createRealSqlAttendanceDb();
+  try {
+    const settings = {
+      enabled: true, testMode: false, onlyCheckin: true, workStartTime: '08:30', lateGraceMinutes: 0,
+      maxPerDay: 1, rewardMin: 5, rewardMax: 5, reason: '打卡奖励', departmentMode: 'all',
+    };
+    await db.run('INSERT INTO system_settings(key, value) VALUES(?, ?)', ['attendance_reward_settings', JSON.stringify(settings)]);
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u25', '员工二十五', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u25']);
+    const checkTimeMs = cstMs('2026-12-26T08:18:00');
+    const rowUpdatedAt = Math.floor(cstMs('2026-12-26T09:00:00') / 1000);
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result, status, skip_reason, notify_status, updated_at
+      ) VALUES('u25', '员工二十五', '2026-12-26', ?, 'on_duty', 'USER', 'Normal', 'skipped', 'max_per_day', NULL, ?)`,
+      [checkTimeMs, rowUpdatedAt],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u25', '员工二十五', 'limit', ?, ?)`,
+      [JSON.stringify({ userid: 'u25', workDate: '2026-12-26', checkTimeMs, reason: 'max_per_day', sourceType: 'USER', timeResult: 'Normal', checkType: 'on_duty' }), rowUpdatedAt],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u25', '员工二十五', 'approve', ?, ?)`,
+      [JSON.stringify({ userid: 'u25', workDate: '2026-12-26', checkTimeMs, reason: 'department_not_allowed', sourceType: 'APPROVE', timeResult: 'Normal', checkType: 'on_duty' }), Math.floor(cstMs('2026-12-26T10:00:00') / 1000)],
+    );
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
+    const reopened = await db.get(
+      'SELECT source_type, status, skip_reason FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
+      ['u25', checkTimeMs],
+    );
+    assert.equal(reopened.source_type, 'APPROVE', '重开在线每日上限前必须写入更新的 APPROVE');
+    await handleAttendanceRecord(
+      db, {}, settings,
+      { userId: 'u25', userCheckTime: checkTimeMs, checkType: 'OnDuty', timeResult: 'Normal' },
+      { eventSource: 'reconcile', notifyOnReward: false },
+    );
+    const balance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u25']);
+    assert.equal(Number(balance.balance), 0, '重开后的无来源重放不得按旧 USER 发币');
+  } finally {
+    await db.close();
+  }
+});
+
+test('错日 rewarded 副本在正确日期尚未恢复奖励前不得删除', async () => {
+  const db = await createRealSqlAttendanceDb();
+  try {
+    const paidPunch = cstMs('2026-12-26T08:18:00');
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result, status, skip_reason, notify_status
+      ) VALUES('u26', '员工二十六', '2026-12-26', ?, 'on_duty', 'USER', 'Normal', 'skipped', 'department_not_allowed', 'historical')`,
+      [paidPunch],
+    );
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result, status, skip_reason, reward_amount, notify_status
+      ) VALUES('u26', '员工二十六', '2026-12-27', ?, 'on_duty', 'USER', 'Normal', 'rewarded', NULL, 5, 'historical')`,
+      [paidPunch],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u26', '员工二十六', 'skip', ?, ?)`,
+      [JSON.stringify({ userid: 'u26', workDate: '2026-12-26', checkTimeMs: paidPunch, reason: 'department_not_allowed', sourceType: 'USER', timeResult: 'Normal', checkType: 'on_duty' }), Math.floor(cstMs('2026-12-27T09:00:00') / 1000)],
+    );
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
+    const misdated = await db.get(
+      'SELECT status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u26', '2026-12-27', paidPunch],
+    );
+    assert.equal(misdated?.status, 'rewarded', '正确日期尚未恢复 rewarded 时，不得删除错日已支付副本');
+  } finally {
+    await db.close();
+  }
+});
+
+test('冒号前有空格的支付与核验审计仍须命中', async () => {
+  const db = await createRealSqlAttendanceDb();
+  try {
+    const settings = {
+      enabled: true, testMode: false, onlyCheckin: true, workStartTime: '08:30', lateGraceMinutes: 0,
+      maxPerDay: 1, rewardMin: 5, rewardMax: 5, reason: '打卡奖励', departmentMode: 'all',
+    };
+    await db.run('INSERT INTO system_settings(key, value) VALUES(?, ?)', ['attendance_reward_settings', JSON.stringify(settings)]);
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u27', '员工二十七', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u27']);
+    const paidPunch = cstMs('2026-12-26T08:18:00');
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_reward', 'system', 'u27', '员工二十七', 'paid', ?, ?)`,
+      [`{"userid":"u27","workDate":"2026-12-26","checkTimeMs" : ${paidPunch},"amount":5,"reason":"打卡奖励","sourceType":"USER"}`, Math.floor(cstMs('2026-12-26T09:00:00') / 1000)],
+    );
+    await handleAttendanceRecord(
+      db, {}, settings,
+      { userId: 'u27', userCheckTime: paidPunch, checkType: 'OnDuty', sourceType: 'USER', timeResult: 'Normal' },
+      { eventSource: 'reconcile', notifyOnReward: false },
+    );
+    const paidRow = await db.get(
+      'SELECT status FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
+      ['u27', paidPunch],
+    );
+    const paidBalance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u27']);
+    assert.equal(paidRow.status, 'rewarded');
+    assert.equal(Number(paidBalance.balance), 0, '冒号前有空格的支付审计不得导致重复发币');
+
+    const verifyPunch = cstMs('2026-12-26T08:28:00');
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u28', '员工二十八', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u28']);
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result, status, skip_reason, notify_status
+      ) VALUES('u28', '员工二十八', '2026-12-26', ?, 'on_duty', 'USER', 'Normal', 'skipped', 'department_not_allowed', 'historical')`,
+      [verifyPunch],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u28', '员工二十八', 'approve', ?, ?)`,
+      [`{"userid":"u28","workDate":"2026-12-26","checkTimeMs" : ${verifyPunch},"reason":"skipped_approve_source","sourceType":"APPROVE","timeResult":"Normal","checkType":"on_duty"}`, Math.floor(cstMs('2026-12-27T08:00:00') / 1000)],
+    );
+    await handleAttendanceRecord(
+      db, {}, settings,
+      { userId: 'u28', userCheckTime: verifyPunch, checkType: 'OnDuty', timeResult: 'Normal' },
+      { eventSource: 'reconcile', notifyOnReward: false },
+    );
+    const verifyRow = await db.get(
+      'SELECT source_type FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
+      ['u28', verifyPunch],
+    );
+    const verifyBalance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u28']);
+    assert.equal(verifyRow.source_type, 'APPROVE');
+    assert.equal(Number(verifyBalance.balance), 0, '冒号前有空格的核验审计不得被漏掉');
   } finally {
     await db.close();
   }
