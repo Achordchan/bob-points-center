@@ -681,6 +681,22 @@ function normalizeChannelFieldForCompare(key, val) {
   return val;
 }
 
+function isTemplatesPatchConfirmed(patch, authoritativeData) {
+  if (!authoritativeData || typeof authoritativeData !== 'object') return false;
+  if (patch?.enabled !== undefined && !valuesEqual(patch.enabled, authoritativeData.enabled)) return false;
+  const patchTemplates = patch?.templates && typeof patch.templates === 'object' ? patch.templates : {};
+  const authTemplates = authoritativeData.templates && typeof authoritativeData.templates === 'object' ? authoritativeData.templates : {};
+  for (const [tplKey, fieldPatch] of Object.entries(patchTemplates)) {
+    if (!fieldPatch || typeof fieldPatch !== 'object') continue;
+    const authTpl = authTemplates[tplKey];
+    if (!authTpl || typeof authTpl !== 'object') return false;
+    for (const [field, expectedVal] of Object.entries(fieldPatch)) {
+      if (!valuesEqual(expectedVal, authTpl[field])) return false;
+    }
+  }
+  return true;
+}
+
 function isChannelPatchConfirmed(channelPatch, authoritativeChannel) {
   if (!authoritativeChannel || typeof authoritativeChannel !== 'object') return false;
   for (const [key, expectedVal] of Object.entries(channelPatch || {})) {
@@ -793,9 +809,13 @@ function SettingsEditor({
     });
   };
 
-  const applyLoadedConfig = (nextData) => {
+  const setSavedBaseline = (nextData) => {
     lastSavedDataRef.current = nextData;
-    setPartialSupported(hasRequiredPartialModes(nextData, withChannel));
+    setPartialSupported(Boolean(nextData && hasRequiredPartialModes(nextData, withChannel)));
+  };
+
+  const applyLoadedConfig = (nextData) => {
+    setSavedBaseline(nextData);
     setActiveField(null);
     form.resetFields();
     form.setFieldsValue(nextData);
@@ -887,7 +907,7 @@ function SettingsEditor({
 
   const startPartialWriteRecovery = async ({ prevBaseline, kind, deletedPresetId = '', pickedConversationId = '' }) => {
     pendingRecoveryRef.current = { prevBaseline, kind, deletedPresetId, pickedConversationId };
-    lastSavedDataRef.current = null;
+    setSavedBaseline(null);
     setLoaded(false);
     if (kind === 'channel_save') {
       channelBackupRef.current = null;
@@ -915,8 +935,7 @@ function SettingsEditor({
         pendingRecoveryRef.current = null;
         const replacedFields = reconcileTemplatesAndEnabled(form, nextData, pendingRecovery.prevBaseline);
         clearActiveFieldIfReplaced(replacedFields);
-        lastSavedDataRef.current = nextData;
-        setPartialSupported(hasRequiredPartialModes(nextData, withChannel));
+        setSavedBaseline(nextData);
         if (withChannel) {
           if (pendingRecovery.kind === 'preset_delete' || pendingRecovery.kind === 'channel_reconcile') {
             applyReconciledPresetDelete(nextData, pendingRecovery.deletedPresetId);
@@ -937,8 +956,7 @@ function SettingsEditor({
       } else if (startedFromDrawer) {
         const replacedFields = reconcileTemplatesAndEnabled(form, nextData, preLoadBaseline);
         clearActiveFieldIfReplaced(replacedFields);
-        lastSavedDataRef.current = nextData;
-        setPartialSupported(hasRequiredPartialModes(nextData, withChannel));
+        setSavedBaseline(nextData);
         if (channelBackupRef.current) {
           applyReconciledPresetDelete(nextData, '');
         } else {
@@ -1040,13 +1058,18 @@ function SettingsEditor({
       const rawPayload = form.getFieldsValue(true);
       const payload = buildTemplatesPatch(rawPayload, prevBaseline);
       const saved = await api(partialSavePath, { method: 'POST', body: payload });
-      if (isCompleteSettingsPayload(saved?.data, payloadSchema)) {
-        applyLoadedConfig(saved.data);
-        setLoaded(true);
-      } else {
-        lastSavedDataRef.current = null;
-        setLoaded(false);
+      if (!isCompleteSettingsPayload(saved?.data, payloadSchema)) {
+        const recovered = await startPartialWriteRecovery({ prevBaseline, kind: 'template_save' });
+        if (!recovered) return false;
+        if (isTemplatesPatchConfirmed(payload, lastSavedDataRef.current)) {
+          message.success(`${title}已保存`);
+          return true;
+        }
+        message.warning(`未能确认「${title}」已保存，已保留当前草稿并同步服务端最新配置，请核对后重试`);
+        return false;
       }
+      applyLoadedConfig(saved.data);
+      setLoaded(true);
       message.success(`${title}已保存`);
       channelBackupRef.current = null;
       await load({ allowDuringWrite: true });
@@ -1126,7 +1149,7 @@ function SettingsEditor({
       const savedData = saved.data;
       const replacedFields = reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
       clearActiveFieldIfReplaced(replacedFields);
-      lastSavedDataRef.current = savedData;
+      setSavedBaseline(savedData);
       applyAuthoritativeChannelReplace(savedData);
       message.success('群发送配置已保存');
       setChannelDrawerOpen(false);
@@ -1175,17 +1198,22 @@ function SettingsEditor({
           if (isCompleteSettingsPayload(resp?.data, payloadSchema)) {
             applyLoadedConfig(resp.data);
             setLoaded(true);
+            message.success('已恢复默认');
+            await load({ allowDuringWrite: true });
           } else {
-            lastSavedDataRef.current = null;
+            setSavedBaseline(null);
             setLoaded(false);
+            pendingRecoveryRef.current = null;
+            const reloaded = await load({ allowDuringWrite: true });
+            if (reloaded && mountedRef.current) {
+              message.warning('未能确认恢复默认是否已生效，已重新同步服务端最新配置，请核对当前设置');
+            }
           }
-          message.success('已恢复默认');
-          await load({ allowDuringWrite: true });
         } catch (err) {
           if (!mountedRef.current) return;
           message.error(err?.message || '恢复默认失败');
           if (isAmbiguousWriteError(err)) {
-            lastSavedDataRef.current = null;
+            setSavedBaseline(null);
             setLoaded(false);
             pendingRecoveryRef.current = null;
             await load({ allowDuringWrite: true });
@@ -1201,9 +1229,12 @@ function SettingsEditor({
 
   const selectChannelPreset = (value) => {
     if (editorLocked) return;
+    const prevPreset = selectedChannelPreset;
     setSelectedChannelPreset(value);
     if (value !== CUSTOM_CHANNEL_PRESET) {
       setChannelOpenConversationId(value);
+    } else if (prevPreset && prevPreset !== CUSTOM_CHANNEL_PRESET) {
+      setChannelOpenConversationId('');
     }
   };
 
@@ -1253,7 +1284,7 @@ function SettingsEditor({
     const savedData = saved.data;
     const replacedFields = reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
     clearActiveFieldIfReplaced(replacedFields);
-    lastSavedDataRef.current = savedData;
+    setSavedBaseline(savedData);
     applyReconciledPresetDelete(savedData, deletedPresetId);
     return true;
   };
@@ -1427,7 +1458,7 @@ function SettingsEditor({
       const savedPresetData = data.data;
       const replacedFields = reconcileTemplatesAndEnabled(form, savedPresetData, prevBaseline);
       clearActiveFieldIfReplaced(replacedFields);
-      lastSavedDataRef.current = savedPresetData;
+      setSavedBaseline(savedPresetData);
       applyReconciledGroupPick(savedPresetData);
       message.success('已保存群预设并立即启用为当前目标群（未保存的接收人等配置需点击“保存配置”生效）');
     } catch (err) {

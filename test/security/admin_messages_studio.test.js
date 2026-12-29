@@ -2218,6 +2218,121 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.ok(stillOpenModalS2, 'completing an earlier test request must not close a newly reopened modal session');
     const stillSelectedUserS2 = findNodes(stillOpenModalS2, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0];
     assert.equal(stillSelectedUserS2.getAttribute('data-value'), 'u_session_2', 'new session recipient selection must stay intact');
+
+    // 13) 本轮 4 项回归：
+    //     a) 模板保存不完整响应且未落库：恢复后不得报「已保存」，应保留草稿并发出警告
+    //     b) reset 不完整响应：不得报「已恢复默认」，恢复 GET 后应发出警告
+    //     c) 选中命名预设 B 后切到「自定义群」：必须清空继承的 cid_b，避免绕过 409 冲突校验恢复已删群
+    //     d) 现代 GET 后钉钉选群命中旧实例返回完整但无 supportedModes 的配置：必须同步降级 partialSupported 并禁用保存
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(
+      () => !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'group panel refreshed with modern capabilities for r18 tests',
+    );
+    const manualTitleR18 = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(manualTitleR18.getAttribute('data-change-id'))({ target: { value: '未确认落库的模板草稿' } });
+    });
+    skipCommitNextGroupPatch = true;
+    customNextGroupPostData = {};
+    const msgsBeforeUnconfirmedTpl = globalThis.__MSG_TEST__.messages.length;
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0]);
+    await waitFor(
+      () => globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedTpl).some((m) => m.type === 'warning' && m.text.includes('未能确认')),
+      'warning shown for unconfirmed template save',
+    );
+    assert.equal(
+      globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedTpl).some((m) => m.type === 'success' && m.text.includes('已保存')),
+      false,
+      'must not report template save success when recovery GET does not confirm patch',
+    );
+    const manualTitleAfterUnconfirmedTpl = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(manualTitleAfterUnconfirmedTpl.value, '未确认落库的模板草稿', 'unsaved template draft must survive unconfirmed save recovery');
+
+    //     b) reset 返回不完整响应：不得报「已恢复默认」，应发警告
+    customNextGroupPostData = {};
+    const msgsBeforeUnconfirmedReset = globalThis.__MSG_TEST__.messages.length;
+    const confirmsBeforeUnconfirmedReset = globalThis.__MSG_TEST__.confirms.length;
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '恢复默认' && !n.disabled)[0]);
+    await React.act(async () => {
+      await globalThis.__MSG_TEST__.confirms[confirmsBeforeUnconfirmedReset].onOk();
+    });
+    const newMsgsAfterUnconfirmedReset = globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedReset);
+    assert.equal(
+      newMsgsAfterUnconfirmedReset.some((m) => m.type === 'success' && m.text.includes('已恢复默认')),
+      false,
+      'must not report reset success on incomplete response',
+    );
+    assert.ok(
+      newMsgsAfterUnconfirmedReset.some((m) => m.type === 'warning' && m.text.includes('未能确认恢复默认')),
+      'must warn when reset cannot be confirmed',
+    );
+
+    //     c) 选中命名预设 B 后切到自定义群：应清空继承的 cid_b，防止并发删 B 后以自定义群绕过 409 恢复 B
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [
+        { name: '群A', openConversationId: 'cid_a' },
+        { name: '群B', openConversationId: 'cid_b' },
+      ],
+      channel: { openConversationId: 'cid_a', broadcastAll: false },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：群A'), 'reloaded A/B for custom mode switch test');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR18 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for custom mode switch test',
+    );
+    const presetSelectR18 = findNodes(drawerR18, (n) => n.getAttribute('data-testid') === 'select')[0];
+    await React.act(async () => {
+      clicks.get(presetSelectR18.getAttribute('data-change-id'))('cid_b');
+    });
+    await React.act(async () => {
+      clicks.get(presetSelectR18.getAttribute('data-change-id'))('__custom__');
+    });
+    const customConvInputR18 = findNodes(
+      findNodes(drawerR18, (n) => n.getAttribute('data-form-item') === 'channel.openConversationId')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(customConvInputR18.value, '', 'switching from named preset B to custom mode must clear inherited cid_b');
+
+    //     d) 现代 GET 后钉钉选群响应命中旧实例（完整配置但无 supportedModes）：必须更新 partialSupported 为 false 并禁用保存
+    dingtalkChatQueue.push({ openConversationId: 'cid_legacy_pick', title: '旧实例选群', chatType: 'group' });
+    const legacyPresetResp = { ...toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
+    delete legacyPresetResp.supportedModes;
+    legacyPresetResp.channel = { ...legacyPresetResp.channel, openConversationId: 'cid_legacy_pick' };
+    legacyPresetResp.channelPresets = [{ name: '旧实例选群', openConversationId: 'cid_legacy_pick' }, ...legacyPresetResp.channelPresets];
+    customNextPresetPostData = legacyPresetResp;
+    const confirmsBeforeLegacyPick = globalThis.__MSG_TEST__.confirms.length;
+    let legacyPickPromise;
+    await React.act(async () => {
+      legacyPickPromise = clicks.get(findNodes(drawerR18, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmLegacyPick = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeLegacyPick],
+      'confirm opened for legacy preset response check',
+    );
+    await React.act(async () => {
+      confirmLegacyPick.onOk();
+      await legacyPickPromise;
+    });
+    await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('不支持局部增量保存'))[0],
+      'legacy preset response must refresh partialSupported and display compatibility warning',
+    );
+    assert.equal(findNodes(drawerR18, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0].disabled, true);
+    assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true);
   } finally {
     try {
       await React.act(async () => {
