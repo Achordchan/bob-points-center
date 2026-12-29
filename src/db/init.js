@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_event_type ON audit_logs(event_type);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id_created_at ON audit_logs(actor_id, created_at, id);
 
 CREATE TABLE IF NOT EXISTS admin_roles (
   id BIGSERIAL PRIMARY KEY,
@@ -828,6 +829,7 @@ export async function initDb(input) {
   // 手机号唯一：外部账号一人一号；钉钉侧不上报手机号，历史数据保持 NULL。
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique ON users(phone) WHERE phone IS NOT NULL AND phone <> ''");
   await db.exec("CREATE INDEX IF NOT EXISTS idx_users_source_created ON users(source, created_at DESC)");
+  await db.exec("CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_id_created_at ON audit_logs(actor_id, created_at, id)");
   await db.exec("CREATE INDEX IF NOT EXISTS idx_external_accounts_batch ON external_accounts(batch_id, created_at DESC)");
   await db.exec("ALTER TABLE external_accounts ADD COLUMN IF NOT EXISTS batch_id TEXT NOT NULL DEFAULT ''");
   await db.exec("ALTER TABLE external_accounts ADD COLUMN IF NOT EXISTS locked_until BIGINT");

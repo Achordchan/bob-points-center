@@ -6,8 +6,14 @@ import { getAccessToken, getUserProfile, listSubDepartments } from './dingtalkSe
 import { beginUserSnapshot, isUserSnapshotSuperseded, persistDingtalkUserDetail } from './dingtalkUserSyncService.js';
 
 const RECONCILE_BATCH_SIZE = 20;
+const AUDIT_SEED_PAGE_SIZE = 500;
 const DEFAULT_WORK_START_MIN = 8 * 60 + 30; // 默认 08:30 前算有效
 const DEPARTMENT_EXPANSION_CACHE_MS = 5 * 60 * 1000;
+// 正常实时 Stream 打卡 99.7%+ 在 10 秒内到达、极少数 ≤60 秒；超过阈值且无 sourceType 的事件
+// 可能是补卡/审批修正（钉钉 Stream 不带 sourceType），暂缓发奖等待 reconcile 核验权威 sourceType。
+const STREAM_SOURCE_VERIFY_LAG_MS = 2 * 60 * 1000;
+const STREAM_ROUND_MINUTE_VERIFY_LAG_MS = 15 * 1000;
+const STREAM_FUTURE_SKEW_MS = 60 * 1000;
 const departmentExpansionCache = new Map();
 
 // 通讯录部门变更事件到达时调用，下次判定重新展开部门树。
@@ -140,8 +146,8 @@ export function normalizeAttendanceRecord(record, fallbackUserName = '') {
     check_type: checkTypeMeta.checkType,
     check_type_source: checkTypeMeta.source,
     check_type_raw: checkTypeMeta.raw,
-    source_type: record?.sourceType ? String(record.sourceType) : '',
-    time_result: record?.timeResult ? String(record.timeResult) : '',
+    source_type: record?.sourceType ? String(record.sourceType).trim() : '',
+    time_result: record?.timeResult ? String(record.timeResult).trim() : '',
   };
 }
 
@@ -273,6 +279,7 @@ function humanizeSkipMessage(skipReason, normalized, settings = {}) {
   if (skipReason === 'skipped_approve_source') return `补卡/审批修正记录不发放打卡奖励${timeSuffix}`;
   if (skipReason === 'skipped_late_offset') return `当日已使用迟到券抵扣，跳过打卡奖励${timeSuffix}`;
   if (skipReason === 'deferred_late_offset_pending') return `当日存在进行中的迟到券抵扣，暂缓判定打卡奖励${timeSuffix}`;
+  if (skipReason === 'deferred_stream_source_check') return `实时事件缺少来源且疑似补卡/延迟，暂缓发奖等待考勤对账核验${timeSuffix}`;
   if (skipReason === 'not_signed') return `未打卡，跳过奖励${timeSuffix}`;
   if (skipReason === 'skipped_late') return `打卡晚于 ${settings.workStartTime || '08:30'}（含宽限），跳过奖励${timeSuffix}`;
   if (skipReason === 'max_per_day') return `今日已奖励 1 次，跳过${timeSuffix}`;
@@ -280,6 +287,64 @@ function humanizeSkipMessage(skipReason, normalized, settings = {}) {
   if (skipReason === 'before_start_date') return `打卡日期早于生效日期 ${settings.startDate || '-'}，跳过奖励${timeSuffix}`;
   if (skipReason === 'missing_check_time') return '缺少打卡时间，跳过奖励';
   return `未满足奖励条件，跳过${timeSuffix}`;
+}
+
+export function shouldDeferStreamSourceCheck(normalized, { nowMs = Date.now(), hasLaterOnDutyRecord = false } = {}) {
+  if (!normalized || String(normalized.source_type || '').trim()) {
+    return { defer: false, reason: '' };
+  }
+  const checkTimeMs = Number(normalized.check_time_ms || 0);
+  if (!Number.isFinite(checkTimeMs) || checkTimeMs <= 0) {
+    return { defer: false, reason: '' };
+  }
+  const todayCst = getCstParts(nowMs).workDate;
+  if (normalized.work_date && todayCst && normalized.work_date !== todayCst) {
+    return { defer: true, reason: 'cross_day' };
+  }
+  if (hasLaterOnDutyRecord) {
+    return { defer: true, reason: 'earlier_than_existing_on_duty' };
+  }
+  const lagMs = Number(nowMs) - checkTimeMs;
+  if (lagMs > STREAM_SOURCE_VERIFY_LAG_MS) {
+    return { defer: true, reason: 'delayed_stream_event' };
+  }
+  if (lagMs < -STREAM_FUTURE_SKEW_MS) {
+    return { defer: true, reason: 'future_stream_event' };
+  }
+  if (checkTimeMs % 60_000 === 0 && lagMs > STREAM_ROUND_MINUTE_VERIFY_LAG_MS) {
+    return { defer: true, reason: 'round_minute_delayed' };
+  }
+  return { defer: false, reason: '' };
+}
+
+function hasNewVerificationMetadata(incomingNormalized, storedRow) {
+  if (!incomingNormalized || !storedRow) return false;
+  const storedTimeResult = storedRow?.time_result ? String(storedRow.time_result).trim() : '';
+  if (incomingNormalized.time_result && incomingNormalized.time_result !== storedTimeResult) {
+    return true;
+  }
+  const storedCheckType = storedRow?.check_type ? String(storedRow.check_type).trim() : '';
+  if (
+    incomingNormalized.check_type_source === 'field'
+    && incomingNormalized.check_type
+    && incomingNormalized.check_type !== 'unknown'
+    && incomingNormalized.check_type !== storedCheckType
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isReevaluatablePrior(status, skipReason, { hasSourceType, hasNewMetadata = false }) {
+  if (status === 'test_passed') return true; // 试运行结果不是终态：关闭测试模式后需按正式规则重新判定
+  if (status !== 'skipped') return false;
+  if (skipReason === 'department_not_allowed' || skipReason === 'deferred_late_offset_pending') return true;
+  if (skipReason === 'deferred_stream_source_check') {
+    // 只有明确拿到非空 source_type 时才解除暂缓发奖；
+    // 若仍缺少 source_type 但携带了新的核验元数据（如 timeResult=NotSigned 或显式 checkType），也允许进事务落盘元数据并维持暂缓/终态拒绝。
+    return Boolean(hasSourceType || hasNewMetadata);
+  }
+  return false;
 }
 
 async function getExistingRecordForUpdate(tx, normalized) {
@@ -293,6 +358,8 @@ async function getExistingRecordForUpdate(tx, normalized) {
 }
 
 async function ensureAttendanceRewardRow(tx, normalized, { eventSource }) {
+  const existing = await getExistingRecordForUpdate(tx, normalized);
+  if (existing) return { row: existing, inserted: false };
   await tx.run(
     `INSERT INTO attendance_reward_records(
       userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
@@ -311,7 +378,7 @@ async function ensureAttendanceRewardRow(tx, normalized, { eventSource }) {
       eventSource,
     ],
   );
-  return await getExistingRecordForUpdate(tx, normalized);
+  return { row: await getExistingRecordForUpdate(tx, normalized), inserted: true };
 }
 
 async function countRewardedToday(tx, normalized) {
@@ -332,11 +399,203 @@ export async function lockAttendanceRewardSlot(tx, normalized) {
   );
 }
 
+function punchTimestampLikePatterns(checkTimeMs) {
+  const stamp = String(Number(checkTimeMs));
+  return [`%"checkTimeMs"%${stamp}%`];
+}
+
+function punchTimestampLikeSql() {
+  return punchTimestampLikePatterns(0).map(() => 'payload LIKE ?').join(' OR ');
+}
+
+function punchAuditLookbackTs(checkTimeMs) {
+  const workDate = getCstParts(Number(checkTimeMs)).workDate;
+  return getDateRange(workDate).fromTs - 86400;
+}
+
+async function findPaidAttendanceAudit(db, userid, checkTimeMs) {
+  if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return null;
+  const cacheKey = `${userid}:${Number(checkTimeMs)}`;
+  if (db.__paidAuditCache?.has(cacheKey)) return db.__paidAuditCache.get(cacheKey);
+  const patterns = punchTimestampLikePatterns(checkTimeMs);
+  const rows = await db.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type = 'attendance_reward'
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND (${punchTimestampLikeSql()})
+        AND created_at >= ?
+      ORDER BY id ASC`,
+    [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
+  );
+  let paid = null;
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== userid || Number(parsed.checkTimeMs) !== Number(checkTimeMs)) continue;
+    if (parsed.incoming.status !== 'rewarded') continue;
+    paid = parsed.incoming;
+  }
+  if (db && typeof db === 'object') {
+    if (!db.__paidAuditCache) db.__paidAuditCache = new Map();
+    db.__paidAuditCache.set(cacheKey, paid);
+  }
+  return paid;
+}
+
+async function findLatestPunchVerification(db, userid, checkTimeMs) {
+  if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return null;
+  const patterns = punchTimestampLikePatterns(checkTimeMs);
+  const rows = await db.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND (${punchTimestampLikeSql()})
+        AND created_at >= ?
+      ORDER BY id ASC`,
+    [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
+  );
+  let merged = null;
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== userid || Number(parsed.checkTimeMs) !== Number(checkTimeMs)) continue;
+    if (!parsed.incoming.source_type && !parsed.incoming.time_result && !parsed.incoming.check_type) continue;
+    merged = merged
+      ? { ...merged, ...mergeSeedMetadata(merged, parsed.incoming) }
+      : { ...parsed.incoming, ...mergeSeedMetadata({
+        check_type: '',
+        source_type: '',
+        time_result: '',
+        audit_created_at: 0,
+        audit_id: 0,
+      }, parsed.incoming) };
+  }
+  return merged;
+}
+
+async function hasUnresolvedStreamDeferral(db, userid, checkTimeMs) {
+  if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return false;
+  const patterns = punchTimestampLikePatterns(checkTimeMs);
+  const rows = await db.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND (${punchTimestampLikeSql()})
+        AND created_at >= ?
+      ORDER BY id ASC`,
+    [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
+  );
+  let unresolved = false;
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== userid || Number(parsed.checkTimeMs) !== Number(checkTimeMs)) continue;
+    if (parsed.incoming.status === 'rewarded' || String(parsed.incoming.source_type || '').trim()) {
+      unresolved = false;
+      continue;
+    }
+    if (String(parsed.incoming.skip_reason || '') === 'deferred_stream_source_check') unresolved = true;
+  }
+  return unresolved;
+}
+
+async function applyPunchVerification(tx, existing, normalized, { inserted = false } = {}) {
+  if (!existing || typeof tx?.run !== 'function') return;
+  const verification = await findLatestPunchVerification(tx, existing.userid, existing.check_time_ms);
+  if (!verification) return;
+  const historical = String(existing.notify_status || '') === 'historical';
+  const rowUpdatedAt = Number(existing.updated_at || 0);
+  const next = {};
+  for (const field of ['source_type', 'time_result', 'check_type']) {
+    if (field === 'check_type') {
+      if (normalized?.check_type_source === 'field' && String(normalized.check_type || '').trim() && normalized.check_type !== 'unknown') continue;
+    } else if (String(normalized?.[field] || '').trim()) continue;
+    const audited = String(verification[field] || '').trim();
+    if (!audited || audited === 'unknown') continue;
+    const stored = String(existing[field] || '').trim();
+    if (stored === audited) continue;
+    const auditTs = Number(verification[`${field}_audit_created_at`] || 0);
+    const mayReplace = !stored || stored === 'unknown' || historical || (inserted && field === 'check_type') || auditTs > rowUpdatedAt;
+    if (!mayReplace) continue;
+    next[field] = audited;
+  }
+  const fields = Object.keys(next);
+  if (!fields.length) return;
+  const sets = fields.map((field) => `${field} = ?`).join(', ');
+  await tx.run(
+    `UPDATE attendance_reward_records SET ${sets}, updated_at = unixepoch() WHERE id = ?`,
+    [...fields.map((field) => next[field]), existing.id],
+  );
+  Object.assign(existing, next);
+}
+
+async function countUnrestoredPaidPunches(tx, normalized) {
+  if (!normalized?.userid || !normalized?.work_date || typeof tx?.all !== 'function') return 0;
+  const rows = await tx.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type = 'attendance_reward'
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND created_at >= ?
+      ORDER BY id ASC`,
+    [normalized.userid, getDateRange(normalized.work_date).fromTs - 86400],
+  );
+  const paidTimes = new Set();
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== normalized.userid || parsed.derivedWorkDate !== normalized.work_date) continue;
+    if (Number(parsed.checkTimeMs) === Number(normalized.check_time_ms)) continue;
+    paidTimes.add(Number(parsed.checkTimeMs));
+  }
+  const range = getDateRange(normalized.work_date);
+  const misdatedRewards = await tx.all(
+    `SELECT check_time_ms FROM attendance_reward_records
+      WHERE userid = ? AND status = 'rewarded' AND work_date <> ?
+        AND check_time_ms >= ? AND check_time_ms <= ?`,
+    [normalized.userid, normalized.work_date, range.fromTs * 1000, range.toTs * 1000 + 999],
+  );
+  for (const row of misdatedRewards || []) {
+    const checkTimeMs = Number(row.check_time_ms);
+    if (!Number.isFinite(checkTimeMs) || checkTimeMs === Number(normalized.check_time_ms)) continue;
+    paidTimes.add(checkTimeMs);
+  }
+  if (!paidTimes.size) return 0;
+  const rewardedRows = await tx.all(
+    `SELECT check_time_ms FROM attendance_reward_records
+      WHERE userid = ? AND work_date = ? AND status = 'rewarded'`,
+    [normalized.userid, normalized.work_date],
+  );
+  const restored = new Set((rewardedRows || []).map((row) => Number(row.check_time_ms)));
+  let unrestored = 0;
+  for (const checkTimeMs of paidTimes) {
+    if (!restored.has(checkTimeMs)) unrestored += 1;
+  }
+  return unrestored;
+}
+
 async function finalizeAttendanceRecord(tx, recordId, fields) {
-  const keys = Object.keys(fields || {});
+  const nextFields = { ...(fields || {}) };
+  if (!Object.prototype.hasOwnProperty.call(nextFields, 'notify_status') && typeof tx?.get === 'function') {
+    const current = await tx.get(
+      'SELECT userid, check_time_ms, notify_status FROM attendance_reward_records WHERE id = ? LIMIT 1',
+      [recordId],
+    );
+    if (String(current?.notify_status || '') === 'historical') {
+      const paid = await findPaidAttendanceAudit(tx, current?.userid, current?.check_time_ms);
+      // 已有支付审计时保留 historical，交给回填提升为 rewarded，避免在线跳过把已支付打卡变成可再次发奖。
+      if (!paid) {
+        const verification = await findLatestPunchVerification(tx, current?.userid, current?.check_time_ms);
+        if (verification?.source_type && !nextFields.source_type) nextFields.source_type = verification.source_type;
+        if (verification?.time_result && !nextFields.time_result) nextFields.time_result = verification.time_result;
+        if (verification?.check_type && !nextFields.check_type) nextFields.check_type = verification.check_type;
+        nextFields.notify_status = null;
+      }
+    }
+  }
+  const keys = Object.keys(nextFields);
   if (!keys.length) return;
   const sets = keys.map((key) => `${key} = ?`).join(', ');
-  const values = keys.map((key) => fields[key]);
+  const values = keys.map((key) => nextFields[key]);
   await tx.run(`UPDATE attendance_reward_records SET ${sets}, updated_at = unixepoch() WHERE id = ?`, [...values, recordId]);
 }
 
@@ -405,7 +664,13 @@ async function resolveAttendanceDisplayName(db, cfg, userid) {
   return profile.name || '';
 }
 
-async function handleAttendanceRecord(db, cfg, settings, record, { eventSource = 'stream', notifyOnReward = false } = {}) {
+export async function handleAttendanceRecord(
+  db,
+  cfg,
+  settings,
+  record,
+  { eventSource = 'stream', notifyOnReward = false, nowMs = Date.now(), batchHasLaterOnDuty = false } = {},
+) {
   if (settings?.testMode === true) notifyOnReward = false;
   const userid = record?.userId ? String(record.userId).trim() : '';
   if (!userid) return { ok: false, skipped: true, reason: 'missing_userid' };
@@ -417,7 +682,7 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
   // 已有终态记录时直接复用，不再为它查询用户信息或部门（补偿任务每轮都会重放当天全部打卡记录）。
   if (preliminary.check_time_ms > 0) {
     const prior = await db.get(
-      `SELECT id, status, skip_reason, notify_status, reward_reason, reward_amount
+      `SELECT id, status, skip_reason, source_type, time_result, check_type, notify_status, reward_reason, reward_amount
          FROM attendance_reward_records
         WHERE userid = ? AND work_date = ? AND check_time_ms = ?
         LIMIT 1`,
@@ -425,9 +690,11 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
     );
     const priorStatus = String(prior?.status || '');
     if (prior && priorStatus && priorStatus !== 'pending') {
-      const needsReevaluate =
-        (priorStatus === 'skipped' && ['department_not_allowed', 'deferred_late_offset_pending'].includes(String(prior.skip_reason || ''))) ||
-        priorStatus === 'test_passed'; // 试运行结果不是终态：关闭测试模式后需按正式规则重新判定
+      const priorSourceType = prior?.source_type ? String(prior.source_type).trim() : '';
+      const needsReevaluate = isReevaluatablePrior(priorStatus, String(prior.skip_reason || ''), {
+        hasSourceType: Boolean(preliminary.source_type || priorSourceType),
+        hasNewMetadata: hasNewVerificationMetadata(preliminary, prior),
+      });
       const needsNotifyRetry = notifyOnReward && priorStatus === 'rewarded' && String(prior.notify_status || '') !== 'sent';
       if (!needsReevaluate && !needsNotifyRetry) {
         return {
@@ -452,13 +719,82 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
   const departmentAwareSettings = await expandAttendanceDepartmentSettings(cfg, settings);
 
   const result = await db.transaction(async (tx) => {
-    const existing = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
-    if (existing && String(existing.status || '') !== 'pending') {
-      const existingStatus = String(existing.status || '');
-      const existingSkipReason = String(existing.skip_reason || '');
-      const shouldReevaluate =
-        (existingStatus === 'skipped' && ['department_not_allowed', 'deferred_late_offset_pending'].includes(existingSkipReason)) ||
-        existingStatus === 'test_passed'; // 试运行结果不是终态：关闭测试模式后需按正式规则重新判定
+    // 与历史回填保持同一锁序：先拿工作日 advisory lock，再锁打卡行，避免和 seed 并发时死锁。
+    await lockAttendanceRewardSlot(tx, normalized);
+    const ensured = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
+    const existing = ensured.row;
+    await applyPunchVerification(tx, existing, normalized, { inserted: ensured.inserted });
+    if (existing && String(existing.status || '') !== 'rewarded') {
+      const paid = await findPaidAttendanceAudit(tx, existing.userid, existing.check_time_ms);
+      const paidElsewhere = !paid && typeof tx?.get === 'function'
+        ? await tx.get(
+          `SELECT id, status, reward_amount, reward_reason, source_type, time_result, check_type
+             FROM attendance_reward_records
+            WHERE userid = ? AND check_time_ms = ? AND status = 'rewarded' AND work_date <> ?
+            LIMIT 1`,
+          [existing.userid, existing.check_time_ms, existing.work_date],
+        )
+        : null;
+      const paidDuplicate = paidElsewhere && String(paidElsewhere.status || '') === 'rewarded'
+        ? paidElsewhere
+        : null;
+      if (paid || paidDuplicate) {
+        const payment = paid || paidDuplicate;
+        await tx.run(
+          `UPDATE attendance_reward_records
+              SET status = 'rewarded',
+                  skip_reason = NULL,
+                  reward_amount = COALESCE(?, reward_amount),
+                  reward_reason = COALESCE(?, reward_reason),
+                  source_type = COALESCE(NULLIF(?, ''), source_type),
+                  time_result = COALESCE(NULLIF(?, ''), time_result),
+                  check_type = COALESCE(NULLIF(?, ''), check_type),
+                  notify_status = NULL,
+                  updated_at = unixepoch()
+            WHERE id = ?`,
+          [
+            payment.reward_amount,
+            payment.reward_reason,
+            payment.source_type || '',
+            payment.time_result || '',
+            payment.check_type || '',
+            existing.id,
+          ],
+        );
+        return {
+          ok: true,
+          reused: true,
+          status: 'rewarded',
+          recordId: existing.id,
+          amount: payment.reward_amount,
+          rewardReason: payment.reward_reason,
+        };
+      }
+    }
+    // 重判已有记录时保留先前已核验落库的 source_type / time_result / check_type（如 APPROVE / NotSigned / OffDuty），
+    // 防止后续不带来源或类型元数据的事件覆盖或绕过已确认的拦截。
+    const persistedSourceType = existing?.source_type ? String(existing.source_type).trim() : '';
+    const persistedTimeResult = existing?.time_result ? String(existing.time_result).trim() : '';
+    const persistedCheckType = existing?.check_type ? String(existing.check_type).trim() : '';
+    const usePersistedCheckType = Boolean(
+      persistedCheckType
+      && persistedCheckType !== 'unknown'
+      && normalized.check_type_source !== 'field',
+    );
+    const effectiveNormalized = {
+      ...normalized,
+      source_type: normalized.source_type || persistedSourceType,
+      time_result: normalized.time_result || persistedTimeResult,
+      check_type: usePersistedCheckType ? persistedCheckType : normalized.check_type,
+      check_type_source: usePersistedCheckType ? 'persisted' : normalized.check_type_source,
+    };
+    const existingStatus = String(existing?.status || '');
+    const existingSkipReason = String(existing?.skip_reason || '');
+    if (existing && existingStatus && existingStatus !== 'pending') {
+      const shouldReevaluate = isReevaluatablePrior(existingStatus, existingSkipReason, {
+        hasSourceType: Boolean(effectiveNormalized.source_type),
+        hasNewMetadata: hasNewVerificationMetadata(normalized, existing),
+      });
       if (!shouldReevaluate) {
         return {
           ok: true,
@@ -472,25 +808,190 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
       }
     }
 
+    const enrichedMetaFields = {};
+    if (effectiveNormalized.source_type) enrichedMetaFields.source_type = effectiveNormalized.source_type;
+    if (effectiveNormalized.time_result) enrichedMetaFields.time_result = effectiveNormalized.time_result;
+    if (
+      effectiveNormalized.check_type
+      && effectiveNormalized.check_type !== 'unknown'
+      && effectiveNormalized.check_type_source === 'field'
+    ) {
+      enrichedMetaFields.check_type = effectiveNormalized.check_type;
+    }
+
+    const eligibility = isOnDutyEligible(effectiveNormalized, settings);
     const deptEligibility = isAttendanceDepartmentAllowed(userProfile, departmentAwareSettings);
+    let slotLocked = true;
+
+    // 记录丢失后的重放：若审计仍是未解除的来源暂缓，且本次没有权威 source_type，不得因当前时刻接近打卡时间而发币。
+    if (
+      ensured.inserted
+      && !String(effectiveNormalized.source_type || '').trim()
+      && await hasUnresolvedStreamDeferral(tx, userid, effectiveNormalized.check_time_ms)
+    ) {
+      await finalizeAttendanceRecord(tx, existing.id, {
+        status: 'skipped',
+        skip_reason: 'deferred_stream_source_check',
+        event_source: eventSource,
+        ...enrichedMetaFields,
+      });
+      return { ok: true, skipped: true, deferred: true, reason: 'deferred_stream_source_check' };
+    }
+
+    // 此前已处于 deferred_stream_source_check 且本次仍缺少权威 source_type：
+    // 若部门命中且已由新元数据明确判定为终态拒绝（如 NotSigned / OffDuty），直接放行到下方落盘终态跳过；
+    // 否则持久化新收到的元数据（如 timeResult / 显式 checkType）并补写审计日志，继续保持 deferred_stream_source_check，绝不无来源发币。
+    if (
+      existingStatus === 'skipped'
+      && existingSkipReason === 'deferred_stream_source_check'
+      && !effectiveNormalized.source_type
+      && !(deptEligibility.ok && !eligibility.ok)
+    ) {
+      if (Object.keys(enrichedMetaFields).length > 0) {
+        await finalizeAttendanceRecord(tx, existing.id, {
+          status: 'skipped',
+          skip_reason: 'deferred_stream_source_check',
+          event_source: eventSource,
+          ...enrichedMetaFields,
+        });
+        await writeAttendanceAudit(tx, {
+          eventType: 'attendance_skip',
+          userid,
+          actorName: effectiveNormalized.user_name_snapshot,
+          message: humanizeSkipMessage('deferred_stream_source_check', effectiveNormalized, settings),
+          payload: {
+            reason: 'deferred_stream_source_check',
+            userid,
+            name: effectiveNormalized.user_name_snapshot,
+            workDate: effectiveNormalized.work_date,
+            checkTimeMs: effectiveNormalized.check_time_ms,
+            checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
+            sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
+            eventSource,
+          },
+        });
+      }
+      return { ok: true, skipped: true, deferred: true, reason: 'deferred_stream_source_check' };
+    }
+
+    // 钉钉 Stream 实时事件不带 sourceType，手工补卡/HR 修改考勤也会触发该事件；
+    // 只要后续会落盘可重判的临时跳过（department_not_allowed / deferred_late_offset_pending）或进入发奖路径，
+    // 必须先处理已确认成功的迟到抵扣（终态）与可疑无来源 Stream 事件（即使当前考勤宽限期未命中，防止后续调大宽限期且放开部门后被无 sourceType 的 reconcile 绕过）；
+    // 若部门已命中且属于终态打卡跳过（如 skipped_late / skipped_off_duty / not_signed），则直接保留终态跳过。
+    if (eventSource === 'stream' && !effectiveNormalized.source_type && (eligibility.ok || !deptEligibility.ok)) {
+      await lockAttendanceRewardSlot(tx, effectiveNormalized);
+      slotLocked = true;
+
+      const succeededOffset = await tx.get(
+        `SELECT id, status FROM attendance_late_offsets
+          WHERE userid = ? AND work_date = ? AND status = 'succeeded'
+          LIMIT 1`,
+        [userid, effectiveNormalized.work_date],
+      );
+      if (succeededOffset?.id) {
+        const skipReason = 'skipped_late_offset';
+        await finalizeAttendanceRecord(tx, existing.id, {
+          status: 'skipped',
+          skip_reason: skipReason,
+          event_source: eventSource,
+          ...enrichedMetaFields,
+        });
+        const message = humanizeSkipMessage(skipReason, effectiveNormalized, settings);
+        await writeAttendanceAudit(tx, {
+          eventType: 'attendance_skip',
+          userid,
+          actorName: effectiveNormalized.user_name_snapshot,
+          message,
+          payload: {
+            reason: skipReason,
+            userid,
+            name: effectiveNormalized.user_name_snapshot,
+            workDate: effectiveNormalized.work_date,
+            offsetId: succeededOffset.id,
+            offsetStatus: succeededOffset.status,
+            checkTimeMs: effectiveNormalized.check_time_ms,
+            checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
+            sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
+            eventSource,
+          },
+        });
+        return { ok: true, skipped: true, deferred: false, reason: skipReason };
+      }
+
+      let streamCheck = shouldDeferStreamSourceCheck(effectiveNormalized, {
+        nowMs,
+        hasLaterOnDutyRecord: Boolean(batchHasLaterOnDuty && effectiveNormalized.check_type === 'on_duty'),
+      });
+      if (!streamCheck.defer && effectiveNormalized.check_type === 'on_duty') {
+        const laterOnDuty = await tx.get(
+          `SELECT id, check_time_ms FROM attendance_reward_records
+            WHERE userid = ? AND work_date = ? AND check_type = 'on_duty' AND check_time_ms > ?
+            LIMIT 1`,
+          [userid, effectiveNormalized.work_date, effectiveNormalized.check_time_ms],
+        );
+        if (laterOnDuty?.id) {
+          streamCheck = shouldDeferStreamSourceCheck(effectiveNormalized, { nowMs, hasLaterOnDutyRecord: true });
+        }
+      }
+      if (streamCheck.defer) {
+        await finalizeAttendanceRecord(tx, existing.id, {
+          status: 'skipped',
+          skip_reason: 'deferred_stream_source_check',
+          event_source: eventSource,
+          ...enrichedMetaFields,
+        });
+        const message = humanizeSkipMessage('deferred_stream_source_check', effectiveNormalized, settings);
+        await writeAttendanceAudit(tx, {
+          eventType: 'attendance_skip',
+          userid,
+          actorName: effectiveNormalized.user_name_snapshot,
+          message,
+          payload: {
+            reason: 'deferred_stream_source_check',
+            deferDetail: streamCheck.reason,
+            userid,
+            name: effectiveNormalized.user_name_snapshot,
+            workDate: effectiveNormalized.work_date,
+            checkTimeMs: effectiveNormalized.check_time_ms,
+            checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
+            lagMs: Math.round(nowMs - effectiveNormalized.check_time_ms),
+            sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
+            eventSource,
+          },
+        });
+        return { ok: true, skipped: true, deferred: true, reason: 'deferred_stream_source_check', deferDetail: streamCheck.reason };
+      }
+    }
+
     if (!deptEligibility.ok) {
       await finalizeAttendanceRecord(tx, existing.id, {
         status: 'skipped',
         skip_reason: deptEligibility.skipReason,
         event_source: eventSource,
+        ...enrichedMetaFields,
       });
-      const message = humanizeSkipMessage(deptEligibility.skipReason, normalized, settings);
+      const message = humanizeSkipMessage(deptEligibility.skipReason, effectiveNormalized, settings);
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_skip',
         userid,
-        actorName: normalized.user_name_snapshot,
+        actorName: effectiveNormalized.user_name_snapshot,
         message,
         payload: {
           reason: deptEligibility.skipReason,
           userid,
-          name: normalized.user_name_snapshot,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
+          sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           userDeptIds: userProfile.deptIds,
           selectedDepartmentIds: settings.departmentIds,
           allowedDepartmentIds: departmentAwareSettings.departmentExpandedIds || settings.departmentIds,
@@ -500,31 +1001,33 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
       return { ok: true, skipped: true, reason: deptEligibility.skipReason };
     }
 
-    const eligibility = isOnDutyEligible(normalized, settings);
     if (!eligibility.ok) {
       await finalizeAttendanceRecord(tx, existing.id, {
         status: 'skipped',
         skip_reason: eligibility.skipReason,
         event_source: eventSource,
+        ...enrichedMetaFields,
       });
-      const message = humanizeSkipMessage(eligibility.skipReason, normalized, settings);
+      const message = humanizeSkipMessage(eligibility.skipReason, effectiveNormalized, settings);
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_skip',
         userid,
-        actorName: normalized.user_name_snapshot,
+        actorName: effectiveNormalized.user_name_snapshot,
         message,
         payload: {
           reason: eligibility.skipReason,
           userid,
-          name: normalized.user_name_snapshot,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
-          checkHourCST: normalized.check_hour_cst,
-          checkMinuteCST: normalized.check_minute_cst,
-          checkType: normalized.check_type,
-          checkTypeSource: normalized.check_type_source,
-          checkTypeRaw: normalized.check_type_raw,
-          sourceType: normalized.source_type,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          checkHourCST: effectiveNormalized.check_hour_cst,
+          checkMinuteCST: effectiveNormalized.check_minute_cst,
+          checkType: effectiveNormalized.check_type,
+          checkTypeSource: effectiveNormalized.check_type_source,
+          checkTypeRaw: effectiveNormalized.check_type_raw,
+          sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -532,14 +1035,17 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
     }
 
     // 在检查迟到券抵扣与每日上限前先持有 (userid, work_date) 槽位锁，与迟到券预占/落盘严格串行。
-    await lockAttendanceRewardSlot(tx, normalized);
+    if (!slotLocked) {
+      await lockAttendanceRewardSlot(tx, effectiveNormalized);
+      slotLocked = true;
+    }
 
     const activeOffset = await tx.get(
       `SELECT id, status FROM attendance_late_offsets
         WHERE userid = ? AND work_date = ? AND status IN ('pending', 'succeeded')
         ORDER BY CASE WHEN status = 'succeeded' THEN 0 ELSE 1 END
         LIMIT 1`,
-      [userid, normalized.work_date],
+      [userid, effectiveNormalized.work_date],
     );
     if (activeOffset?.id) {
       const isPending = String(activeOffset.status || '') === 'pending';
@@ -548,22 +1054,26 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
         status: 'skipped',
         skip_reason: skipReason,
         event_source: eventSource,
+        ...enrichedMetaFields,
       });
-      const message = humanizeSkipMessage(skipReason, normalized, settings);
+      const message = humanizeSkipMessage(skipReason, effectiveNormalized, settings);
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_skip',
         userid,
-        actorName: normalized.user_name_snapshot,
+        actorName: effectiveNormalized.user_name_snapshot,
         message,
         payload: {
           reason: skipReason,
           userid,
-          name: normalized.user_name_snapshot,
-          workDate: normalized.work_date,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
           offsetId: activeOffset.id,
           offsetStatus: activeOffset.status,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
+          sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -572,27 +1082,35 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
 
     const isTestMode = settings.testMode === true;
     if (!isTestMode) {
-      const todayCount = await countRewardedToday(tx, normalized);
-      if (todayCount >= Number(settings.maxPerDay || 1)) {
+      const maxPerDay = Number(settings.maxPerDay || 1);
+      let todayCount = await countRewardedToday(tx, effectiveNormalized);
+      if (todayCount < maxPerDay) {
+        todayCount += await countUnrestoredPaidPunches(tx, effectiveNormalized);
+      }
+      if (todayCount >= maxPerDay) {
         await finalizeAttendanceRecord(tx, existing.id, {
           status: 'skipped',
           skip_reason: 'max_per_day',
           event_source: eventSource,
+          ...enrichedMetaFields,
         });
         await writeAttendanceAudit(tx, {
           eventType: 'attendance_skip',
           userid,
-          actorName: normalized.user_name_snapshot,
-          message: humanizeSkipMessage('max_per_day', normalized, settings),
+          actorName: effectiveNormalized.user_name_snapshot,
+          message: humanizeSkipMessage('max_per_day', effectiveNormalized, settings),
           payload: {
             reason: 'max_per_day',
             userid,
-            name: normalized.user_name_snapshot,
-            checkTimeMs: normalized.check_time_ms,
-            checkTimeText: normalized.check_time_text,
+            name: effectiveNormalized.user_name_snapshot,
+            workDate: effectiveNormalized.work_date,
+            checkTimeMs: effectiveNormalized.check_time_ms,
+            checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
             todayCount,
             maxPerDay: settings.maxPerDay,
-            sourceType: normalized.source_type,
+            sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
             eventSource,
           },
         });
@@ -607,18 +1125,22 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
         notify_status: 'not_sent',
         error_message: null,
         event_source: eventSource,
+        ...enrichedMetaFields,
       });
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_test_passed',
         userid,
-        actorName: normalized.user_name_snapshot,
-        message: `打卡奖励测试通过，未发放 BOB 币，未发送通知${normalized.check_time_text ? `（${normalized.check_time_text}）` : ''}`,
+        actorName: effectiveNormalized.user_name_snapshot,
+        message: `打卡奖励测试通过，未发放 BOB 币，未发送通知${effectiveNormalized.check_time_text ? `（${effectiveNormalized.check_time_text}）` : ''}`,
         payload: {
           userid,
-          name: normalized.user_name_snapshot,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
-          sourceType: normalized.source_type,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
+          sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -629,7 +1151,7 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
       Math.max(1, Number(settings.rewardMin) || 1),
       Math.max(Number(settings.rewardMin) || 1, Number(settings.rewardMax) || 1),
     );
-    const rewardReason = renderReason(settings.reason, { name: normalized.user_name_snapshot || userid, userid });
+    const rewardReason = renderReason(settings.reason, { name: effectiveNormalized.user_name_snapshot || userid, userid });
 
     try {
       const grant = await grantBob(tx, { userid, amount, reason: rewardReason });
@@ -641,20 +1163,24 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
         notify_status: notifyOnReward ? 'pending' : 'queued',
         error_message: null,
         event_source: eventSource,
+        ...enrichedMetaFields,
       });
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_reward',
         userid,
-        actorName: normalized.user_name_snapshot,
-        message: `打卡奖励 ${amount} BOB 币（${rewardReason}）${normalized.check_time_text ? `（${normalized.check_time_text}）` : ''}`,
+        actorName: effectiveNormalized.user_name_snapshot,
+        message: `打卡奖励 ${amount} BOB 币（${rewardReason}）${effectiveNormalized.check_time_text ? `（${effectiveNormalized.check_time_text}）` : ''}`,
         payload: {
           userid,
-          name: normalized.user_name_snapshot,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
           amount,
           reason: rewardReason,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
-          sourceType: normalized.source_type,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
+          sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -719,7 +1245,7 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
   return result;
 }
 
-export async function handleCheckinEvent(db, cfg, { data } = {}) {
+export async function handleCheckinEvent(db, cfg, { data, nowMs = Date.now() } = {}) {
   const settings = await getAttendanceRewardSettings(db);
   if (!settings?.enabled) return;
   let parsed = data;
@@ -728,10 +1254,36 @@ export async function handleCheckinEvent(db, cfg, { data } = {}) {
   }
   if (!parsed || typeof parsed !== 'object') return;
   const records = Array.isArray(parsed?.dataList) && parsed.dataList.length > 0 ? parsed.dataList : [parsed];
-  const notifyOnReward = shouldNotifyAttendanceReward();
+  const notifyOnReward = shouldNotifyAttendanceReward(getCurrentCstInfo(nowMs));
+
+  // 预扫描同批次 dataList 中同一员工同一天最晚的上班打卡时间，避免批次内“修正卡在前、原迟到卡在后”绕过倒序校验。
+  const maxOnDutyCheckTimeBySlot = new Map();
   for (const record of records) {
+    const pre = normalizeAttendanceRecord(record);
+    if (!pre.userid || !pre.work_date || pre.check_type !== 'on_duty' || !(pre.check_time_ms > 0)) continue;
+    const slotKey = `${pre.userid}:${pre.work_date}`;
+    const prevMax = maxOnDutyCheckTimeBySlot.get(slotKey) || 0;
+    if (pre.check_time_ms > prevMax) {
+      maxOnDutyCheckTimeBySlot.set(slotKey, pre.check_time_ms);
+    }
+  }
+
+  for (const record of records) {
+    const pre = normalizeAttendanceRecord(record);
+    const slotKey = pre.userid && pre.work_date ? `${pre.userid}:${pre.work_date}` : '';
+    const batchHasLaterOnDuty = Boolean(
+      slotKey
+      && pre.check_type === 'on_duty'
+      && pre.check_time_ms > 0
+      && (maxOnDutyCheckTimeBySlot.get(slotKey) || 0) > pre.check_time_ms,
+    );
     // eslint-disable-next-line no-await-in-loop
-    await handleAttendanceRecord(db, cfg, settings, record, { eventSource: 'stream', notifyOnReward });
+    await handleAttendanceRecord(db, cfg, settings, record, {
+      eventSource: 'stream',
+      notifyOnReward,
+      nowMs,
+      batchHasLaterOnDuty,
+    });
   }
 }
 
@@ -774,8 +1326,8 @@ function getDateRange(dateText) {
   };
 }
 
-function getCurrentCstInfo() {
-  const now = new Date(Date.now() + 8 * 3600 * 1000);
+function getCurrentCstInfo(nowMs = Date.now()) {
+  const now = new Date(Number(nowMs) + 8 * 3600 * 1000);
   return {
     date: now.toISOString().slice(0, 10),
     minutes: now.getUTCHours() * 60 + now.getUTCMinutes(),
@@ -852,60 +1404,644 @@ export async function reconcileAttendanceRewards(db, cfg, { date, userids, notif
   return { ok: true, date: range.date, count: attendanceRows.length, results, summary };
 }
 
-async function seedAttendanceRewardRecordsFromAudit(db, { date } = {}) {
-  const range = getDateRange(date);
-  const auditRows = await db.all(
-    `SELECT actor_id, actor_name, event_type, message, payload
-       FROM audit_logs
-      WHERE event_type IN ('attendance_reward', 'attendance_skip')
-        AND created_at >= ? AND created_at <= ?
-      ORDER BY created_at ASC`,
-    [range.fromTs, range.toTs],
+function auditSeedPriority(status, skipReason) {
+  if (status === 'rewarded') return 4;
+  if (status === 'test_passed') return 0;
+  if (skipReason === 'deferred_stream_source_check') return 1;
+  if (skipReason === 'department_not_allowed' || skipReason === 'deferred_late_offset_pending') return 0;
+  if (skipReason === 'max_per_day') return 2;
+  return 3; // 终态跳过（如 skipped_approve_source / skipped_late_offset / skipped_late 等）
+}
+
+function seedFieldIsNewer(nextTs, nextId, prevTs, prevId) {
+  if (Number(nextTs || 0) !== Number(prevTs || 0)) return Number(nextTs || 0) > Number(prevTs || 0);
+  return Number(nextId || 0) >= Number(prevId || 0);
+}
+
+function mergeSeedField(prevValue, prevTs, prevId, nextValue, nextTs, nextId) {
+  const incoming = String(nextValue || '');
+  const existing = String(prevValue || '');
+  if (!incoming) return { value: existing, ts: Number(prevTs || 0), id: Number(prevId || 0) };
+  if (!existing || seedFieldIsNewer(nextTs, nextId, prevTs, prevId)) {
+    return { value: incoming, ts: Number(nextTs || 0), id: Number(nextId || 0) };
+  }
+  return { value: existing, ts: Number(prevTs || 0), id: Number(prevId || 0) };
+}
+
+function seedFieldStamp(candidate, field) {
+  const value = String(candidate?.[field] || '');
+  if (!value) return { ts: 0, id: 0 };
+  return {
+    ts: Number(candidate?.[`${field}_audit_created_at`] || candidate?.audit_created_at || 0),
+    id: Number(candidate?.[`${field}_audit_id`] || candidate?.audit_id || 0),
+  };
+}
+
+function mergeSeedMetadata(prev, incoming) {
+  const incomingTs = Number(incoming?.audit_created_at || 0);
+  const incomingId = Number(incoming?.audit_id || 0);
+  const checkStamp = seedFieldStamp(prev, 'check_type');
+  const sourceStamp = seedFieldStamp(prev, 'source_type');
+  const timeStamp = seedFieldStamp(prev, 'time_result');
+  const check = mergeSeedField(prev.check_type, checkStamp.ts, checkStamp.id, incoming.check_type, incomingTs, incomingId);
+  const source = mergeSeedField(prev.source_type, sourceStamp.ts, sourceStamp.id, incoming.source_type, incomingTs, incomingId);
+  const time = mergeSeedField(prev.time_result, timeStamp.ts, timeStamp.id, incoming.time_result, incomingTs, incomingId);
+  return {
+    check_type: check.value,
+    source_type: source.value,
+    time_result: time.value,
+    check_type_audit_created_at: check.ts,
+    check_type_audit_id: check.id,
+    source_type_audit_created_at: source.ts,
+    source_type_audit_id: source.id,
+    time_result_audit_created_at: time.ts,
+    time_result_audit_id: time.id,
+    audit_created_at: Math.max(Number(prev.audit_created_at || 0), incomingTs),
+    audit_id: incomingTs >= Number(prev.audit_created_at || 0) ? incomingId : Number(prev.audit_id || 0),
+  };
+}
+
+function mergeSeedCandidate(map, key, incoming, misdatedWorkDate = '') {
+  const prev = map.get(key);
+  if (!prev) {
+    const misdatedWorkDates = new Set();
+    if (misdatedWorkDate) misdatedWorkDates.add(misdatedWorkDate);
+    const seeded = mergeSeedMetadata({
+      check_type: '',
+      source_type: '',
+      time_result: '',
+      audit_created_at: 0,
+      audit_id: 0,
+    }, incoming);
+    map.set(key, { ...incoming, ...seeded, misdatedWorkDates });
+    return;
+  }
+  if (misdatedWorkDate) prev.misdatedWorkDates.add(misdatedWorkDate);
+  const prevPrio = auditSeedPriority(prev.status, prev.skip_reason);
+  const nextPrio = auditSeedPriority(incoming.status, incoming.skip_reason);
+  const mergedMeta = {
+    ...mergeSeedMetadata(prev, incoming),
+    misdatedWorkDates: prev.misdatedWorkDates,
+  };
+  if (nextPrio >= prevPrio) {
+    map.set(key, { ...incoming, ...mergedMeta });
+  } else {
+    map.set(key, { ...prev, ...mergedMeta });
+  }
+}
+
+function findSeedCandidateByPunch(candidatesByKey, misdatedCandidatesByKey, discoveredPunches, userid, checkTimeMs) {
+  const punch = discoveredPunches?.get(`${userid}:${checkTimeMs}`);
+  if (!punch?.map || !punch?.key) return null;
+  const value = punch.map.get(punch.key);
+  if (!value) return null;
+  return { map: punch.map, key: punch.key, value };
+}
+
+const SEED_RANK_SQL = (alias) => `CASE
+  WHEN ${alias}.status = 'rewarded' THEN 4
+  WHEN ${alias}.status = 'skipped' AND COALESCE(${alias}.skip_reason, '') = 'max_per_day' THEN 2
+  WHEN ${alias}.status = 'skipped' AND COALESCE(${alias}.skip_reason, '') NOT IN ('', 'department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check', 'max_per_day') THEN 3
+  WHEN ${alias}.status = 'skipped' AND ${alias}.skip_reason = 'deferred_stream_source_check' THEN 1
+  ELSE 0
+END`;
+
+async function upsertSeedCandidate(db, candidate) {
+  const existingRank = SEED_RANK_SQL('attendance_reward_records');
+  const excludedRank = SEED_RANK_SQL('EXCLUDED');
+  await db.run(
+    `INSERT INTO attendance_reward_records(
+      userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
+      check_type, source_type, time_result, event_source, status,
+      skip_reason, reward_amount, reward_reason, notify_status, error_message, created_at, updated_at
+    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
+    ON CONFLICT(userid, work_date, check_time_ms) DO UPDATE
+       SET check_type = COALESCE(NULLIF(EXCLUDED.check_type, ''), attendance_reward_records.check_type),
+           source_type = COALESCE(NULLIF(EXCLUDED.source_type, ''), attendance_reward_records.source_type),
+           time_result = COALESCE(NULLIF(EXCLUDED.time_result, ''), attendance_reward_records.time_result),
+           event_source = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.event_source ELSE attendance_reward_records.event_source END,
+           status = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.status ELSE attendance_reward_records.status END,
+           skip_reason = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.skip_reason ELSE attendance_reward_records.skip_reason END,
+           reward_amount = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.reward_amount ELSE attendance_reward_records.reward_amount END,
+           reward_reason = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.reward_reason ELSE attendance_reward_records.reward_reason END,
+           updated_at = unixepoch()
+     WHERE attendance_reward_records.notify_status = 'historical'
+       AND (
+         (${excludedRank}) > (${existingRank})
+         OR (
+           (
+             attendance_reward_records.status = 'test_passed'
+             OR (
+               attendance_reward_records.status = 'skipped'
+               AND attendance_reward_records.skip_reason IN (
+                 'department_not_allowed',
+                 'deferred_late_offset_pending',
+                 'deferred_stream_source_check',
+                 'max_per_day'
+               )
+             )
+           )
+           AND (
+             (COALESCE(EXCLUDED.source_type, '') <> '' AND COALESCE(attendance_reward_records.source_type, '') <> EXCLUDED.source_type)
+             OR (COALESCE(EXCLUDED.time_result, '') <> '' AND COALESCE(attendance_reward_records.time_result, '') <> EXCLUDED.time_result)
+             OR (COALESCE(EXCLUDED.check_type, '') <> '' AND COALESCE(attendance_reward_records.check_type, '') <> EXCLUDED.check_type)
+           )
+         )
+       )`,
+    [
+      candidate.userid,
+      candidate.user_name_snapshot,
+      candidate.work_date,
+      candidate.check_time_ms,
+      candidate.check_time_text,
+      candidate.check_type || null,
+      candidate.source_type || null,
+      candidate.time_result || null,
+      candidate.event_source,
+      candidate.status,
+      candidate.skip_reason,
+      candidate.reward_amount,
+      candidate.reward_reason,
+      'historical',
+      null,
+    ],
   );
+}
 
-  for (const row of auditRows) {
-    let payload = null;
-    try { payload = row?.payload ? JSON.parse(String(row.payload)) : null; } catch { payload = null; }
-    const userid = String(row?.actor_id || payload?.userid || '').trim();
-    const checkTimeMs = Number(payload?.checkTimeMs || 0);
-    if (!userid || !Number.isFinite(checkTimeMs) || checkTimeMs <= 0) continue;
+async function confirmCorrectWorkDateRecord(db, candidate, misdatedRow = null) {
+  if (typeof db?.get !== 'function') return false;
+  const row = await db.get(
+    `SELECT id, status FROM attendance_reward_records
+      WHERE userid = ? AND work_date = ? AND check_time_ms = ?
+      LIMIT 1`,
+    [candidate.userid, candidate.work_date, candidate.check_time_ms],
+  );
+  if (!row) return false;
+  const paidDuplicate = String(misdatedRow?.status || '') === 'rewarded' || candidate.status === 'rewarded';
+  if (paidDuplicate) {
+    return String(row.status || '') === 'rewarded';
+  }
+  return true;
+}
 
-    const normalized = {
+async function restoreMaxPerDayIfSlotFree(db, { userid, workDate, maxPerDay }) {
+  if (!userid || !workDate || typeof db?.get !== 'function') return;
+  const row = await db.get(
+    `SELECT COUNT(*) AS cnt
+       FROM attendance_reward_records
+      WHERE userid = ? AND work_date = ? AND status = 'rewarded'`,
+    [userid, workDate],
+  );
+  // 内存 mock 的 get() 可能返回普通记录行；只有真实 COUNT 结果才据此重开。
+  if (!row || !Object.prototype.hasOwnProperty.call(row, 'cnt')) return;
+  let occupied = Number(row.cnt || 0);
+  if (occupied < Number(maxPerDay || 1) && typeof db?.all === 'function') {
+    occupied += await countUnrestoredPaidPunches(db, { userid, work_date: workDate, check_time_ms: null });
+  }
+  if (occupied >= Number(maxPerDay || 1)) return;
+  if (typeof db?.all === 'function') {
+    const limitRows = await db.all(
+      `SELECT * FROM attendance_reward_records
+        WHERE userid = ? AND work_date = ? AND status = 'skipped' AND skip_reason = 'max_per_day'`,
+      [userid, workDate],
+    );
+    for (const limitRow of limitRows || []) {
+      // eslint-disable-next-line no-await-in-loop
+      await applyPunchVerification(db, limitRow, {
+        source_type: '',
+        time_result: '',
+        check_type: '',
+        check_type_source: 'unknown',
+      });
+    }
+  }
+  await db.run(
+    `UPDATE attendance_reward_records
+        SET status = 'pending',
+            skip_reason = NULL,
+            notify_status = NULL,
+            updated_at = unixepoch()
+      WHERE userid = ?
+        AND work_date = ?
+        AND status = 'skipped'
+        AND skip_reason = 'max_per_day'`,
+    [userid, workDate],
+  );
+}
+
+async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) {
+  const effectiveWorkDate = candidate?.work_date || '';
+  if (!misdatedWorkDate || !effectiveWorkDate || misdatedWorkDate === effectiveWorkDate) return;
+
+  // 生产库 scoped 事务的 transaction() 会另开连接；已在事务内时必须复用当前连接，才能保住 advisory lock。
+  const runInTx = (db?.__txScoped === true || typeof db?.transaction !== 'function')
+    ? (fn) => fn(db)
+    : (fn) => db.transaction(fn);
+  await runInTx(async (tx) => {
+    if (typeof tx?.exec === 'function') {
+      const lockDates = [...new Set([effectiveWorkDate, misdatedWorkDate].filter(Boolean))].sort();
+      for (const workDate of lockDates) {
+        // eslint-disable-next-line no-await-in-loop
+        await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: workDate });
+      }
+    }
+    const misdatedRow = await tx.get(
+      `SELECT id, status FROM attendance_reward_records
+        WHERE userid = ?
+          AND work_date = ?
+          AND check_time_ms = ?
+          AND notify_status = 'historical'
+          AND work_date <> ?
+        LIMIT 1
+        FOR UPDATE`,
+      [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
+    );
+    if (!misdatedRow) return;
+
+    // 错日行本身若是 rewarded，正确工作日也必须已是 rewarded，不能只看候选审计的状态。
+    const confirmed = await confirmCorrectWorkDateRecord(tx, candidate, misdatedRow);
+    if (!confirmed) return;
+
+    const delRes = await tx.run(
+      `DELETE FROM attendance_reward_records
+        WHERE userid = ?
+          AND work_date = ?
+          AND check_time_ms = ?
+          AND notify_status = 'historical'
+          AND work_date <> ?`,
+      [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
+    );
+    // 若清理的是错日 historical 奖励，先恢复该员工该日已有奖励审计，再仅在名额空闲时重开 max_per_day。
+    if (String(misdatedRow.status || '') === 'rewarded' && Number(delRes?.changes || 0) > 0) {
+      await restoreRewardAuditsForUserDate(tx, {
+        userid: candidate.userid,
+        workDate: misdatedWorkDate,
+      });
+      const settings = await getAttendanceRewardSettings(tx);
+      await restoreMaxPerDayIfSlotFree(tx, {
+        userid: candidate.userid,
+        workDate: misdatedWorkDate,
+        maxPerDay: Number(settings?.maxPerDay || 1),
+      });
+    }
+  });
+}
+
+async function restoreRewardAuditsForUserDate(db, { userid, workDate }) {
+  if (!userid || !workDate || typeof db?.all !== 'function') return;
+  const range = getDateRange(workDate);
+  const lowerBoundTs = range.fromTs - 86400;
+  const limit = AUDIT_SEED_PAGE_SIZE;
+  const candidatesByKey = new Map();
+  await scanSeedAuditPages(db, {
+    sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+         FROM audit_logs
+        WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+          AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+          AND created_at >= ?
+          AND id > ?
+        ORDER BY id ASC
+        LIMIT ?`,
+    limit,
+    paramsForPage: (lastId, pageLimit) => [userid, lowerBoundTs, lastId, pageLimit],
+    onRows: (auditRows) => {
+      for (const row of auditRows) {
+        const parsed = parseSeedAuditRow(row);
+        if (!parsed || parsed.userid !== userid || parsed.derivedWorkDate !== workDate) continue;
+        mergeSeedCandidate(
+          candidatesByKey,
+          `${parsed.userid}:${parsed.derivedWorkDate}:${parsed.checkTimeMs}`,
+          parsed.incoming,
+        );
+      }
+    },
+  });
+  const ordered = [...candidatesByKey.values()].sort((a, b) => {
+    const rank = (item) => (item.status === 'rewarded' ? 0 : 1);
+    return rank(a) - rank(b);
+  });
+  for (const item of ordered) {
+    // eslint-disable-next-line no-await-in-loop
+    await upsertSeedCandidate(db, item);
+  }
+}
+
+function parseSeedAuditRow(row) {
+  let payload = null;
+  try { payload = row?.payload ? JSON.parse(String(row.payload)) : null; } catch { payload = null; }
+  const userid = String(row?.actor_id || payload?.userid || '').trim();
+  const checkTimeMs = Number(payload?.checkTimeMs || 0);
+  if (!userid || !Number.isFinite(checkTimeMs) || checkTimeMs <= 0) return null;
+
+  // 按打卡时间本身对应的工作日归属，绝不把跨天补发/迟到抵扣的日志回填到日志产生当天。
+  const payloadWorkDate = typeof payload?.workDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(payload.workDate.trim())
+    ? payload.workDate.trim()
+    : '';
+  const derivedWorkDate = payloadWorkDate || getCstParts(checkTimeMs).workDate;
+  if (!derivedWorkDate) return null;
+
+  const createdAtSec = Number(row?.created_at || 0);
+  const auditCreatedDate = Number.isFinite(createdAtSec) && createdAtSec > 0
+    ? getCstParts(createdAtSec * 1000).workDate
+    : '';
+  const eventType = String(row?.event_type || '');
+  const isReward = eventType === 'attendance_reward';
+  const isTestPassed = eventType === 'attendance_test_passed';
+  return {
+    userid,
+    checkTimeMs,
+    derivedWorkDate,
+    auditCreatedDate,
+    incoming: {
       userid,
       user_name_snapshot: String(row?.actor_name || payload?.name || userid),
-      work_date: range.date,
+      work_date: derivedWorkDate,
       check_time_ms: checkTimeMs,
       check_time_text: payload?.checkTimeText ? String(payload.checkTimeText) : formatCstTime(checkTimeMs),
       check_type: payload?.checkType ? String(payload.checkType) : '',
-      source_type: payload?.sourceType ? String(payload.sourceType) : '',
-      time_result: payload?.timeResult ? String(payload.timeResult) : '',
-    };
+      source_type: payload?.sourceType ? String(payload.sourceType).trim() : '',
+      time_result: payload?.timeResult
+        ? String(payload.timeResult).trim()
+        : (String(payload?.reason || '') === 'not_signed' ? 'NotSigned' : ''),
+      event_source: payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
+      status: isReward ? 'rewarded' : (isTestPassed ? 'test_passed' : 'skipped'),
+      skip_reason: isReward ? null : (isTestPassed ? 'test_mode' : (payload?.reason ? String(payload.reason) : null)),
+      reward_amount: isReward ? Number(payload?.amount || 0) : null,
+      reward_reason: isReward ? (payload?.reason ? String(payload.reason) : null) : null,
+      audit_created_at: Number.isFinite(createdAtSec) ? createdAtSec : 0,
+      audit_id: Number(row?.id || 0),
+    },
+  };
+}
 
-    await db.run(
-      `INSERT INTO attendance_reward_records(
-        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
-        check_type, source_type, time_result, event_source, status,
-        skip_reason, reward_amount, reward_reason, notify_status, error_message, created_at, updated_at
-      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
-      ON CONFLICT(userid, work_date, check_time_ms) DO NOTHING`,
-      [
-        normalized.userid,
-        normalized.user_name_snapshot,
-        normalized.work_date,
-        normalized.check_time_ms,
-        normalized.check_time_text,
-        normalized.check_type || null,
-        normalized.source_type || null,
-        normalized.time_result || null,
-        payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
-        String(row?.event_type || '') === 'attendance_reward' ? 'rewarded' : 'skipped',
-        payload?.reason ? String(payload.reason) : null,
-        String(row?.event_type || '') === 'attendance_reward' ? Number(payload?.amount || 0) : null,
-        payload?.reason ? String(payload.reason) : null,
-        'historical',
-        null,
-      ],
+function classifySeedAudit(parsed, rangeDate) {
+  const isTargetWorkDate = parsed.derivedWorkDate === rangeDate;
+  const isMisdatedCreatedOnRangeDate = !isTargetWorkDate && parsed.auditCreatedDate === rangeDate;
+  return { isTargetWorkDate, isMisdatedCreatedOnRangeDate };
+}
+
+async function scanSeedAuditPages(db, { sql, paramsForPage, limit, onRows }) {
+  let lastId = 0;
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop
+    const auditRows = await db.all(sql, paramsForPage(lastId, limit));
+    if (!Array.isArray(auditRows) || auditRows.length === 0) break;
+    onRows(auditRows);
+    if (auditRows.length < limit) break;
+    const nextLastId = Number(auditRows[auditRows.length - 1]?.id);
+    if (!Number.isFinite(nextLastId) || nextLastId <= lastId) break;
+    lastId = nextLastId;
+  }
+}
+
+async function persistSeedCandidates(db, candidates) {
+  const groups = new Map();
+  for (const candidate of candidates) {
+    const key = `${candidate.userid}:${candidate.work_date}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(candidate);
+  }
+  const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
+  for (const group of groups.values()) {
+    const userid = group[0]?.userid;
+    const lockDates = [...new Set(group.flatMap((candidate) => [candidate.work_date, ...candidate.misdatedWorkDates].filter(Boolean)))].sort();
+    const ordered = [...group].sort((a, b) => {
+      const rank = (item) => (item.status === 'rewarded' ? 0 : 1);
+      return rank(a) - rank(b);
+    });
+    // eslint-disable-next-line no-await-in-loop
+    await runInTx(async (tx) => {
+      if (typeof tx?.exec === 'function') {
+        for (const workDate of lockDates) {
+          // eslint-disable-next-line no-await-in-loop
+          await lockAttendanceRewardSlot(tx, { userid, work_date: workDate });
+        }
+      }
+      for (const candidate of ordered) {
+        // eslint-disable-next-line no-await-in-loop
+        await upsertSeedCandidate(tx, candidate);
+      }
+    });
+  }
+}
+
+export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize = AUDIT_SEED_PAGE_SIZE } = {}) {
+  const range = getDateRange(date);
+  // 审计扫描按显式 workDate、请求日 created_at、以及缺少 workDate 的旧载荷收窄，
+  // 同时按主键 id 分页；对已发现的打卡再补扫后续核验日志，避免旧审计覆盖更新后的元数据。
+  // 1) 按 (userid, work_date, check_time_ms) 合并单日目标候选（rewarded > 终态跳过 > deferred > 临时跳过/试运行），
+  //    通过受限 ON CONFLICT DO UPDATE 仅更新旧版回填的 historical 记录，不动在线活记录；
+  // 2) 对确凿跨天错写的 historical 重复行，先确保真实工作日的记录已建立，再原子清理错日 historical 副本并重开受影响的 max_per_day。
+  const lowerBoundTs = range.fromTs - 86400;
+  const limit = Math.max(1, Math.min(2000, Math.floor(Number(pageSize) || AUDIT_SEED_PAGE_SIZE)));
+  const settings = await getAttendanceRewardSettings(db);
+  const maxPerDay = Number(settings?.maxPerDay || 1);
+  const candidatesByKey = new Map();
+  const misdatedCandidatesByKey = new Map();
+  const discoveredPunches = new Map();
+  const workDateLike = `%"workDate":"${range.date}"%`;
+  const workDateLikeSpaced = `%"workDate": "${range.date}"%`;
+  const workDateLikeLoose = `%"workDate"%${range.date}%`;
+
+  const ingestParsed = (parsed, { allowExistingPunch = false } = {}) => {
+    const { isTargetWorkDate, isMisdatedCreatedOnRangeDate } = classifySeedAudit(parsed, range.date);
+    const existing = findSeedCandidateByPunch(
+      candidatesByKey,
+      misdatedCandidatesByKey,
+      discoveredPunches,
+      parsed.userid,
+      parsed.checkTimeMs,
     );
+    if (!isTargetWorkDate && !isMisdatedCreatedOnRangeDate && !(allowExistingPunch && existing)) return;
+
+    const key = `${parsed.userid}:${parsed.derivedWorkDate}:${parsed.checkTimeMs}`;
+    let storedMap = misdatedCandidatesByKey;
+    let storedKey = existing && existing.map === misdatedCandidatesByKey ? existing.key : key;
+    if (isTargetWorkDate || (existing && existing.map === candidatesByKey)) {
+      const misdated = parsed.auditCreatedDate && parsed.auditCreatedDate !== parsed.derivedWorkDate
+        ? parsed.auditCreatedDate
+        : '';
+      storedMap = candidatesByKey;
+      storedKey = existing && existing.map === candidatesByKey ? existing.key : key;
+      mergeSeedCandidate(candidatesByKey, storedKey, parsed.incoming, misdated);
+    } else {
+      mergeSeedCandidate(
+        misdatedCandidatesByKey,
+        storedKey,
+        parsed.incoming,
+        range.date,
+      );
+    }
+    discoveredPunches.set(`${parsed.userid}:${parsed.checkTimeMs}`, {
+      userid: parsed.userid,
+      checkTimeMs: parsed.checkTimeMs,
+      workDate: parsed.derivedWorkDate,
+      map: storedMap,
+      key: storedKey,
+    });
+  };
+
+  await scanSeedAuditPages(db, {
+    sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+         FROM audit_logs
+        WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+          AND created_at >= ?
+          AND id > ?
+          AND (
+            payload LIKE ?
+            OR payload LIKE ?
+            OR payload LIKE ?
+            OR (created_at >= ? AND created_at <= ?)
+            OR payload NOT LIKE '%"workDate"%'
+          )
+        ORDER BY id ASC
+        LIMIT ?`,
+    limit,
+    paramsForPage: (lastId, pageLimit) => [
+      lowerBoundTs,
+      lastId,
+      workDateLike,
+      workDateLikeSpaced,
+      workDateLikeLoose,
+      range.fromTs,
+      range.toTs,
+      pageLimit,
+    ],
+    onRows: (auditRows) => {
+      for (const row of auditRows) {
+        const parsed = parseSeedAuditRow(row);
+        if (parsed) ingestParsed(parsed);
+      }
+    },
+  });
+
+  if (discoveredPunches.size > 0) {
+    const discoveredPunchTimes = [...new Set([...discoveredPunches.values()].map((item) => Number(item.checkTimeMs)).filter((value) => Number.isFinite(value) && value > 0))];
+    let verifyLowerBoundTs = lowerBoundTs;
+    for (const punch of discoveredPunches.values()) {
+      const punchRange = getDateRange(punch.workDate || range.date);
+      verifyLowerBoundTs = Math.min(verifyLowerBoundTs, punchRange.fromTs - 86400);
+    }
+    const punchesByUser = new Map();
+    for (const punch of discoveredPunches.values()) {
+      if (!punchesByUser.has(punch.userid)) punchesByUser.set(punch.userid, []);
+      punchesByUser.get(punch.userid).push(Number(punch.checkTimeMs));
+    }
+    const scanVerification = async (actorSql, actorParams, punchTimes) => {
+      const uniqueTimes = [...new Set(punchTimes.filter((value) => Number.isFinite(value) && value > 0))];
+      const punchBatchSize = 40;
+      for (let offset = 0; offset < uniqueTimes.length; offset += punchBatchSize) {
+        const punchBatch = uniqueTimes.slice(offset, offset + punchBatchSize);
+        const likeSql = punchTimestampLikeSql();
+        const punchPredicates = punchBatch
+          .map(() => `(${likeSql})`)
+          .join(' OR ');
+        const punchParams = punchBatch.flatMap((checkTimeMs) => punchTimestampLikePatterns(checkTimeMs));
+        // eslint-disable-next-line no-await-in-loop
+        await scanSeedAuditPages(db, {
+          sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+               FROM audit_logs
+              WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+                AND ${actorSql}
+                AND (${punchPredicates})
+                AND created_at >= ?
+                AND id > ?
+              ORDER BY id ASC
+              LIMIT ?`,
+          limit,
+          paramsForPage: (lastId, pageLimit) => [...actorParams, ...punchParams, verifyLowerBoundTs, lastId, pageLimit],
+          onRows: (auditRows) => {
+            for (const row of auditRows) {
+              const parsed = parseSeedAuditRow(row);
+              if (!parsed) continue;
+              if (!discoveredPunches.has(`${parsed.userid}:${parsed.checkTimeMs}`)) continue;
+              ingestParsed(parsed, { allowExistingPunch: true });
+            }
+          },
+        });
+      }
+    };
+    const userEntries = [...punchesByUser.entries()];
+    const userBatchSize = 40;
+    for (let offset = 0; offset < userEntries.length; offset += userBatchSize) {
+      const batch = userEntries.slice(offset, offset + userBatchSize);
+      const actorIds = batch.map(([userid]) => userid);
+      const punchTimes = batch.flatMap(([, times]) => times);
+      const actorSql = `actor_id IN (${actorIds.map(() => '?').join(', ')})`;
+      // eslint-disable-next-line no-await-in-loop
+      await scanVerification(actorSql, actorIds, punchTimes);
+    }
+    await scanVerification("(actor_id IS NULL OR actor_id = '')", [], discoveredPunchTimes);
+  }
+
+  const allCandidates = [...candidatesByKey.values(), ...misdatedCandidatesByKey.values()];
+  await persistSeedCandidates(db, allCandidates);
+
+  for (const candidate of allCandidates) {
+    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
+      // eslint-disable-next-line no-await-in-loop
+      await deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate });
+    }
+  }
+
+  const reopenSlots = new Map();
+  for (const candidate of allCandidates) {
+    reopenSlots.set(`${candidate.userid}:${candidate.work_date}`, {
+      userid: candidate.userid,
+      workDate: candidate.work_date,
+    });
+    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
+      reopenSlots.set(`${candidate.userid}:${misdatedWorkDate}`, {
+        userid: candidate.userid,
+        workDate: misdatedWorkDate,
+      });
+    }
+  }
+  let reopenCandidates = [...reopenSlots.values()];
+  if (typeof db?.all === 'function' && reopenCandidates.length) {
+    const limited = new Set();
+    const slotBatchSize = 40;
+    for (let offset = 0; offset < reopenCandidates.length; offset += slotBatchSize) {
+      const batch = reopenCandidates.slice(offset, offset + slotBatchSize);
+      const predicates = batch.map(() => '(userid = ? AND work_date = ?)').join(' OR ');
+      const params = batch.flatMap((slot) => [slot.userid, slot.workDate]);
+      // eslint-disable-next-line no-await-in-loop
+      const limitRows = await db.all(
+        `SELECT DISTINCT userid, work_date FROM attendance_reward_records
+          WHERE status = 'skipped' AND skip_reason = 'max_per_day'
+            AND (${predicates})`,
+        params,
+      );
+      for (const row of limitRows || []) limited.add(`${row.userid}:${row.work_date}`);
+    }
+    reopenCandidates = reopenCandidates.filter((slot) => limited.has(`${slot.userid}:${slot.workDate}`));
+  }
+  for (const slot of reopenCandidates) {
+    const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
+    // eslint-disable-next-line no-await-in-loop
+    await runInTx(async (tx) => {
+      if (typeof tx?.exec === 'function') {
+        await lockAttendanceRewardSlot(tx, { userid: slot.userid, work_date: slot.workDate });
+      }
+      const limitRow = typeof tx?.get === 'function'
+        ? await tx.get(
+          `SELECT id FROM attendance_reward_records
+            WHERE userid = ? AND work_date = ? AND status = 'skipped' AND skip_reason = 'max_per_day'
+            LIMIT 1`,
+          [slot.userid, slot.workDate],
+        )
+        : null;
+      if (!limitRow?.id) return;
+      await restoreRewardAuditsForUserDate(tx, {
+        userid: slot.userid,
+        workDate: slot.workDate,
+      });
+      await restoreMaxPerDayIfSlotFree(tx, {
+        userid: slot.userid,
+        workDate: slot.workDate,
+        maxPerDay,
+      });
+    });
   }
 }
 
