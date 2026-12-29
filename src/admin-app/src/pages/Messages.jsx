@@ -373,10 +373,23 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
   const [userOptions, setUserOptions] = useState([]);
   const searchReqIdRef = useRef(0);
   const sessionGenRef = useRef(0);
-  const inFlightCountRef = useRef(0);
+  const submittingSessionRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      searchReqIdRef.current += 1;
+      sessionGenRef.current += 1;
+      submittingSessionRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     sessionGenRef.current += 1;
+    submittingSessionRef.current = null;
+    setLoading(false);
     if (open) {
       form.resetFields();
       form.setFieldsValue({ event: defaultEvent || notifyTemplates[0].key });
@@ -385,8 +398,6 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
       setUserOptions([]);
     }
   }, [defaultEvent, form, open]);
-
-  useEffect(() => () => { searchReqIdRef.current += 1; }, []);
 
   const searchUsers = async (keyword) => {
     const reqId = ++searchReqIdRef.current;
@@ -397,35 +408,40 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
     }
     try {
       const data = await api(`/admin/users?${qs({ keyword: q, page: 1, pageSize: 20, source: 'dingtalk' })}`);
-      if (reqId !== searchReqIdRef.current) return;
+      if (!mountedRef.current || reqId !== searchReqIdRef.current) return;
       setUserOptions((data.data || []).map((row) => ({
         value: row.userid,
         label: row.name ? `${row.name}（${row.userid}）` : row.userid,
         name: row.name || '',
       })));
     } catch (err) {
-      if (reqId === searchReqIdRef.current) {
+      if (mountedRef.current && reqId === searchReqIdRef.current) {
         message.error(err?.message || '搜索接收人失败');
       }
     }
   };
 
   const submit = async (values) => {
-    if (loading) return;
     const reqSession = sessionGenRef.current;
-    inFlightCountRef.current += 1;
+    if (submittingSessionRef.current === reqSession) return;
+    submittingSessionRef.current = reqSession;
     setLoading(true);
     try {
       await api('/admin/settings/notify/test', { method: 'POST', body: values });
+      if (!mountedRef.current) return;
       message.success('私聊测试已发送');
       if (reqSession === sessionGenRef.current) {
         onClose();
       }
     } catch (err) {
-      message.error(err?.message || '私聊测试失败');
+      if (mountedRef.current) {
+        message.error(err?.message || '私聊测试失败');
+      }
     } finally {
-      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
-      if (inFlightCountRef.current === 0) setLoading(false);
+      if (mountedRef.current && reqSession === sessionGenRef.current) {
+        submittingSessionRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -473,10 +489,22 @@ function GroupTestModal({ open, onClose, defaultEvent }) {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const sessionGenRef = useRef(0);
-  const inFlightCountRef = useRef(0);
+  const submittingSessionRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionGenRef.current += 1;
+      submittingSessionRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     sessionGenRef.current += 1;
+    submittingSessionRef.current = null;
+    setLoading(false);
     if (open) {
       form.resetFields();
       form.setFieldsValue({ event: defaultEvent || groupTemplates[0].key });
@@ -484,25 +512,30 @@ function GroupTestModal({ open, onClose, defaultEvent }) {
   }, [defaultEvent, form, open]);
 
   const submit = async (values) => {
-    if (loading) return;
     const reqSession = sessionGenRef.current;
-    inFlightCountRef.current += 1;
+    if (submittingSessionRef.current === reqSession) return;
+    submittingSessionRef.current = reqSession;
     setLoading(true);
     try {
       await api('/admin/settings/group-card/test', { method: 'POST', body: { event: values.event || 'manual' } });
+      if (!mountedRef.current) return;
       message.success('群卡测试已发送');
       if (reqSession === sessionGenRef.current) {
         onClose();
       }
     } catch (err) {
-      modal.error({
-        title: '群卡测试失败',
-        okText: '知道了',
-        content: err.message || '请检查群会话、机器人编码、卡片模板和操作人配置。',
-      });
+      if (mountedRef.current) {
+        modal.error({
+          title: '群卡测试失败',
+          okText: '知道了',
+          content: err.message || '请检查群会话、机器人编码、卡片模板和操作人配置。',
+        });
+      }
     } finally {
-      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
-      if (inFlightCountRef.current === 0) setLoading(false);
+      if (mountedRef.current && reqSession === sessionGenRef.current) {
+        submittingSessionRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -747,6 +780,7 @@ function SettingsEditor({
   const [checking, setChecking] = useState(false);
   const [selectingGroup, setSelectingGroup] = useState(false);
   const [channelDrawerOpen, setChannelDrawerOpen] = useState(false);
+  const [channelAdvancedKeys, setChannelAdvancedKeys] = useState([]);
   const [presetManagerOpen, setPresetManagerOpen] = useState(false);
   const [testModalOpen, setTestModalOpen] = useState(false);
   const [channelPresets, setChannelPresets] = useState(defaultGroupConversationPresets);
@@ -864,12 +898,18 @@ function SettingsEditor({
     });
     form.setFieldValue('channel', nextChannel);
 
+    const localPresetSwitchedToCustom = selectedChannelPreset === CUSTOM_CHANNEL_PRESET
+      && (channelBackupRef.current?.selectedChannelPreset !== CUSTOM_CHANNEL_PRESET
+        || !valuesEqual(
+          normalizeConversationIdForCompare(currentChannel.openConversationId),
+          normalizeConversationIdForCompare(channelBackupRef.current?.channel?.openConversationId),
+        ));
     if (deletedDraftTarget || namedPresetDisappeared) {
       setSelectedChannelPreset(savedMatchedPreset);
       if (namedPresetDisappeared) {
         message.warning('当前选中的群预设已被其他管理员删除，已恢复为服务端当前目标群');
       }
-    } else if (selectedChannelPreset === CUSTOM_CHANNEL_PRESET) {
+    } else if (localPresetSwitchedToCustom) {
       setSelectedChannelPreset(CUSTOM_CHANNEL_PRESET);
     } else {
       setSelectedChannelPreset(matchConversationPreset(String(nextChannel.openConversationId || '').trim(), presets));
@@ -992,6 +1032,7 @@ function SettingsEditor({
       channel: { ...currentChannel },
       selectedChannelPreset,
     };
+    setChannelAdvancedKeys(selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? ['advanced'] : []);
     setChannelDrawerOpen(true);
   };
 
@@ -1002,6 +1043,7 @@ function SettingsEditor({
       setSelectedChannelPreset(channelBackupRef.current.selectedChannelPreset);
     }
     channelBackupRef.current = null;
+    setChannelAdvancedKeys([]);
     setChannelDrawerOpen(false);
   };
 
@@ -1114,6 +1156,14 @@ function SettingsEditor({
       message.error('当前服务端版本不支持群配置局部保存，请升级后端后刷新页面');
       return false;
     }
+    if (selectedChannelPreset === CUSTOM_CHANNEL_PRESET) {
+      const customConvId = String(form.getFieldValue(['channel', 'openConversationId']) || '').trim();
+      if (!customConvId) {
+        setChannelAdvancedKeys(['advanced']);
+        message.warning('自定义群模式请填写目标群会话 ID');
+        return false;
+      }
+    }
     savingRef.current = true;
     setSaving(true);
     const prevBaseline = lastSavedDataRef.current;
@@ -1129,6 +1179,14 @@ function SettingsEditor({
         && Object.prototype.hasOwnProperty.call(channelPatch, 'openConversationId')
       ) {
         requestBody.selectedPresetId = selectedChannelPreset;
+      }
+      const audienceKeys = ['openConversationId', 'broadcastAll', 'recipients'];
+      if (audienceKeys.some((key) => Object.prototype.hasOwnProperty.call(channelPatch, key)) && prevBaseline?.channel) {
+        requestBody.expectedAudience = {
+          openConversationId: normalizeConversationIdForCompare(prevBaseline.channel.openConversationId),
+          broadcastAll: Boolean(prevBaseline.channel.broadcastAll === true),
+          recipients: normalizeRecipientsForCompare(prevBaseline.channel.recipients),
+        };
       }
       const saved = await api(partialSavePath, {
         method: 'POST',
@@ -1233,8 +1291,11 @@ function SettingsEditor({
     setSelectedChannelPreset(value);
     if (value !== CUSTOM_CHANNEL_PRESET) {
       setChannelOpenConversationId(value);
-    } else if (prevPreset && prevPreset !== CUSTOM_CHANNEL_PRESET) {
-      setChannelOpenConversationId('');
+    } else {
+      if (prevPreset && prevPreset !== CUSTOM_CHANNEL_PRESET) {
+        setChannelOpenConversationId('');
+      }
+      setChannelAdvancedKeys(['advanced']);
     }
   };
 
@@ -1719,6 +1780,8 @@ function SettingsEditor({
               <Collapse
                 className="group-channel-advanced"
                 ghost
+                activeKey={channelAdvancedKeys}
+                onChange={(keys) => setChannelAdvancedKeys(Array.isArray(keys) ? keys : (keys ? [keys] : []))}
                 items={[{
                   key: 'advanced',
                   label: '高级配置：群 ID、卡片模板与字段映射',

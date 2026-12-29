@@ -199,6 +199,8 @@ export function registerAdminSettingsRoutes(router) {
       res.setHeader('Cache-Control', 'no-store');
       const saved = await saveGroupCardSettings(db, req.body || {}, {
         fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+        fallbackBroadcastAll: cfg?.dingtalk?.groupCardBroadcastAll === true,
+        fallbackRecipients: cfg?.dingtalk?.groupCardRecipients,
       });
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });
@@ -221,6 +223,8 @@ export function registerAdminSettingsRoutes(router) {
       res.setHeader('Cache-Control', 'no-store');
       const saved = await saveGroupCardSettings(db, req.body || {}, {
         fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+        fallbackBroadcastAll: cfg?.dingtalk?.groupCardBroadcastAll === true,
+        fallbackRecipients: cfg?.dingtalk?.groupCardRecipients,
       });
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });

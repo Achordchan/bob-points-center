@@ -334,7 +334,15 @@ function createHarnessPlugin() {
             }, children);
           };
           export const Card = ({ children }) => React.createElement('div', null, children);
-          export const Collapse = ({ items = [] }) => React.createElement('div', null, items.map((it) => React.createElement('div', { key: it.key }, it.label, it.children)));
+          export const Collapse = ({ items = [], activeKey, onChange }) => {
+            const keys = Array.isArray(activeKey) ? activeKey : (activeKey ? [activeKey] : []);
+            const toggleId = globalThis.__MSG_TEST__.registerClick((next) => onChange?.(next));
+            return React.createElement('div', {
+              'data-testid': 'collapse',
+              'data-active-keys': keys.join(','),
+              'data-change-id': String(toggleId),
+            }, items.map((it) => React.createElement('div', { key: it.key }, it.label, it.children)));
+          };
           export const Divider = () => React.createElement('hr');
           export const Drawer = ({ open, title, footer, children, forceRender }) => {
             if (!open && !forceRender) return null;
@@ -364,13 +372,17 @@ function createHarnessPlugin() {
               onChange: (e) => onChange?.(e),
             });
           };
-          export const Modal = ({ open, title, onCancel, onOk, footer, children }) => {
+          export const Modal = ({ open, title, onCancel, onOk, footer, children, confirmLoading }) => {
             if (!open) return null;
-            return React.createElement('div', { 'data-testid': 'modal', 'data-title': title || '' },
+            return React.createElement('div', {
+              'data-testid': 'modal',
+              'data-title': title || '',
+              'data-confirm-loading': String(Boolean(confirmLoading)),
+            },
               children,
               footer || React.createElement('div', null,
                 React.createElement('button', { type: 'button', 'data-click-id': String(globalThis.__MSG_TEST__.registerClick(onCancel)) }, '取消'),
-                React.createElement('button', { type: 'button', 'data-click-id': String(globalThis.__MSG_TEST__.registerClick(onOk)) }, '确定')));
+                React.createElement('button', { type: 'button', 'data-loading': String(Boolean(confirmLoading)), 'data-click-id': String(globalThis.__MSG_TEST__.registerClick(onOk)) }, '确定')));
           };
           export const Select = ({ value, options = [], onChange, onSearch, disabled }) => {
             const changeId = globalThis.__MSG_TEST__.registerClick(onChange);
@@ -491,10 +503,24 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     templates: concurrentTemplates,
   });
 
-  // 1) 抽屉仅保存 channel 补丁：只改 openConversationId，不覆盖模板/开关/预设/其他 channel 字段
+  // 1) 抽屉保存 channel 补丁：
+  //    a) 当另一位管理员并发修改了目标群或推送范围（broadcastAll / recipients）时，携带过期 expectedAudience 切换目标必须被 409 拦截，避免无意把全员广播应用到新群
+  await assert.rejects(
+    () => saveGroupCardSettings(db, {
+      mode: 'channel',
+      channel: { openConversationId: 'cid_test' },
+      expectedAudience: { openConversationId: 'cid_main', broadcastAll: false, recipients: ['u_a'] },
+    }),
+    (err) => err?.statusCode === 409 && String(err?.message || '').includes('推送范围'),
+    'changing target group with stale expectedAudience must be rejected with 409',
+  );
+  assert.equal((await getGroupCardSettings(db)).channel.openConversationId, 'cid_ops', '409 conflict must not switch target group');
+
+  //    b) 核对最新推送范围后携带匹配的 expectedAudience 切换目标：成功切换并保留并发模板/开关/预设/其他 channel 字段
   const afterChannel = await saveGroupCardSettings(db, {
     mode: 'channel',
     channel: { openConversationId: 'cid_test' },
+    expectedAudience: { openConversationId: 'cid_ops', broadcastAll: true, recipients: ['u_b'] },
   });
   assert.equal(afterChannel.enabled, false);
   assert.equal(afterChannel.templates.stock_low.title, '并发更新后的低库存标题');
@@ -502,6 +528,38 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   assert.equal(afterChannel.channel.openConversationId, 'cid_test');
   assert.equal(afterChannel.channel.broadcastAll, true);
   assert.deepEqual(afterChannel.channel.recipients, ['u_b']);
+
+  //    c) 仅修改非推送范围字段（如 titleKey）不带 expectedAudience，保留并发目标群/广播/接收人修改
+  const afterTitleKeyOnly = await saveGroupCardSettings(db, {
+    mode: 'channel',
+    channel: { titleKey: 'custom_title_key' },
+  });
+  assert.equal(afterTitleKeyOnly.channel.openConversationId, 'cid_test');
+  assert.equal(afterTitleKeyOnly.channel.broadcastAll, true);
+  assert.deepEqual(afterTitleKeyOnly.channel.recipients, ['u_b']);
+  assert.equal(afterTitleKeyOnly.channel.titleKey, 'custom_title_key');
+
+  //    d) 环境变量兜底（DB 为 null）也参与 effective audience 校验：env broadcastAll=true 与 expected false 冲突时拒绝 409
+  const envAudienceDb = createMockSettingsDb();
+  await saveGroupCardSettings(envAudienceDb, {
+    enabled: true,
+    channelPresets: [{ name: '群A', openConversationId: 'cid_a' }, { name: '群B', openConversationId: 'cid_b' }],
+    channel: { openConversationId: null, broadcastAll: null, recipients: null },
+    templates: baseTemplates,
+  });
+  await assert.rejects(
+    () => saveGroupCardSettings(
+      envAudienceDb,
+      {
+        mode: 'channel',
+        channel: { openConversationId: 'cid_b' },
+        expectedAudience: { openConversationId: 'cid_a', broadcastAll: false, recipients: [] },
+      },
+      { fallbackOpenConversationId: 'cid_a', fallbackBroadcastAll: true, fallbackRecipients: ['u_env'] },
+    ),
+    (err) => err?.statusCode === 409,
+    'expectedAudience must compare against env-inherited effective broadcastAll and recipients',
+  );
 
   // 2) 删除无关预设 cid_main：保留新运营群、当前目标群 cid_test 及并发模板改动
   const afterDeleteOther = await saveGroupCardSettings(db, {
@@ -660,6 +718,9 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let deferredNextGroupGet = null;
   let deferredNextPresetPost = null;
   let deferredNextNotifyTestPost = null;
+  let deferredNextGroupTestPost = null;
+  let notifyTestPostCount = 0;
+  let groupTestPostCount = 0;
   let skipCommitNextPresetPost = false;
   let skipCommitNextGroupPatch = false;
   let rejectNextPatchAsLegacy404 = false;
@@ -739,9 +800,19 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         return { ok: true, data: { ...saved, supportedModes: ['templates'] } };
       }
       if (url === '/admin/settings/notify/test' && opts.method === 'POST') {
+        notifyTestPostCount += 1;
         if (deferredNextNotifyTestPost) {
           const d = deferredNextNotifyTestPost;
           deferredNextNotifyTestPost = null;
+          await d.promise;
+        }
+        return { ok: true };
+      }
+      if (url === '/admin/settings/group-card/test' && opts.method === 'POST') {
+        groupTestPostCount += 1;
+        if (deferredNextGroupTestPost) {
+          const d = deferredNextGroupTestPost;
+          deferredNextGroupTestPost = null;
           await d.promise;
         }
         return { ok: true };
@@ -779,6 +850,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
           ? (skipCommitNextGroupPatch = false, await getGroupCardSettings(groupDb))
           : await saveGroupCardSettings(groupDb, opts.body, {
             fallbackOpenConversationId: groupFallbackOpenConversationId,
+            fallbackBroadcastAll: testCfg.dingtalk.groupCardBroadcastAll === true,
+            fallbackRecipients: testCfg.dingtalk.groupCardRecipients,
           });
         if (dropAfterNextGroupPost) {
           dropAfterNextGroupPost = false;
@@ -2333,6 +2406,214 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.equal(findNodes(drawerR18, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0].disabled, true);
     assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true);
+
+    // 14) 本轮 3 项回归：
+    //     a) 自定义群模式下空/空白群会话 ID 必须被前端拦截：不提交请求、弹出警告并自动展开高级配置；
+    //        初始未配置目标群（未切自定义群）保存其他字段仍正常放行
+    await clickNode(findNodes(drawerR18, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [
+        { name: '群A', openConversationId: 'cid_a' },
+        { name: '群B', openConversationId: 'cid_b' },
+      ],
+      channel: { openConversationId: 'cid_a', broadcastAll: false, recipients: ['u_init'] },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：群A') && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, 'reloaded for r19 checks');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR19 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for r19 checks',
+    );
+    const presetSelectR19 = findNodes(drawerR19, (n) => n.getAttribute('data-testid') === 'select')[0];
+    await React.act(async () => {
+      clicks.get(presetSelectR19.getAttribute('data-change-id'))('__custom__');
+    });
+    // 手动折叠高级配置，再输入纯空白后点「保存配置」：必须拦截、不发请求、自动展开高级配置并提示警告
+    const advCollapseR19 = findNodes(drawerR19, (n) => n.getAttribute('data-testid') === 'collapse')[0];
+    assert.equal(advCollapseR19.getAttribute('data-active-keys'), 'advanced', 'switching to custom mode must expand advanced section');
+    await React.act(async () => {
+      clicks.get(advCollapseR19.getAttribute('data-change-id'))([]);
+    });
+    const customConvInputR19 = findNodes(
+      findNodes(drawerR19, (n) => n.getAttribute('data-form-item') === 'channel.openConversationId')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(customConvInputR19.getAttribute('data-change-id'))({ target: { value: '   ' } });
+    });
+    const payloadsBeforeEmptyCustom = savedPayloads.length;
+    const msgsBeforeEmptyCustom = globalThis.__MSG_TEST__.messages.length;
+    await clickNode(findNodes(drawerR19, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    assert.equal(savedPayloads.length, payloadsBeforeEmptyCustom, 'empty/whitespace custom conversation ID must not submit a channel patch');
+    assert.ok(
+      globalThis.__MSG_TEST__.messages.slice(msgsBeforeEmptyCustom).some((m) => m.type === 'warning' && m.text.includes('请填写目标群会话 ID')),
+      'validation warning must be shown for empty custom conversation ID',
+    );
+    const advCollapseAfterReject = findNodes(drawerR19, (n) => n.getAttribute('data-testid') === 'collapse')[0];
+    assert.equal(advCollapseAfterReject.getAttribute('data-active-keys'), 'advanced', 'advanced section must expand when rejecting empty custom ID');
+
+    //     b) 并发推送范围冲突检测：管理员看到受限推送到 A（broadcastAll=false），在抽屉里切到 B；
+    //        另一位管理员并发将服务端 broadcastAll 改为 true；点击「保存配置」被 409 拦截，
+    //        服务端仍为 A（未静默对 B 开启全员广播），抽屉同步显示 broadcastAll=true 与草稿 B，再次确认保存成功
+    await React.act(async () => {
+      clicks.get(presetSelectR19.getAttribute('data-change-id'))('cid_b');
+    });
+    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { broadcastAll: true } });
+    const payloadsBeforeAudienceConflict = savedPayloads.length;
+    await clickNode(findNodes(drawerR19, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(
+      () => savedPayloads.length === payloadsBeforeAudienceConflict + 1
+        && findNodes(findNodes(drawerR19, (n) => n.getAttribute('data-form-item') === 'channel.broadcastAll')[0], (n) => n.getAttribute('role') === 'switch')[0].getAttribute('data-checked') === 'true',
+      '409 audience conflict must reconcile server broadcastAll=true into drawer for admin confirmation',
+    );
+    assert.deepEqual(
+      savedPayloads[payloadsBeforeAudienceConflict].body.expectedAudience,
+      { openConversationId: 'cid_a', broadcastAll: false, recipients: ['u_init'] },
+      'target group switch must include expected effective audience',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_a', '409 conflict must prevent silently broadcasting to B');
+    assert.equal(drawerR19.getAttribute('data-open'), 'true', 'drawer must remain open so admin can review new broadcastAll');
+    assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'draft target B must remain selected for explicit re-confirmation');
+    // 管理员核对 broadcastAll=true 后再次点击「保存配置」：携带更新后的 expectedAudience 成功生效
+    await clickNode(findNodes(drawerR19, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(
+      () => savedPayloads.length === payloadsBeforeAudienceConflict + 2
+        && findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+      'confirmed retry after reviewing reconciled broadcastAll must succeed and close drawer',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_b');
+    assert.equal((await getGroupCardSettings(groupDb)).channel.broadcastAll, true);
+
+    //     c) 私聊与群卡测试弹窗按会话代次隔离 loading 与取消状态：
+    //        1) 群卡测试弹窗：Session 1 请求挂起时切走再重开 Session 2，在 Session 1 未结束前即处于可取消/可重新提交状态
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0]);
+    const groupModalS1 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0],
+      'group test modal session 1 opened',
+    );
+    const deferredGroupTest1 = createDeferred();
+    deferredNextGroupTestPost = deferredGroupTest1;
+    const groupCountBeforeS1 = groupTestPostCount;
+    await React.act(async () => {
+      clicks.get(findNodes(groupModalS1, (n) => n.tagName === 'BUTTON' && n.textContent === '确定')[0].getAttribute('data-click-id'))();
+    });
+    await waitFor(() => groupTestPostCount === groupCountBeforeS1 + 1, 'group test session 1 request in flight');
+    assert.equal(groupModalS1.getAttribute('data-confirm-loading'), 'true');
+    // 切去 notify Tab 再切回 group Tab 重开 Session 2（Session 1 仍未结束！）
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0]);
+    const groupModalS2 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0],
+      'group test modal session 2 reopened while session 1 stalled',
+    );
+    assert.equal(groupModalS2.getAttribute('data-confirm-loading'), 'false', 'reopened group test modal must not inherit stalled session loading');
+    // Session 1 尚未结束时点击「取消」应立即关闭 Session 2
+    await clickNode(findNodes(groupModalS2, (n) => n.tagName === 'BUTTON' && n.textContent === '取消')[0]);
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试').length === 0,
+      'reopened group test modal must be cancellable while earlier request is still pending',
+    );
+    // 再次重开 Session 3 并在 Session 1 仍挂起时发起新请求；Session 1 结束不得关闭 Session 3 或清除其 loading
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0]);
+    const groupModalS3 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0],
+      'group test modal session 3 reopened',
+    );
+    const deferredGroupTest3 = createDeferred();
+    deferredNextGroupTestPost = deferredGroupTest3;
+    await React.act(async () => {
+      clicks.get(findNodes(groupModalS3, (n) => n.tagName === 'BUTTON' && n.textContent === '确定')[0].getAttribute('data-click-id'))();
+    });
+    await waitFor(() => groupTestPostCount === groupCountBeforeS1 + 2, 'group test session 3 submitted while session 1 still pending');
+    await React.act(async () => {
+      deferredGroupTest1.resolve();
+      await Promise.resolve();
+    });
+    const stillLoadingGroupS3 = findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0];
+    assert.ok(stillLoadingGroupS3, 'resolving stalled session 1 must not close active session 3');
+    assert.equal(stillLoadingGroupS3.getAttribute('data-confirm-loading'), 'true', 'resolving stalled session 1 must not clear session 3 loading');
+    await React.act(async () => {
+      deferredGroupTest3.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试').length === 0,
+      'group test session 3 closes when its own request completes',
+    );
+
+    //        2) 私聊测试弹窗同样按会话代次隔离 loading/cancel/submit
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await clickNode(findNodes(getNotifyPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0]);
+    const notifyModalR19S1 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'notify test modal r19 session 1 opened',
+    );
+    await React.act(async () => {
+      clicks.get(findNodes(notifyModalR19S1, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0].getAttribute('data-change-id'))('u_r19_1');
+    });
+    const deferredNotifyR19S1 = createDeferred();
+    deferredNextNotifyTestPost = deferredNotifyR19S1;
+    const notifyCountBeforeS1 = notifyTestPostCount;
+    await React.act(async () => {
+      clicks.get(findNodes(notifyModalR19S1, (n) => n.tagName === 'BUTTON' && n.textContent === '确定')[0].getAttribute('data-click-id'))();
+    });
+    await waitFor(() => notifyTestPostCount === notifyCountBeforeS1 + 1, 'notify test r19 session 1 in flight');
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await clickNode(findNodes(getNotifyPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0]);
+    const notifyModalR19S2 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'notify test modal r19 session 2 reopened while session 1 stalled',
+    );
+    assert.equal(notifyModalR19S2.getAttribute('data-confirm-loading'), 'false', 'reopened notify test modal must not inherit stalled loading');
+    await clickNode(findNodes(notifyModalR19S2, (n) => n.tagName === 'BUTTON' && n.textContent === '取消')[0]);
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试').length === 0,
+      'reopened notify test modal must be cancellable while earlier request is still pending',
+    );
+    await clickNode(findNodes(getNotifyPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0]);
+    const notifyModalR19S3 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'notify test modal r19 session 3 reopened',
+    );
+    await React.act(async () => {
+      clicks.get(findNodes(notifyModalR19S3, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0].getAttribute('data-change-id'))('u_r19_3');
+    });
+    const deferredNotifyR19S3 = createDeferred();
+    deferredNextNotifyTestPost = deferredNotifyR19S3;
+    await React.act(async () => {
+      clicks.get(findNodes(notifyModalR19S3, (n) => n.tagName === 'BUTTON' && n.textContent === '确定')[0].getAttribute('data-click-id'))();
+    });
+    await waitFor(() => notifyTestPostCount === notifyCountBeforeS1 + 2, 'notify test r19 session 3 submitted while session 1 still pending');
+    await React.act(async () => {
+      deferredNotifyR19S1.resolve();
+      await Promise.resolve();
+    });
+    const stillLoadingNotifyS3 = findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0];
+    assert.ok(stillLoadingNotifyS3, 'resolving stalled notify session 1 must not close session 3');
+    assert.equal(stillLoadingNotifyS3.getAttribute('data-confirm-loading'), 'true', 'resolving stalled notify session 1 must not clear session 3 loading');
+    await React.act(async () => {
+      deferredNotifyR19S3.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试').length === 0,
+      'notify test session 3 closes when its own request completes',
+    );
   } finally {
     try {
       await React.act(async () => {
