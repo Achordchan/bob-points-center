@@ -787,11 +787,16 @@ function isChannelPatchConfirmed(channelPatch, authoritativeData) {
   const authoritativeChannel = authoritativeData?.channel;
   if (!authoritativeChannel || typeof authoritativeChannel !== 'object') return false;
   for (const [key, expectedVal] of Object.entries(channelPatch || {})) {
-    if (key === 'openConversationId' && normalizeConversationIdForCompare(expectedVal) === null) {
+    if (key === 'openConversationId') {
+      const expectedNorm = normalizeConversationIdForCompare(expectedVal);
       const inherited = authoritativeData?.channelInherited?.openConversationId === true;
       const actualNorm = normalizeChannelFieldForCompare(key, authoritativeChannel[key]);
-      if (inherited || actualNorm === null) continue;
-      return false;
+      if (expectedNorm === null) {
+        if (inherited || actualNorm === null) continue;
+        return false;
+      }
+      if (inherited || !valuesEqual(expectedNorm, actualNorm)) return false;
+      continue;
     }
     const expectedNorm = normalizeChannelFieldForCompare(key, expectedVal);
     const actualNorm = normalizeChannelFieldForCompare(key, authoritativeChannel[key]);
@@ -860,6 +865,7 @@ function SettingsEditor({
   const pickGenRef = useRef(0);
   const lastSavedDataRef = useRef(null);
   const channelBackupRef = useRef(null);
+  const channelTargetExplicitlyEditedRef = useRef(false);
   const pendingRecoveryRef = useRef(null);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -942,6 +948,7 @@ function SettingsEditor({
     updateSelectedChannelPreset(matchedPreset);
     form.setFieldValue('channel', savedChannel);
     channelBackupRef.current = null;
+    channelTargetExplicitlyEditedRef.current = false;
   };
 
   const applyConfirmedChannelSave = (savedData) => {
@@ -952,6 +959,7 @@ function SettingsEditor({
     setChannelPresets(presets);
     updateSelectedChannelPreset(matchedPreset);
     form.setFieldValue('channel', savedChannel);
+    channelTargetExplicitlyEditedRef.current = false;
     if (channelBackupRef.current) {
       channelBackupRef.current = {
         channel: { ...savedChannel },
@@ -998,6 +1006,7 @@ function SettingsEditor({
         ));
     if (confirmedClear || deletedDraftTarget || namedPresetDisappeared) {
       updateSelectedChannelPreset(savedMatchedPreset);
+      channelTargetExplicitlyEditedRef.current = false;
       if (!confirmedClear && namedPresetDisappeared) {
         message.warning('当前选中的群预设已被其他管理员删除，已恢复为服务端当前目标群');
       }
@@ -1151,6 +1160,7 @@ function SettingsEditor({
       channel: { ...currentChannel },
       selectedChannelPreset,
     };
+    channelTargetExplicitlyEditedRef.current = false;
     setChannelAdvancedKeys(selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? ['advanced'] : []);
     setChannelDrawerOpen(true);
   };
@@ -1162,6 +1172,7 @@ function SettingsEditor({
       updateSelectedChannelPreset(channelBackupRef.current.selectedChannelPreset);
     }
     channelBackupRef.current = null;
+    channelTargetExplicitlyEditedRef.current = false;
     setChannelAdvancedKeys([]);
     setChannelDrawerOpen(false);
   };
@@ -1275,6 +1286,14 @@ function SettingsEditor({
     }
     if (selectedChannelPreset === CLEAR_CHANNEL_PRESET) {
       patch.openConversationId = null;
+    } else if (
+      channelTargetExplicitlyEditedRef.current
+      && lastSavedDataRef.current?.channelInherited?.openConversationId === true
+    ) {
+      const nextConvId = normalizeConversationIdForCompare(nextChannel.openConversationId);
+      if (nextConvId) {
+        patch.openConversationId = nextConvId;
+      }
     }
     return patch;
   };
@@ -1430,6 +1449,7 @@ function SettingsEditor({
     if (editorLocked) return;
     const prevPreset = selectedChannelPresetRef.current;
     updateSelectedChannelPreset(value);
+    channelTargetExplicitlyEditedRef.current = value !== CLEAR_CHANNEL_PRESET;
     if (value === CLEAR_CHANNEL_PRESET) {
       setChannelOpenConversationId('');
     } else if (value !== CUSTOM_CHANNEL_PRESET) {
@@ -1962,6 +1982,11 @@ function SettingsEditor({
                           disabled={formBusy || !partialSupported}
                           className={!canEdit || !partialSupported || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET ? 'readonly-input' : ''}
                           placeholder={selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? '填写钉钉群 openConversationId' : (selectedChannelPreset === CLEAR_CHANNEL_PRESET ? '保存后清除目标群（若有环境变量默认群则回退）' : '已从预设自动填入')}
+                          onChange={() => {
+                            if (selectedChannelPresetRef.current === CUSTOM_CHANNEL_PRESET) {
+                              channelTargetExplicitlyEditedRef.current = true;
+                            }
+                          }}
                         />
                       </Form.Item>
                       <Form.Item label="操作人 UserID" name={['channel', 'operatorUserid']}>

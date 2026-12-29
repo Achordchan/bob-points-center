@@ -3368,11 +3368,15 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       await React.act(async () => {
         r26SavePromise = clicks.get(findNodes(drawerR26, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0].getAttribute('data-click-id'))();
       });
-      // 服务端已提交 clear + local_title_key_r26，但在恢复 GET 前另一位管理员将 titleKey 改为 concurrent_title_key_r26
+      // 服务端已提交 clear + local_title_key_r26，等待恢复 GET 真正开始消费 deferredNextGroupGet 并验证已落库，
+      // 再模拟另一位管理员在恢复 GET 返回前将 titleKey 改为 concurrent_title_key_r26
       await waitFor(
-        () => true,
-        'yield before concurrent titleKey update',
+        () => deferredNextGroupGet === null,
+        'recovery GET started and consumed deferredNextGroupGet',
       );
+      const midRecoveryDb = await getGroupCardSettings(groupDb);
+      assert.equal(midRecoveryDb.channel.openConversationId, null, 'original clear must already be committed before concurrent update');
+      assert.equal(midRecoveryDb.channel.titleKey, 'local_title_key_r26', 'original titleKey must already be committed before concurrent update');
       await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { titleKey: 'concurrent_title_key_r26' } });
       await React.act(async () => {
         deferredR26Get.resolve();
@@ -3399,6 +3403,62 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         'resubmitting metadata after confirmed clear must not include openConversationId',
       );
       assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_env_default', 'new explicit override must remain intact');
+
+      // a4) 当目标群来自环境变量继承（DB openConversationId=null）时：
+      //     1) 仅修改 titleKey 保存不得隐式把继承目标钉死到 DB（DB 仍保持 null）
+      //     2) 显式重新选中同一预设（或在自定义模式显式输入同一 ID）保存，必须提交 openConversationId 与 expectedAudience 并把目标钉死到 DB
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [
+          { name: '环境默认群', openConversationId: 'cid_env_default' },
+          { name: '群A', openConversationId: 'cid_a' },
+        ],
+        channel: { openConversationId: null, broadcastAll: false, recipients: [], titleKey: 'env_init' },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(() => getGroupPanel().textContent.includes('目标群：环境默认群'), 'loaded env-inherited target for pin test');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR27a = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for metadata-only save on inherited target',
+      );
+      const titleKeyR27a = findNodes(
+        findNodes(drawerR27a, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      await React.act(async () => {
+        clicks.get(titleKeyR27a.getAttribute('data-change-id'))({ target: { value: 'env_meta_only' } });
+      });
+      const payloadsBeforeEnvMetaOnly = savedPayloads.length;
+      await clickNode(findNodes(drawerR27a, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(() => savedPayloads.length === payloadsBeforeEnvMetaOnly + 1, 'metadata-only save on inherited target posted');
+      assert.deepEqual(savedPayloads[payloadsBeforeEnvMetaOnly].body.channel, { titleKey: 'env_meta_only' }, 'metadata-only save must not implicitly pin inherited target');
+      assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null, 'DB override must remain null after metadata-only save');
+
+      // 显式选择同名预设 cid_env_default 保存：必须提交 openConversationId 与 expectedAudience 并持久化到 DB
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR27b = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for explicit pin of inherited preset',
+      );
+      await React.act(async () => {
+        clicks.get(findNodes(drawerR27b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('cid_env_default');
+      });
+      const payloadsBeforeExplicitPin = savedPayloads.length;
+      await clickNode(findNodes(drawerR27b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(
+        () => savedPayloads.length === payloadsBeforeExplicitPin + 1
+          && findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+        'explicit pin of inherited preset saved',
+      );
+      assert.deepEqual(savedPayloads[payloadsBeforeExplicitPin].body.channel, { openConversationId: 'cid_env_default' }, 'explicit selection of inherited preset must submit openConversationId');
+      assert.deepEqual(
+        savedPayloads[payloadsBeforeExplicitPin].body.expectedAudience,
+        { openConversationId: 'cid_env_default', broadcastAll: false, recipients: [] },
+        'explicit pin must include expectedAudience',
+      );
+      assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_env_default', 'explicit pin must persist override into DB');
     } finally {
       testCfg.dingtalk.groupOpenConversationId = '';
       groupFallbackOpenConversationId = '';
