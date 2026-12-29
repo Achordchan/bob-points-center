@@ -3114,7 +3114,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null);
     assert.ok(getGroupPanel().textContent.includes('目标群：未配置'), 'effective destination must display 未配置 after clearing without env fallback');
 
-    //     b) 配置了环境变量默认群时，清除自定义覆盖后自动回退并展示环境变量生效目标群
+    //     b) 配置了环境变量默认群时，清除自定义覆盖且 POST 返回不完整响应：
+    //        恢复 GET 通过 channelInherited.openConversationId 确认清除已生效，关闭抽屉并回退展示环境变量生效目标群
     testCfg.dingtalk.groupOpenConversationId = 'cid_env_default';
     groupFallbackOpenConversationId = 'cid_env_default';
     try {
@@ -3137,17 +3138,115 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       await React.act(async () => {
         clicks.get(findNodes(drawerR23b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('__clear__');
       });
+      customNextGroupPostData = {};
       const payloadsBeforeEnvRevert = savedPayloads.length;
+      const msgsBeforeEnvRevert = globalThis.__MSG_TEST__.messages.length;
       await clickNode(findNodes(drawerR23b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
       await waitFor(
-        () => savedPayloads.length === payloadsBeforeEnvRevert + 1 && getGroupPanel().textContent.includes('目标群：环境默认群'),
-        'clearing override must revert to and display env-configured default group',
+        () => savedPayloads.length === payloadsBeforeEnvRevert + 1
+          && getGroupPanel().textContent.includes('目标群：环境默认群')
+          && findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+        'clearing override with incomplete POST response must confirm via channelInherited, close drawer, and display env-configured default group',
+      );
+      assert.ok(
+        globalThis.__MSG_TEST__.messages.slice(msgsBeforeEnvRevert).some((m) => m.type === 'success' && m.text.includes('群发送配置已保存')),
+        'confirmed clear with env fallback must report save success',
       );
       assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null, 'DB override must be cleared to null');
     } finally {
       testCfg.dingtalk.groupOpenConversationId = '';
       groupFallbackOpenConversationId = '';
     }
+
+    // 18) 本轮 2 项补充回归：
+    //     a) 预设管理弹窗不得将合成项「当前配置群」展示为可删除预设，避免触发无操作删除并误报成功
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [{ name: '群A', openConversationId: 'cid_a' }],
+      channel: { openConversationId: 'cid_custom_synthetic_only', broadcastAll: false, recipients: [] },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded synthetic custom destination');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR24 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for synthetic preset manager check',
+    );
+    await clickNode(findNodes(drawerR24, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0]);
+    const presetModalR24 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+      'preset modal opened for synthetic check',
+    );
+    assert.equal(presetModalR24.textContent.includes('当前配置群'), false, 'preset manager must not list synthetic 当前配置群 for deletion');
+    assert.ok(presetModalR24.textContent.includes('群A'), 'preset manager must still list real persisted presets');
+    await clickNode(findNodes(presetModalR24, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    await clickNode(findNodes(drawerR24, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+
+    //     b) 选择「清除目标群」并在抽屉恢复 GET 未完成前关闭抽屉：
+    //        恢复完成时必须丢弃已取消的 __clear__，后续仅修改 titleKey 保存不得附带 openConversationId: null
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [{ name: '群A', openConversationId: 'cid_a' }],
+      channel: { openConversationId: 'cid_a', broadcastAll: false, recipients: [] },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：群A'), 'loaded 群A for cancelled clear recovery test');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR24b = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for cancelled clear recovery test',
+    );
+    // 先选清除目标群并制造一次加载失败暴露抽屉内「重新加载」按钮，再发起挂起的重新加载并在完成前关闭抽屉
+    await React.act(async () => {
+      clicks.get(findNodes(drawerR24b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('__clear__');
+    });
+    dropBeforeNextGroupPost = true;
+    failNextGroupGet = true;
+    await clickNode(findNodes(drawerR24b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    const inDrawerReloadBtn = await waitFor(
+      () => findNodes(drawerR24b, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0],
+      'in-drawer reload button visible after failed recovery GET',
+    );
+    const deferredCancelClearGet = createDeferred();
+    deferredNextGroupGet = deferredCancelClearGet;
+    let reloadPromise;
+    await React.act(async () => {
+      reloadPromise = clicks.get(inDrawerReloadBtn.getAttribute('data-click-id'))();
+    });
+    // 恢复 GET 挂起时点击「关闭」取消抽屉
+    await clickNode(findNodes(drawerR24b, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    await React.act(async () => {
+      deferredCancelClearGet.resolve();
+      await reloadPromise;
+    });
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：群A') && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'authoritative target 群A restored after cancelled clear recovery GET',
+    );
+    // 重新打开抽屉仅修改 titleKey 保存：不得带出已取消的 openConversationId: null
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR24c = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer reopened for metadata-only save after cancelled clear',
+    );
+    const titleKeyR24 = findNodes(
+      findNodes(drawerR24c, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(titleKeyR24.getAttribute('data-change-id'))({ target: { value: 'meta_only_after_cancel_clear' } });
+    });
+    const payloadsBeforeMetaOnly = savedPayloads.length;
+    await clickNode(findNodes(drawerR24c, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(() => savedPayloads.length === payloadsBeforeMetaOnly + 1, 'metadata-only save posted');
+    assert.deepEqual(
+      savedPayloads[payloadsBeforeMetaOnly].body.channel,
+      { titleKey: 'meta_only_after_cancel_clear' },
+      'metadata-only save after cancelled clear must not include openConversationId',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_a', 'active destination 群A must stay intact');
   } finally {
     try {
       await React.act(async () => {

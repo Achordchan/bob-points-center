@@ -152,9 +152,14 @@ export function resolveGroupCardChannel(cfg, settings = {}) {
 }
 
 export function buildEffectiveGroupCardSettings(cfg, settings = {}) {
+  const rawChannel = settings?.channel && typeof settings.channel === 'object' ? settings.channel : {};
+  const openConversationIdInherited = rawChannel.openConversationId === null || rawChannel.openConversationId === undefined;
   return {
     ...(settings && typeof settings === 'object' ? settings : {}),
     channel: resolveGroupCardChannel(cfg, settings),
+    channelInherited: {
+      openConversationId: openConversationIdInherited,
+    },
     supportedModes: ['templates', 'channel', 'delete_preset', 'upsert_preset'],
   };
 }
