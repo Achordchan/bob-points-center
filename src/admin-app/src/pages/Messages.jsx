@@ -630,6 +630,11 @@ function buildTemplatesPatch(rawPayload, prevBaseline) {
   return patch;
 }
 
+function normalizeConversationIdForCompare(val) {
+  const s = val === null || val === undefined ? '' : String(val).trim();
+  return s || null;
+}
+
 function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, { keepLocalConversationId = false } = {}) {
   const next = { ...(savedChannel || {}) };
   if (!backupChannel) return next;
@@ -637,7 +642,9 @@ function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, 
   const keys = new Set([...Object.keys(cur), ...Object.keys(backupChannel)]);
   for (const key of keys) {
     if (key === 'openConversationId' && !keepLocalConversationId) continue;
-    if (!Object.is(cur[key], backupChannel[key])) {
+    const curVal = key === 'openConversationId' ? normalizeConversationIdForCompare(cur[key]) : cur[key];
+    const bakVal = key === 'openConversationId' ? normalizeConversationIdForCompare(backupChannel[key]) : backupChannel[key];
+    if (!valuesEqual(curVal, bakVal)) {
       if (Object.prototype.hasOwnProperty.call(cur, key)) next[key] = cur[key];
       else delete next[key];
     }
@@ -677,6 +684,7 @@ function SettingsEditor({
   const loadReqIdRef = useRef(0);
   const savingRef = useRef(false);
   const selectingGroupRef = useRef(false);
+  const postingGroupPickRef = useRef(false);
   const pickGenRef = useRef(0);
   const lastSavedDataRef = useRef(null);
   const channelBackupRef = useRef(null);
@@ -850,10 +858,18 @@ function SettingsEditor({
             applyReconciledPresetDelete(nextData, pendingRecovery.deletedPresetId);
           } else if (pendingRecovery.kind === 'group_pick') {
             applyReconciledGroupPick(nextData);
+          } else if (pendingRecovery.kind === 'template_save' && channelBackupRef.current) {
+            applyReconciledPresetDelete(nextData, '');
           } else {
             applyAuthoritativeChannelReplace(nextData);
           }
         }
+      } else if (withChannel && channelBackupRef.current) {
+        const prevBaseline = lastSavedDataRef.current;
+        const replacedFields = reconcileTemplatesAndEnabled(form, nextData, prevBaseline);
+        clearActiveFieldIfReplaced(replacedFields);
+        lastSavedDataRef.current = nextData;
+        applyReconciledPresetDelete(nextData, '');
       } else {
         applyLoadedConfig(nextData);
       }
@@ -887,8 +903,8 @@ function SettingsEditor({
     setChannelDrawerOpen(true);
   };
 
-  const closeChannelDrawer = (restoreDraft = true) => {
-    if (savingRef.current || selectingGroupRef.current) return;
+  const closeChannelDrawer = (restoreDraft = true, { force = false } = {}) => {
+    if (!force && (savingRef.current || selectingGroupRef.current)) return;
     if (restoreDraft && channelBackupRef.current) {
       form.setFieldValue('channel', { ...channelBackupRef.current.channel });
       setSelectedChannelPreset(channelBackupRef.current.selectedChannelPreset);
@@ -902,10 +918,14 @@ function SettingsEditor({
     pickGenRef.current += 1;
     dismissPendingConfirms();
     setTestModalOpen(false);
-    if (savingRef.current || selectingGroupRef.current) return;
+    if (!postingGroupPickRef.current && selectingGroupRef.current) {
+      selectingGroupRef.current = false;
+      setSelectingGroup(false);
+    }
+    if (savingRef.current || postingGroupPickRef.current) return;
     setPresetManagerOpen(false);
     if (channelDrawerOpen) {
-      closeChannelDrawer(true);
+      closeChannelDrawer(true, { force: true });
     }
   }, [active, saving, selectingGroup, channelDrawerOpen]);
 
@@ -935,9 +955,10 @@ function SettingsEditor({
     }
     savingRef.current = true;
     setSaving(true);
+    const prevBaseline = lastSavedDataRef.current;
     try {
       const rawPayload = form.getFieldsValue(true);
-      const payload = buildTemplatesPatch(rawPayload, lastSavedDataRef.current);
+      const payload = buildTemplatesPatch(rawPayload, prevBaseline);
       const saved = await api(savePath, { method: 'POST', body: payload });
       if (isCompleteSettingsPayload(saved?.data, payloadSchema)) {
         applyLoadedConfig(saved.data);
@@ -952,6 +973,9 @@ function SettingsEditor({
       return true;
     } catch (err) {
       message.error(err?.message || '保存失败');
+      if (isAmbiguousWriteError(err)) {
+        await startPartialWriteRecovery({ prevBaseline, kind: 'template_save' });
+      }
       return false;
     } finally {
       savingRef.current = false;
@@ -966,8 +990,10 @@ function SettingsEditor({
     const patch = {};
     const keys = new Set([...Object.keys(nextChannel), ...Object.keys(backup)]);
     for (const key of keys) {
-      if (!valuesEqual(nextChannel[key], backup[key])) {
-        patch[key] = Object.prototype.hasOwnProperty.call(nextChannel, key) ? nextChannel[key] : null;
+      const nextVal = key === 'openConversationId' ? normalizeConversationIdForCompare(nextChannel[key]) : nextChannel[key];
+      const prevVal = key === 'openConversationId' ? normalizeConversationIdForCompare(backup[key]) : backup[key];
+      if (!valuesEqual(nextVal, prevVal)) {
+        patch[key] = Object.prototype.hasOwnProperty.call(nextChannel, key) ? nextVal : null;
       }
     }
     return patch;
@@ -1243,6 +1269,7 @@ function SettingsEditor({
       const conversationMeta = getRawConversation(selected);
       const prevBaseline = lastSavedDataRef.current;
       let data;
+      postingGroupPickRef.current = true;
       try {
         data = await api('/admin/settings/group-card/preset', {
           method: 'POST',
@@ -1261,6 +1288,8 @@ function SettingsEditor({
           return;
         }
         throw err;
+      } finally {
+        postingGroupPickRef.current = false;
       }
       if (!isCompleteSettingsPayload(data?.data, payloadSchema)) {
         const recovered = await startPartialWriteRecovery({ prevBaseline, kind: 'group_pick' });
@@ -1274,10 +1303,14 @@ function SettingsEditor({
       applyReconciledGroupPick(savedPresetData);
       message.success('已保存群预设并立即启用为当前目标群（未保存的接收人等配置需点击“保存配置”生效）');
     } catch (err) {
-      if (String(err?.message || '') !== 'cancel') message.error(err?.message || '选择群聊失败');
+      if (pickGen === pickGenRef.current && String(err?.message || '') !== 'cancel') {
+        message.error(err?.message || '选择群聊失败');
+      }
     } finally {
-      selectingGroupRef.current = false;
-      setSelectingGroup(false);
+      if (pickGen === pickGenRef.current) {
+        selectingGroupRef.current = false;
+        setSelectingGroup(false);
+      }
     }
   };
 

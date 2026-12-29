@@ -1575,7 +1575,9 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     )[0];
     assert.equal(recipientsSyncedAfterDrop.value, 'u_local_restricted', 'UI must reflect committed recipients after transport drop recovery');
 
-    //    c) 钉钉选群回调延迟返回且期间管理员切走再切回 Tab：过期选群结果必须作废，不得弹出延迟确认框
+    //    c) 钉钉选群回调延迟返回且期间管理员切走再切回 Tab：
+    //       1) 切走 Tab 时抽屉必须立即自动关闭（不等延迟选群回调返回）
+    //       2) 过期选群结果作废，切回 Tab 后也不得弹出延迟确认框
     const delayedChat = createDeferred();
     dingtalkChatQueue.push(delayedChat.promise);
     const confirmsBeforeDelayedPick = globalThis.__MSG_TEST__.confirms.length;
@@ -1584,10 +1586,14 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await React.act(async () => {
       delayedPickPromise = clicks.get(pickGroupDelayedBtn.getAttribute('data-click-id'))();
     });
-    // 选群尚未返回时切走 Tab 再切回
+    // 选群尚未返回时切走 Tab：抽屉应立即关闭，不等待 delayedChat 结束
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: '' }));
     });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+      'drawer must close immediately on tab switch while DingTalk picker is pending',
+    );
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: 'group' }));
     });
@@ -1600,8 +1606,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       confirmsBeforeDelayedPick,
       'delayed DingTalk picker result must not open activation confirmation after leaving tab',
     );
-    const closeDrawer9Btn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
-    if (drawer9.getAttribute('data-open') === 'true' && closeDrawer9Btn) await clickNode(closeDrawer9Btn);
+    assert.equal(
+      findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length,
+      0,
+      'drawer must stay closed after returning to group tab',
+    );
 
     //    d) 恢复默认（reset）在服务端提交后连接中断：必须失效基线并恢复同步到默认配置（若恢复 GET 失败则保持锁定）
     dropAfterNextGroupPost = true;
@@ -1623,7 +1632,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(recipientsAfterResetDrop.value, '', 'UI must reflect reset default channel after ambiguous reset recovery');
 
     // 8) 服务端目标群为空但存在命名预设时：必须展示「未配置」，不得自动伪造选中首个预设；
-    //    显式选中命名预设后保存应产生真实的 openConversationId 补丁并写入服务端
+    //    a) 仅保存 titleKey 且期间另一位管理员并发设置了目标群：不得发出 openConversationId: null 清空并发目标群
+    //    b) 显式选中命名预设后保存应产生真实的 openConversationId 补丁并写入服务端
     await saveGroupCardSettings(groupDb, {
       enabled: true,
       channelPresets: [{ name: 'BOB大群', openConversationId: 'cid_main' }],
@@ -1644,16 +1654,76 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     const presetSelectUnset = findNodes(drawerUnset, (n) => n.getAttribute('data-testid') === 'select')[0];
     assert.equal(presetSelectUnset.getAttribute('data-value'), '', 'unset target must not preselect fallback preset in drawer');
+    // 只改 titleKey 不改未配置的目标群，模拟另一位管理员并发配置了 cid_main
+    const titleKeyUnset = findNodes(
+      findNodes(drawerUnset, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
     await React.act(async () => {
-      clicks.get(presetSelectUnset.getAttribute('data-change-id'))('cid_main');
+      clicks.get(titleKeyUnset.getAttribute('data-change-id'))({ target: { value: 'unset_title_only' } });
     });
-    const saveUnsetBtn = findNodes(drawerUnset, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
-    await clickNode(saveUnsetBtn);
-    await waitFor(() => savedPayloads.length === 13, 'explicitly selected preset saved from unset baseline');
-    assert.equal(savedPayloads[12].body.mode, 'channel');
-    assert.equal(savedPayloads[12].body.selectedPresetId, 'cid_main');
-    assert.deepEqual(savedPayloads[12].body.channel, { openConversationId: 'cid_main' });
-    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_main');
+    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { openConversationId: 'cid_main' } });
+    const saveUnsetTitleOnlyBtn = findNodes(drawerUnset, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveUnsetTitleOnlyBtn);
+    await waitFor(() => savedPayloads.length === 13, 'titleKey-only save from unset baseline posted');
+    assert.deepEqual(savedPayloads[12].body.channel, { titleKey: 'unset_title_only' }, 'untouched empty target must not emit openConversationId: null');
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_main', 'concurrently configured target must not be cleared');
+
+    // 再测普通刷新失败后在抽屉内点「重新加载」：应更新抽屉备份为最新服务端目标，取消抽屉不得恢复旧目标
+    failNextGroupGet = true;
+    const refreshFailBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0];
+    await clickNode(refreshFailBtn);
+    await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('post-save reload failed'))[0],
+      'ordinary refresh failure alert shown',
+    );
+    await upsertGroupCardPreset(groupDb, { name: '并发新目标群', openConversationId: 'cid_reloaded_target' });
+    const drawerOpenReloadBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenReloadBtn);
+    const drawerReload = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened after ordinary refresh failure',
+    );
+    const titleKeyReloadDraft = findNodes(
+      findNodes(drawerReload, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(titleKeyReloadDraft.getAttribute('data-change-id'))({ target: { value: 'draft_before_ordinary_retry' } });
+    });
+    const ordinaryDrawerRetryBtn = findNodes(drawerReload, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    await clickNode(ordinaryDrawerRetryBtn);
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：并发新目标群'),
+      'ordinary in-drawer retry synced new server target',
+    );
+    // 抽屉未关闭前保留本地 titleKey 草稿；关闭抽屉后应回滚到最新服务端目标 cid_reloaded_target（而非旧 cid_main）
+    assert.equal(titleKeyReloadDraft.value, 'draft_before_ordinary_retry', 'ordinary in-drawer retry must keep local drawer draft until cancel');
+    const closeDrawerReloadBtn = findNodes(drawerReload, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closeDrawerReloadBtn);
+    assert.ok(getGroupPanel().textContent.includes('目标群：并发新目标群'), 'cancelling drawer after ordinary retry must restore latest server target');
+
+    // 9) 主模板保存（save）在服务端提交后响应丢失：恢复同步最新基线后再改回原值并保存必须正确发出补丁
+    const globalSwitch = findNodes(getGroupPanel(), (n) => n.getAttribute('role') === 'switch')[0];
+    assert.equal(globalSwitch.getAttribute('data-checked'), 'true');
+    await clickNode(globalSwitch); // true -> false
+    dropAfterNextGroupPost = true;
+    const saveTemplateDropBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
+    await clickNode(saveTemplateDropBtn);
+    await waitFor(
+      () => savedPayloads.length === 14 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'ambiguous template save recovered via authoritative GET',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).enabled, false);
+    // 切回 true 并再次保存：因恢复已更新基线为 false，本次必须提交 enabled: true
+    const globalSwitchAfterRecovery = findNodes(getGroupPanel(), (n) => n.getAttribute('role') === 'switch')[0];
+    assert.equal(globalSwitchAfterRecovery.getAttribute('data-checked'), 'false');
+    await clickNode(globalSwitchAfterRecovery); // false -> true
+    const saveTemplateRevertBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
+    await clickNode(saveTemplateRevertBtn);
+    await waitFor(() => savedPayloads.length === 15, 'reverted enabled saved after ambiguous recovery');
+    assert.equal(savedPayloads[14].body.enabled, true, 'reverting field after ambiguous template save recovery must emit delta patch');
+    assert.equal((await getGroupCardSettings(groupDb)).enabled, true);
   } finally {
     try {
       await React.act(async () => {
