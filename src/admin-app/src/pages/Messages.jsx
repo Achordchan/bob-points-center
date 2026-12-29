@@ -771,6 +771,18 @@ function isPresetUpsertConfirmed(expectedConvId, expectedName, authoritativeData
   ));
 }
 
+function isClearedTargetConfirmed(submittedChannelPatch, authoritativeData) {
+  if (!submittedChannelPatch || !Object.prototype.hasOwnProperty.call(submittedChannelPatch, 'openConversationId')) {
+    return false;
+  }
+  if (normalizeConversationIdForCompare(submittedChannelPatch.openConversationId) !== null) {
+    return false;
+  }
+  const inherited = authoritativeData?.channelInherited?.openConversationId === true;
+  const actualNorm = normalizeConversationIdForCompare(authoritativeData?.channel?.openConversationId);
+  return inherited || actualNorm === null;
+}
+
 function isChannelPatchConfirmed(channelPatch, authoritativeData) {
   const authoritativeChannel = authoritativeData?.channel;
   if (!authoritativeChannel || typeof authoritativeChannel !== 'object') return false;
@@ -948,7 +960,7 @@ function SettingsEditor({
     }
   };
 
-  const applyReconciledPresetDelete = (savedData, deletedPresetId) => {
+  const applyReconciledPresetDelete = (savedData, deletedPresetId, { confirmedClear = false } = {}) => {
     if (!channelBackupRef.current) {
       applyAuthoritativeChannelReplace(savedData);
       return;
@@ -972,7 +984,7 @@ function SettingsEditor({
     const namedPresetStillExists = isNamedPresetDraft
       && presets.some((item) => item.openConversationId === activePresetSelection);
     const namedPresetDisappeared = isNamedPresetDraft && !deletedDraftTarget && !namedPresetStillExists;
-    const keepLocalConversationId = !deletedDraftTarget && (!isNamedPresetDraft || namedPresetStillExists);
+    const keepLocalConversationId = !confirmedClear && !deletedDraftTarget && (!isNamedPresetDraft || namedPresetStillExists);
     const nextChannel = reconcileChannelWithSaved(savedChannel, currentChannel, channelBackupRef.current?.channel || null, {
       keepLocalConversationId,
     });
@@ -984,9 +996,9 @@ function SettingsEditor({
           normalizeConversationIdForCompare(currentChannel.openConversationId),
           normalizeConversationIdForCompare(channelBackupRef.current?.channel?.openConversationId),
         ));
-    if (deletedDraftTarget || namedPresetDisappeared) {
+    if (confirmedClear || deletedDraftTarget || namedPresetDisappeared) {
       updateSelectedChannelPreset(savedMatchedPreset);
-      if (namedPresetDisappeared) {
+      if (!confirmedClear && namedPresetDisappeared) {
         message.warning('当前选中的群预设已被其他管理员删除，已恢复为服务端当前目标群');
       }
     } else if (activePresetSelection === CLEAR_CHANNEL_PRESET) {
@@ -1082,7 +1094,8 @@ function SettingsEditor({
             ) {
               applyConfirmedChannelSave(nextData);
             } else {
-              applyReconciledPresetDelete(nextData, '');
+              const confirmedClear = isClearedTargetConfirmed(pendingRecovery.submittedChannelPatch, nextData);
+              applyReconciledPresetDelete(nextData, '', { confirmedClear });
             }
           } else if (pendingRecovery.kind === 'group_pick') {
             const confirmedPick = pendingRecovery.pickedConversationId

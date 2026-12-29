@@ -3331,6 +3331,74 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         'manual retry recovery must confirm committed clear and discard __clear__',
       );
       await clickNode(findNodes(drawerR25b, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+
+      // a3) 同一次保存同时清除目标群并修改 titleKey，响应丢失且另一位管理员在恢复 GET 前改了 titleKey：
+      //     必须独立确认目标群清除已生效（丢弃 __clear__、展示环境默认群）同时保留本地 titleKey 草稿，
+      //     随后重提仅发送 titleKey，不得再带出 openConversationId: null 误删新建立的显式覆盖
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [
+          { name: '环境默认群', openConversationId: 'cid_env_default' },
+          { name: '群A', openConversationId: 'cid_a' },
+        ],
+        channel: { openConversationId: 'cid_custom_partial', broadcastAll: false, recipients: [], titleKey: 'init_key' },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded override for partial-clear recovery test');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR26 = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for partial-clear recovery test',
+      );
+      await React.act(async () => {
+        clicks.get(findNodes(drawerR26, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('__clear__');
+      });
+      const titleKeyR26 = findNodes(
+        findNodes(drawerR26, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      await React.act(async () => {
+        clicks.get(titleKeyR26.getAttribute('data-change-id'))({ target: { value: 'local_title_key_r26' } });
+      });
+      dropAfterNextGroupPost = true;
+      const deferredR26Get = createDeferred();
+      deferredNextGroupGet = deferredR26Get;
+      let r26SavePromise;
+      await React.act(async () => {
+        r26SavePromise = clicks.get(findNodes(drawerR26, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0].getAttribute('data-click-id'))();
+      });
+      // 服务端已提交 clear + local_title_key_r26，但在恢复 GET 前另一位管理员将 titleKey 改为 concurrent_title_key_r26
+      await waitFor(
+        () => true,
+        'yield before concurrent titleKey update',
+      );
+      await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { titleKey: 'concurrent_title_key_r26' } });
+      await React.act(async () => {
+        deferredR26Get.resolve();
+        await r26SavePromise;
+      });
+      await waitFor(
+        () => getGroupPanel().textContent.includes('目标群：环境默认群')
+          && findNodes(drawerR26, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-value') === 'cid_env_default',
+        'partial recovery must confirm destination clear independently of concurrent titleKey edit',
+      );
+      const titleKeyRetainedR26 = findNodes(
+        findNodes(drawerR26, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      assert.equal(titleKeyRetainedR26.value, 'local_title_key_r26', 'unconfirmed local metadata draft must remain preserved');
+      // 此时另一位管理员重新写入显式覆盖 cid_env_default，本地重提 titleKey 不得发送 openConversationId: null 清除该显式覆盖
+      await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { openConversationId: 'cid_env_default' } });
+      const payloadsBeforeR26Resubmit = savedPayloads.length;
+      await clickNode(findNodes(drawerR26, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(() => savedPayloads.length === payloadsBeforeR26Resubmit + 1, 'metadata resubmit after partial clear recovery posted');
+      assert.deepEqual(
+        savedPayloads[payloadsBeforeR26Resubmit].body.channel,
+        { titleKey: 'local_title_key_r26' },
+        'resubmitting metadata after confirmed clear must not include openConversationId',
+      );
+      assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_env_default', 'new explicit override must remain intact');
     } finally {
       testCfg.dingtalk.groupOpenConversationId = '';
       groupFallbackOpenConversationId = '';
