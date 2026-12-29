@@ -642,6 +642,10 @@ function isCompleteSettingsPayload(data, { templates = [], withChannel = false, 
     if (data.channel.operatorUserid !== null && typeof data.channel.operatorUserid !== 'string') return false;
     if (!Object.prototype.hasOwnProperty.call(data.channel, 'recipients')) return false;
     if (!isValidRecipientsValue(data.channel.recipients)) return false;
+    if (serverSupportsMode(data, 'channel')) {
+      if (!data.channelInherited || typeof data.channelInherited !== 'object' || Array.isArray(data.channelInherited)) return false;
+      if (typeof data.channelInherited.openConversationId !== 'boolean') return false;
+    }
   }
   return true;
 }
@@ -737,8 +741,8 @@ function buildAudienceConfirmDetail(expectedAudience, currentChannelDraft) {
     ),
   );
   const unsavedDraftNote = hasUnsavedAudienceDraft
-    ? `抽屉内未保存草稿（${formatAudienceSummary(localAudienceDraft)}）尚未生效，本次操作完成后抽屉将同步为服务端最新配置。`
-    : '抽屉内未保存的配置尚不会生效，本次操作完成后抽屉将同步为服务端最新配置。';
+    ? `抽屉内未保存草稿（${formatAudienceSummary(localAudienceDraft)}）尚未生效，本次操作完成后抽屉内未保存的修改将被丢弃并同步为服务端最新配置。`
+    : '抽屉内任何未保存的修改（含接收人或高级配置草稿）将被丢弃，操作完成后抽屉将同步为服务端最新配置。';
   return { persistedAudienceNote, unsavedDraftNote, hasUnsavedAudienceDraft };
 }
 
@@ -1287,7 +1291,7 @@ function SettingsEditor({
       ? (nextPreset
         ? `“${preset.name}”是当前生效的目标群。删除后会立即生效（即使不保存抽屉配置），并将服务端实际推送目标切换为“${nextPreset.name}”（以服务端最新配置为准）；新目标群将沿用${persistedAudienceNote}${unsavedDraftNote}不会删除钉钉群本身。`
         : `“${preset.name}”是当前生效的目标群且删除后无剩余预设。删除后会立即生效（即使不保存抽屉配置），可能导致群推送变为未配置状态（若服务端配置了环境变量默认群则会拦截删除）；${persistedAudienceNote}${unsavedDraftNote}不会删除钉钉群本身。`)
-      : `删除“${preset.name}”后会立即从服务端预设列表移除（不会删除钉钉群本身）。如果该预设在服务端最新配置中恰好为当前生效目标群，删除将要求重新核对最新推送范围（当前已知：${persistedAudienceNote}）后执行。`;
+      : `删除“${preset.name}”后会立即从服务端预设列表移除（不会删除钉钉群本身）。如果该预设在服务端最新配置中恰好为当前生效目标群，删除将要求重新核对最新推送范围（当前已知：${persistedAudienceNote}）后执行。${unsavedDraftNote}`;
     const ok = await new Promise((resolve) => {
       let settled = false;
       const entry = { destroy: null, cancel: null };

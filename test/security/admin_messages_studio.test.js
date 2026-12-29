@@ -3607,6 +3607,74 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       newMsgsSynthetic.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设')),
       'must warn when preset persistence cannot be confirmed against authoritative channelPresets',
     );
+    await clickNode(findNodes(drawerR25c, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+
+    // 20) 本轮 2 项补充回归：
+    //     a) 声明 supportedModes 含 channel 但缺失 channelInherited.openConversationId 的响应必须视为不完整并锁编辑，
+    //        旧服务端（无 supportedModes）仍允许只读加载
+    testCfg.dingtalk.groupOpenConversationId = 'cid_env_default';
+    groupFallbackOpenConversationId = 'cid_env_default';
+    try {
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [
+          { name: '环境默认群', openConversationId: 'cid_env_default' },
+          { name: '备用群B', openConversationId: 'cid_b' },
+        ],
+        channel: { openConversationId: null, broadcastAll: false, recipients: [] },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      const missingInheritedSnap = { ...toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
+      delete missingInheritedSnap.channelInherited;
+      customNextGroupGetData = missingInheritedSnap;
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('配置响应不完整'))[0],
+        'group settings advertising channel mode without channelInherited.openConversationId must be rejected as incomplete',
+      );
+      // 恢复正常加载后，验证删除非当前生效预设（备用群B）时若抽屉存在未保存草稿，确认框必须明示未保存修改将被丢弃
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0]);
+      await waitFor(() => getGroupPanel().textContent.includes('目标群：环境默认群'), 'recovered after missing channelInherited');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR29 = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for inactive preset discard warning check',
+      );
+      const titleKeyR29 = findNodes(
+        findNodes(drawerR29, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      await React.act(async () => {
+        clicks.get(titleKeyR29.getAttribute('data-change-id'))({ target: { value: 'unsaved_advanced_mapping' } });
+      });
+      await clickNode(findNodes(drawerR29, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0]);
+      const presetModalR29 = await waitFor(
+        () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+        'preset modal opened for inactive preset discard warning check',
+      );
+      const confirmsBeforeInactiveDel = globalThis.__MSG_TEST__.confirms.length;
+      let inactiveDelPromise;
+      await React.act(async () => {
+        inactiveDelPromise = clicks.get(findNodes(presetModalR29, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[1].getAttribute('data-click-id'))();
+      });
+      const confirmInactiveDel = globalThis.__MSG_TEST__.confirms[confirmsBeforeInactiveDel];
+      assert.ok(
+        String(confirmInactiveDel.content).includes('将被丢弃') && String(confirmInactiveDel.content).includes('同步为服务端最新配置'),
+        'inactive preset delete confirmation must warn that unsaved drawer edits will be discarded on sync',
+      );
+      await React.act(async () => {
+        confirmInactiveDel.onOk();
+        await inactiveDelPromise;
+      });
+      const titleKeyAfterInactiveDel = findNodes(
+        findNodes(drawerR29, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      assert.equal(titleKeyAfterInactiveDel.value, '', 'confirmed inactive preset delete syncs drawer to authoritative server config');
+    } finally {
+      testCfg.dingtalk.groupOpenConversationId = '';
+      groupFallbackOpenConversationId = '';
+    }
   } finally {
     try {
       await React.act(async () => {
