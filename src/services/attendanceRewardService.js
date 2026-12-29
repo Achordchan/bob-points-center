@@ -580,7 +580,7 @@ async function handleAttendanceRecord(
 
     // 此前已处于 deferred_stream_source_check 且本次仍缺少权威 source_type：
     // 若部门命中且已由新元数据明确判定为终态拒绝（如 NotSigned / OffDuty），直接放行到下方落盘终态跳过；
-    // 否则仅持久化新收到的元数据（如 timeResult / 显式 checkType），继续保持 deferred_stream_source_check，绝不无来源发币。
+    // 否则持久化新收到的元数据（如 timeResult / 显式 checkType）并补写审计日志，继续保持 deferred_stream_source_check，绝不无来源发币。
     if (
       existingStatus === 'skipped'
       && existingSkipReason === 'deferred_stream_source_check'
@@ -593,6 +593,24 @@ async function handleAttendanceRecord(
           skip_reason: 'deferred_stream_source_check',
           event_source: eventSource,
           ...enrichedMetaFields,
+        });
+        await writeAttendanceAudit(tx, {
+          eventType: 'attendance_skip',
+          userid,
+          actorName: effectiveNormalized.user_name_snapshot,
+          message: humanizeSkipMessage('deferred_stream_source_check', effectiveNormalized, settings),
+          payload: {
+            reason: 'deferred_stream_source_check',
+            userid,
+            name: effectiveNormalized.user_name_snapshot,
+            workDate: effectiveNormalized.work_date,
+            checkTimeMs: effectiveNormalized.check_time_ms,
+            checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
+            sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
+            eventSource,
+          },
         });
       }
       return { ok: true, skipped: true, deferred: true, reason: 'deferred_stream_source_check' };
@@ -793,6 +811,9 @@ async function handleAttendanceRecord(
           offsetStatus: activeOffset.status,
           checkTimeMs: effectiveNormalized.check_time_ms,
           checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
+          sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -821,9 +842,11 @@ async function handleAttendanceRecord(
             workDate: effectiveNormalized.work_date,
             checkTimeMs: effectiveNormalized.check_time_ms,
             checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
             todayCount,
             maxPerDay: settings.maxPerDay,
             sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
             eventSource,
           },
         });
@@ -851,7 +874,9 @@ async function handleAttendanceRecord(
           workDate: effectiveNormalized.work_date,
           checkTimeMs: effectiveNormalized.check_time_ms,
           checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
           sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -889,7 +914,9 @@ async function handleAttendanceRecord(
           reason: rewardReason,
           checkTimeMs: effectiveNormalized.check_time_ms,
           checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
           sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -1144,7 +1171,16 @@ function mergeSeedCandidate(map, key, incoming, misdatedWorkDate = '') {
   }
 }
 
+const SEED_RANK_SQL = (alias) => `CASE
+  WHEN ${alias}.status = 'rewarded' THEN 3
+  WHEN ${alias}.status = 'skipped' AND COALESCE(${alias}.skip_reason, '') NOT IN ('', 'department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check') THEN 2
+  WHEN ${alias}.status = 'skipped' AND ${alias}.skip_reason = 'deferred_stream_source_check' THEN 1
+  ELSE 0
+END`;
+
 async function upsertSeedCandidate(db, candidate) {
+  const existingRank = SEED_RANK_SQL('attendance_reward_records');
+  const excludedRank = SEED_RANK_SQL('EXCLUDED');
   await db.run(
     `INSERT INTO attendance_reward_records(
       userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
@@ -1155,28 +1191,26 @@ async function upsertSeedCandidate(db, candidate) {
        SET check_type = COALESCE(NULLIF(EXCLUDED.check_type, ''), attendance_reward_records.check_type),
            source_type = COALESCE(NULLIF(EXCLUDED.source_type, ''), attendance_reward_records.source_type),
            time_result = COALESCE(NULLIF(EXCLUDED.time_result, ''), attendance_reward_records.time_result),
-           event_source = EXCLUDED.event_source,
-           status = EXCLUDED.status,
-           skip_reason = EXCLUDED.skip_reason,
-           reward_amount = EXCLUDED.reward_amount,
-           reward_reason = EXCLUDED.reward_reason,
+           event_source = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.event_source ELSE attendance_reward_records.event_source END,
+           status = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.status ELSE attendance_reward_records.status END,
+           skip_reason = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.skip_reason ELSE attendance_reward_records.skip_reason END,
+           reward_amount = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.reward_amount ELSE attendance_reward_records.reward_amount END,
+           reward_reason = CASE WHEN (${excludedRank}) > (${existingRank}) THEN EXCLUDED.reward_reason ELSE attendance_reward_records.reward_reason END,
            updated_at = unixepoch()
      WHERE attendance_reward_records.notify_status = 'historical'
-       AND attendance_reward_records.status = 'skipped'
-       AND attendance_reward_records.skip_reason IN (
-         'department_not_allowed',
-         'deferred_late_offset_pending',
-         'deferred_stream_source_check'
-       )
        AND (
-         EXCLUDED.status = 'rewarded'
+         (${excludedRank}) > (${existingRank})
          OR (
-           EXCLUDED.status = 'skipped'
-           AND COALESCE(EXCLUDED.skip_reason, '') NOT IN (
-             '',
+           attendance_reward_records.status = 'skipped'
+           AND attendance_reward_records.skip_reason IN (
              'department_not_allowed',
              'deferred_late_offset_pending',
              'deferred_stream_source_check'
+           )
+           AND (
+             (COALESCE(attendance_reward_records.source_type, '') = '' AND COALESCE(EXCLUDED.source_type, '') <> '')
+             OR (COALESCE(attendance_reward_records.time_result, '') = '' AND COALESCE(EXCLUDED.time_result, '') <> '')
+             OR (COALESCE(attendance_reward_records.check_type, '') = '' AND COALESCE(EXCLUDED.check_type, '') <> '')
            )
          )
        )`,
@@ -1200,17 +1234,63 @@ async function upsertSeedCandidate(db, candidate) {
   );
 }
 
-async function deleteMisdatedHistoricalRow(db, { userid, misdatedWorkDate, checkTimeMs, effectiveWorkDate }) {
+async function confirmCorrectWorkDateRecord(db, candidate) {
+  if (typeof db?.get !== 'function') return false;
+  const row = await db.get(
+    `SELECT id, status FROM attendance_reward_records
+      WHERE userid = ? AND work_date = ? AND check_time_ms = ?
+      LIMIT 1`,
+    [candidate.userid, candidate.work_date, candidate.check_time_ms],
+  );
+  if (!row) return false;
+  if (candidate.status === 'rewarded') {
+    return String(row.status || '') === 'rewarded';
+  }
+  return true;
+}
+
+async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) {
+  const effectiveWorkDate = candidate?.work_date || '';
   if (!misdatedWorkDate || !effectiveWorkDate || misdatedWorkDate === effectiveWorkDate) return;
-  await db.run(
+  // 必须先确认真实工作日的记录已正确落盘（奖励记录须确认为 rewarded），再删除错日 historical 副本。
+  const confirmed = await confirmCorrectWorkDateRecord(db, candidate);
+  if (!confirmed) return;
+
+  const misdatedRow = await db.get(
+    `SELECT id, status FROM attendance_reward_records
+      WHERE userid = ?
+        AND work_date = ?
+        AND check_time_ms = ?
+        AND notify_status = 'historical'
+        AND work_date <> ?
+      LIMIT 1`,
+    [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
+  );
+  if (!misdatedRow) return;
+
+  const delRes = await db.run(
     `DELETE FROM attendance_reward_records
       WHERE userid = ?
         AND work_date = ?
         AND check_time_ms = ?
         AND notify_status = 'historical'
         AND work_date <> ?`,
-    [userid, misdatedWorkDate, checkTimeMs, effectiveWorkDate],
+    [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
   );
+  // 若清理的是错日 historical 奖励，将同员工当日因占额被拒的 max_per_day 记录重置为 pending 以便按真实额度重判。
+  if (String(misdatedRow.status || '') === 'rewarded' && Number(delRes?.changes || 0) > 0) {
+    await db.run(
+      `UPDATE attendance_reward_records
+          SET status = 'pending',
+              skip_reason = NULL,
+              updated_at = unixepoch()
+        WHERE userid = ?
+          AND work_date = ?
+          AND status = 'skipped'
+          AND skip_reason = 'max_per_day'`,
+      [candidate.userid, misdatedWorkDate],
+    );
+  }
 }
 
 export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize = AUDIT_SEED_PAGE_SIZE } = {}) {
@@ -1298,12 +1378,7 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
     await upsertSeedCandidate(db, candidate);
     for (const misdatedWorkDate of candidate.misdatedWorkDates) {
       // eslint-disable-next-line no-await-in-loop
-      await deleteMisdatedHistoricalRow(db, {
-        userid: candidate.userid,
-        misdatedWorkDate,
-        checkTimeMs: candidate.check_time_ms,
-        effectiveWorkDate: candidate.work_date,
-      });
+      await deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate });
     }
   }
 
@@ -1312,12 +1387,7 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
     await upsertSeedCandidate(db, candidate);
     for (const misdatedWorkDate of candidate.misdatedWorkDates) {
       // eslint-disable-next-line no-await-in-loop
-      await deleteMisdatedHistoricalRow(db, {
-        userid: candidate.userid,
-        misdatedWorkDate,
-        checkTimeMs: candidate.check_time_ms,
-        effectiveWorkDate: candidate.work_date,
-      });
+      await deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate });
     }
   }
 }
