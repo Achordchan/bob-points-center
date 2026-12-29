@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { WebSocketServer } from 'ws';
 
 import {
@@ -132,6 +134,7 @@ function createAttendanceMemoryDb(settings = {}) {
           if (r.userid === userid && r.work_date === workDate && r.status === 'skipped' && r.skip_reason === 'max_per_day') {
             r.status = 'pending';
             r.skip_reason = null;
+            r.notify_status = null;
             changes += 1;
           }
         }
@@ -2111,5 +2114,527 @@ test('钉钉 Stream 建连总超时覆盖 Token 获取阶段：Token 卡死后�
     stream?.stop();
     globalThis.fetch = origFetch;
     await new Promise((resolve) => wss.close(resolve));
+  }
+});
+
+// 真实 SQLite 数据库测试适配器（优先使用 Node 内置 node:sqlite，Node 20 CI 环境自动回退到 python3 sqlite3），
+// 直接执行生产代码里的实际 SQL（ON CONFLICT DO UPDATE / CASE / WHERE / DELETE / UPDATE / 事务回滚），不用 JS 重写谓词。
+const REAL_SQL_SCHEMA = `
+CREATE TABLE users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  userid TEXT NOT NULL UNIQUE,
+  name TEXT,
+  source TEXT NOT NULL DEFAULT 'dingtalk',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  userid TEXT NOT NULL UNIQUE,
+  balance INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  userid TEXT NOT NULL,
+  delta INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  ref_id TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE system_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_type TEXT NOT NULL,
+  actor_type TEXT,
+  actor_id TEXT,
+  actor_name TEXT,
+  ip TEXT,
+  method TEXT,
+  path TEXT,
+  status_code INTEGER,
+  message TEXT,
+  payload TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+CREATE TABLE attendance_reward_records (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  userid TEXT NOT NULL,
+  user_name_snapshot TEXT,
+  work_date TEXT NOT NULL,
+  check_time_ms INTEGER NOT NULL,
+  check_time_text TEXT,
+  check_type TEXT,
+  source_type TEXT,
+  time_result TEXT,
+  event_source TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  skip_reason TEXT,
+  reward_amount INTEGER,
+  reward_reason TEXT,
+  notify_status TEXT,
+  error_message TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  UNIQUE(userid, work_date, check_time_ms)
+);
+CREATE TABLE attendance_late_offsets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  exchange_id TEXT NOT NULL,
+  userid TEXT NOT NULL,
+  work_date TEXT NOT NULL,
+  punch_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+`;
+
+function translatePgForSqlite(sql) {
+  return String(sql)
+    .replace(/\bFOR\s+(?:UPDATE|SHARE)\b/gi, '')
+    .trim();
+}
+
+function normalizeSqlParams(params = []) {
+  return (Array.isArray(params) ? params : []).map((v) => (v === undefined ? null : v));
+}
+
+async function createRealSqlAttendanceDb({ forcePython = false } = {}) {
+  let useNodeSqlite = false;
+  let NodeDatabaseSync = null;
+  if (!forcePython) {
+    try {
+      const mod = await import('node:sqlite');
+      if (typeof mod?.DatabaseSync === 'function') {
+        NodeDatabaseSync = mod.DatabaseSync;
+        useNodeSqlite = true;
+      }
+    } catch {
+      useNodeSqlite = false;
+    }
+  }
+
+  let runHook = null;
+
+  if (useNodeSqlite) {
+    const raw = new NodeDatabaseSync(':memory:');
+    raw.exec(REAL_SQL_SCHEMA);
+    let txDepth = 0;
+    const db = {
+      setRunHook(fn) { runHook = fn; },
+      async exec(sql) {
+        const s = String(sql || '');
+        if (s.includes('pg_advisory_xact_lock')) return;
+        raw.exec(translatePgForSqlite(s));
+      },
+      async get(sql, params = []) {
+        const s = translatePgForSqlite(sql);
+        const row = raw.prepare(s).get(...normalizeSqlParams(params));
+        return row ? { ...row } : null;
+      },
+      async all(sql, params = []) {
+        const s = translatePgForSqlite(sql);
+        return raw.prepare(s).all(...normalizeSqlParams(params)).map((r) => ({ ...r }));
+      },
+      async run(sql, params = []) {
+        const s = translatePgForSqlite(sql);
+        if (typeof runHook === 'function') await runHook(s, params);
+        const res = raw.prepare(s).run(...normalizeSqlParams(params));
+        return { changes: Number(res?.changes || 0), lastInsertRowid: res?.lastInsertRowid };
+      },
+      async transaction(fn) {
+        const depth = txDepth++;
+        const sp = `sp_${depth}`;
+        raw.exec(depth === 0 ? 'BEGIN' : `SAVEPOINT ${sp}`);
+        try {
+          const out = await fn(db);
+          raw.exec(depth === 0 ? 'COMMIT' : `RELEASE SAVEPOINT ${sp}`);
+          return out;
+        } catch (err) {
+          try {
+            if (depth === 0) raw.exec('ROLLBACK');
+            else {
+              raw.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+              raw.exec(`RELEASE SAVEPOINT ${sp}`);
+            }
+          } catch {}
+          throw err;
+        } finally {
+          txDepth -= 1;
+        }
+      },
+      async close() {
+        raw.close();
+      },
+    };
+    return db;
+  }
+
+  // Node 20 回退：使用常驻 python3 sqlite3 子进程执行完全相同的真实 SQLite 语句与事务。
+  const pyScript = `
+import json, sqlite3, sys
+conn = sqlite3.connect(":memory:", isolation_level=None)
+conn.row_factory = sqlite3.Row
+for line in sys.stdin:
+    req = json.loads(line)
+    op = req["op"]
+    sql = req.get("sql", "")
+    params = req.get("params", [])
+    try:
+        if op == "exec":
+            conn.executescript(sql)
+            resp = {"ok": True}
+        elif op == "get":
+            cur = conn.execute(sql, params)
+            row = cur.fetchone()
+            resp = {"ok": True, "data": dict(row) if row is not None else None}
+        elif op == "all":
+            cur = conn.execute(sql, params)
+            resp = {"ok": True, "data": [dict(r) for r in cur.fetchall()]}
+        elif op == "run":
+            cur = conn.execute(sql, params)
+            resp = {"ok": True, "changes": cur.rowcount}
+        else:
+            resp = {"ok": False, "error": "unknown op"}
+    except Exception as e:
+        resp = {"ok": False, "error": str(e)}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+`;
+  const proc = spawn('python3', ['-u', '-c', pyScript], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const rl = createInterface({ input: proc.stdout });
+  const pending = [];
+  rl.on('line', (line) => {
+    const next = pending.shift();
+    if (!next) return;
+    try {
+      const msg = JSON.parse(line);
+      if (msg.ok) next.resolve(msg);
+      else next.reject(new Error(msg.error || 'sqlite error'));
+    } catch (err) {
+      next.reject(err);
+    }
+  });
+  const callPy = (payload) => new Promise((resolve, reject) => {
+    pending.push({ resolve, reject });
+    proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  });
+
+  await callPy({ op: 'exec', sql: REAL_SQL_SCHEMA });
+
+  let pyTxDepth = 0;
+  const db = {
+    setRunHook(fn) { runHook = fn; },
+    async exec(sql) {
+      const s = String(sql || '');
+      if (s.includes('pg_advisory_xact_lock')) return;
+      await callPy({ op: 'exec', sql: translatePgForSqlite(s) });
+    },
+    async get(sql, params = []) {
+      const res = await callPy({ op: 'get', sql: translatePgForSqlite(sql), params: normalizeSqlParams(params) });
+      return res.data ?? null;
+    },
+    async all(sql, params = []) {
+      const res = await callPy({ op: 'all', sql: translatePgForSqlite(sql), params: normalizeSqlParams(params) });
+      return res.data || [];
+    },
+    async run(sql, params = []) {
+      const s = translatePgForSqlite(sql);
+      if (typeof runHook === 'function') await runHook(s, params);
+      const res = await callPy({ op: 'run', sql: s, params: normalizeSqlParams(params) });
+      return { changes: Number(res.changes || 0) };
+    },
+    async transaction(fn) {
+      const depth = pyTxDepth++;
+      const sp = `sp_${depth}`;
+      await callPy({ op: 'run', sql: depth === 0 ? 'BEGIN' : `SAVEPOINT ${sp}` });
+      try {
+        const out = await fn(db);
+        await callPy({ op: 'run', sql: depth === 0 ? 'COMMIT' : `RELEASE SAVEPOINT ${sp}` });
+        return out;
+      } catch (err) {
+        try {
+          if (depth === 0) await callPy({ op: 'run', sql: 'ROLLBACK' });
+          else {
+            await callPy({ op: 'run', sql: `ROLLBACK TO SAVEPOINT ${sp}` });
+            await callPy({ op: 'run', sql: `RELEASE SAVEPOINT ${sp}` });
+          }
+        } catch {}
+        throw err;
+      } finally {
+        pyTxDepth -= 1;
+      }
+    },
+    async close() {
+      rl.close();
+      proc.stdin.end();
+      proc.kill();
+    },
+  };
+  return db;
+}
+
+test('真实 SQL 数据库回归：验证 historical 冲突元数据修正、test_passed 恢复、原子回滚与跨日 max_per_day 重开', async () => {
+  const db = await createRealSqlAttendanceDb();
+  const origFetch = globalThis.fetch;
+  try {
+    const baseSettings = {
+      enabled: true,
+      testMode: false,
+      onlyCheckin: true,
+      workStartTime: '08:30',
+      lateGraceMinutes: 0,
+      maxPerDay: 1,
+      rewardMin: 5,
+      rewardMax: 5,
+      reason: '打卡奖励',
+      departmentMode: 'all',
+    };
+    await db.run(
+      'INSERT INTO system_settings(key, value) VALUES(?, ?)',
+      ['attendance_reward_settings', JSON.stringify(baseSettings)],
+    );
+    for (const [uid, name] of [['u1', '员工一'], ['u2', '员工二'], ['u3', '员工三'], ['u4', '员工四'], ['u5', '员工五']]) {
+      await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', [uid, name, 'dingtalk']);
+      await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', [uid]);
+    }
+
+    // ------------------------------------------------------------------
+    // 场景 1：已填满 USER/Normal/on_duty 的 historical department_not_allowed 行，
+    // 被后续带 APPROVE 的部门拒绝审计修正；在线活记录不被覆盖；强暂缓不被低级审计降级。
+    // ------------------------------------------------------------------
+    const ts1 = cstMs('2026-12-26T08:30:00');
+    const tsLive = cstMs('2026-12-26T08:22:00');
+    const tsStrong = cstMs('2026-12-26T08:28:00');
+
+    // u1: 已有 historical department_not_allowed，且三个元数据列全部非空（旧值 USER/Normal/on_duty）
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
+        check_type, source_type, time_result, event_source, status, skip_reason, notify_status
+      ) VALUES(?, '员工一', '2026-12-26', ?, '2026-12-26 08:30', 'on_duty', 'USER', 'Normal', 'audit_seed', 'skipped', 'department_not_allowed', 'historical')`,
+      ['u1', ts1],
+    );
+    // u2: 已有在线活记录（notify_status='sent'），绝不可被 historical 审计覆盖
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
+        check_type, source_type, time_result, event_source, status, skip_reason, notify_status
+      ) VALUES(?, '员工二', '2026-12-26', ?, '2026-12-26 08:22', 'on_duty', 'USER', 'Normal', 'stream', 'skipped', 'department_not_allowed', 'sent')`,
+      ['u2', tsLive],
+    );
+    // u3: 已有更强的 historical deferred_stream_source_check，不能被低级 department_not_allowed 降级，但可吸收新元数据
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
+        check_type, source_type, time_result, event_source, status, skip_reason, notify_status
+      ) VALUES(?, '员工三', '2026-12-26', ?, '2026-12-26 08:28', 'on_duty', '', '', 'stream', 'skipped', 'deferred_stream_source_check', 'historical')`,
+      ['u3', tsStrong],
+    );
+
+    const dec26Ts = Math.floor(cstMs('2026-12-26T08:50:00') / 1000);
+    // u1 审计：先有较旧的带 APPROVE 的完整审计，再有较新的局部空 sourceType 审计 -> 合并后仍保留 APPROVE，替换库内旧 USER
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u1', '员工一', 'dept', ?, ?)`,
+      [JSON.stringify({ userid: 'u1', workDate: '2026-12-26', checkTimeMs: ts1, reason: 'department_not_allowed', sourceType: 'APPROVE', timeResult: 'Normal', checkType: 'on_duty' }), dec26Ts],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u1', '员工一', 'dept-partial', ?, ?)`,
+      [JSON.stringify({ userid: 'u1', workDate: '2026-12-26', checkTimeMs: ts1, reason: 'department_not_allowed', sourceType: '', timeResult: '', checkType: '' }), dec26Ts + 5],
+    );
+    // u2 审计：rewarded 审计，但 u2 是活记录（notify_status='sent'），不得被覆盖
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_reward', 'system', 'u2', '员工二', 'reward', ?, ?)`,
+      [JSON.stringify({ userid: 'u2', workDate: '2026-12-26', checkTimeMs: tsLive, amount: 5, reason: '打卡奖励', sourceType: 'USER' }), dec26Ts],
+    );
+    // u3 审计：较低级的 department_not_allowed 但携带 timeResult=NotSigned -> 吸收 NotSigned 且保持 deferred_stream_source_check
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u3', '员工三', 'dept', ?, ?)`,
+      [JSON.stringify({ userid: 'u3', workDate: '2026-12-26', checkTimeMs: tsStrong, reason: 'department_not_allowed', sourceType: '', timeResult: 'NotSigned', checkType: 'on_duty' }), dec26Ts],
+    );
+
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
+
+    const u1Row = await db.get('SELECT * FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?', ['u1', '2026-12-26', ts1]);
+    assert.equal(u1Row.source_type, 'APPROVE', '真实 SQL 必须用后续修正的 APPROVE 替换已填满 historical 行中的旧 USER');
+    assert.equal(u1Row.skip_reason, 'department_not_allowed');
+
+    const u2Row = await db.get('SELECT * FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?', ['u2', '2026-12-26', tsLive]);
+    assert.equal(u2Row.status, 'skipped', '非 historical 活记录绝不可被真实 SQL 回填覆盖');
+    assert.equal(u2Row.notify_status, 'sent');
+
+    const u3Row = await db.get('SELECT * FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?', ['u3', '2026-12-26', tsStrong]);
+    assert.equal(u3Row.skip_reason, 'deferred_stream_source_check', '低级部门跳过审计不得降级已有的强暂缓 deferred_stream_source_check');
+    assert.equal(u3Row.time_result, 'NotSigned', '强暂缓记录仍应吸收新增的 NotSigned 元数据');
+
+    // u1 放开部门后收到无 sourceType 的 reconcile -> 凭修正后的 APPROVE 拦截，绝不发币
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{ userId: 'u1', userCheckTime: ts1, checkType: 'OnDuty', sourceType: '', timeResult: 'Normal' }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      db,
+      { dingtalk: { appKey: 'real-sql-k1', appSecret: 's' } },
+      { date: '2026-12-26', userids: ['u1'] },
+    );
+    const u1After = await db.get('SELECT status, skip_reason FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?', ['u1', '2026-12-26', ts1]);
+    const u1Acc = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u1']);
+    assert.equal(u1After.skip_reason, 'skipped_approve_source');
+    assert.equal(Number(u1Acc.balance), 0);
+
+    // ------------------------------------------------------------------
+    // 场景 2：试运行模式（attendance_test_passed）审计核验的 USER 来源可从审计恢复，
+    // 关闭试运行后无 sourceType 的 reconcile 正常发币。
+    // ------------------------------------------------------------------
+    const tsTest = cstMs('2026-12-26T08:18:00');
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u4', '员工四', 'defer', ?, ?)`,
+      [JSON.stringify({ userid: 'u4', workDate: '2026-12-26', checkTimeMs: tsTest, reason: 'deferred_stream_source_check', sourceType: '' }), dec26Ts],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_test_passed', 'system', 'u4', '员工四', 'test', ?, ?)`,
+      [JSON.stringify({ userid: 'u4', workDate: '2026-12-26', checkTimeMs: tsTest, sourceType: 'USER', timeResult: 'Normal', checkType: 'on_duty' }), dec26Ts + 10],
+    );
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{ userId: 'u4', userCheckTime: tsTest, checkType: 'OnDuty', sourceType: '', timeResult: 'Normal' }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      db,
+      { dingtalk: { appKey: 'real-sql-k2', appSecret: 's' } },
+      { date: '2026-12-26', userids: ['u4'] },
+    );
+    const u4Row = await db.get('SELECT status, source_type FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?', ['u4', '2026-12-26', tsTest]);
+    const u4Acc = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u4']);
+    assert.equal(u4Row.status, 'rewarded', '从 attendance_test_passed 恢复 USER 来源后，关闭试运行且无来源重判应正常发币');
+    assert.equal(u4Row.source_type, 'USER');
+    assert.equal(Number(u4Acc.balance), 5);
+
+    // ------------------------------------------------------------------
+    // 场景 3：原子性回滚 + historical max_per_day 重开后跨两日独立回填不被旧审计覆写。
+    // ------------------------------------------------------------------
+    const u5Dec26 = cstMs('2026-12-26T08:19:00');
+    const u5Dec27 = cstMs('2026-12-27T08:16:00');
+    const dec27Ts = Math.floor(cstMs('2026-12-27T09:00:00') / 1000);
+
+    // 12-26 跨天奖励审计写于 12-27；12-27 真实打卡因被占额写过 max_per_day 审计
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_reward', 'system', 'u5', '员工五', 'reward', ?, ?)`,
+      [JSON.stringify({ userid: 'u5', workDate: '2026-12-26', checkTimeMs: u5Dec26, amount: 5, reason: '打卡奖励', sourceType: 'USER', timeResult: 'Normal', checkType: 'on_duty' }), dec27Ts],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u5', '员工五', 'max', ?, ?)`,
+      [JSON.stringify({ userid: 'u5', workDate: '2026-12-27', checkTimeMs: u5Dec27, reason: 'max_per_day', sourceType: 'USER', timeResult: 'Normal', checkType: 'on_duty' }), dec27Ts + 60],
+    );
+    // 初始表态：12-27 上同时存在「错日 historical 奖励」和「先前历史回填的 historical max_per_day 拒绝」
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
+        status, reward_amount, notify_status
+      ) VALUES('u5', '员工五', '2026-12-27', ?, '2026-12-26 08:19', 'rewarded', 5, 'historical')`,
+      [u5Dec26],
+    );
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
+        check_type, source_type, time_result, status, skip_reason, notify_status
+      ) VALUES('u5', '员工五', '2026-12-27', ?, '2026-12-27 08:16', 'on_duty', 'USER', 'Normal', 'skipped', 'max_per_day', 'historical')`,
+      [u5Dec27],
+    );
+
+    // 3a) 注入重开 max_per_day 更新失败 -> 事务必须回滚错日删除，保留原错日行以供重试
+    let failOnce = true;
+    db.setRunHook(async (sql) => {
+      if (failOnce && sql.includes("skip_reason = 'max_per_day'")) {
+        failOnce = false;
+        throw new Error('simulated_reopen_failure');
+      }
+    });
+    await assert.rejects(
+      () => seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' }),
+      /simulated_reopen_failure/,
+    );
+    db.setRunHook(null);
+    const stillMisdated = await db.get(
+      'SELECT id, status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u5', '2026-12-27', u5Dec26],
+    );
+    assert.ok(stillMisdated, '重开 max_per_day 失败时事务必须回滚，不能提前删掉错日记录');
+
+    // 3b) 重试 12-26 回填：原子删除 12-27 错日奖励并重开 12-27 historical max_per_day（清掉 historical 标记）
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
+    const removedMisdated = await db.get(
+      'SELECT id FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u5', '2026-12-27', u5Dec26],
+    );
+    assert.equal(removedMisdated, null, '重试成功后应清理 12-27 错日 historical 奖励');
+    const reopenedRow = await db.get(
+      'SELECT status, skip_reason, notify_status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u5', '2026-12-27', u5Dec27],
+    );
+    assert.equal(reopenedRow.status, 'pending');
+    assert.equal(reopenedRow.skip_reason, null);
+    assert.equal(reopenedRow.notify_status, null, '重开时必须清除 historical 标记防止被后续审计回填覆写');
+
+    // 3c) 紧接着独立运行 12-27 的回填（库里仍有旧 max_per_day 审计）-> 重开的 pending 记录绝不能被覆写回 max_per_day
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-27' });
+    const afterDec27Seed = await db.get(
+      'SELECT status, skip_reason, notify_status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u5', '2026-12-27', u5Dec27],
+    );
+    assert.equal(afterDec27Seed.status, 'pending', '后续 12-27 回填不得将已重开的 pending 覆盖回 max_per_day');
+
+    // 3d) 运行 12-27 reconcile -> 真实 12-27 打卡正常获发奖励
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{ userId: 'u5', userCheckTime: u5Dec27, checkType: 'OnDuty', sourceType: 'USER', timeResult: 'Normal' }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      db,
+      { dingtalk: { appKey: 'real-sql-k3', appSecret: 's' } },
+      { date: '2026-12-27', userids: ['u5'] },
+    );
+    const u5Final = await db.get(
+      'SELECT status, reward_amount FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u5', '2026-12-27', u5Dec27],
+    );
+    const u5Acc = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u5']);
+    assert.equal(u5Final.status, 'rewarded');
+    assert.equal(Number(u5Acc.balance), 5);
+  } finally {
+    globalThis.fetch = origFetch;
+    await db.close();
   }
 });

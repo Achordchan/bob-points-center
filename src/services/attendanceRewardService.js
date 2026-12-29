@@ -1142,6 +1142,7 @@ export async function reconcileAttendanceRewards(db, cfg, { date, userids, notif
 
 function auditSeedPriority(status, skipReason) {
   if (status === 'rewarded') return 3;
+  if (status === 'test_passed') return 0;
   if (skipReason === 'deferred_stream_source_check') return 1;
   if (skipReason === 'department_not_allowed' || skipReason === 'deferred_late_offset_pending') return 0;
   return 2; // 终态跳过（如 skipped_approve_source / skipped_late_offset / skipped_late 等）
@@ -1201,16 +1202,21 @@ async function upsertSeedCandidate(db, candidate) {
        AND (
          (${excludedRank}) > (${existingRank})
          OR (
-           attendance_reward_records.status = 'skipped'
-           AND attendance_reward_records.skip_reason IN (
-             'department_not_allowed',
-             'deferred_late_offset_pending',
-             'deferred_stream_source_check'
+           (
+             attendance_reward_records.status = 'test_passed'
+             OR (
+               attendance_reward_records.status = 'skipped'
+               AND attendance_reward_records.skip_reason IN (
+                 'department_not_allowed',
+                 'deferred_late_offset_pending',
+                 'deferred_stream_source_check'
+               )
+             )
            )
            AND (
-             (COALESCE(attendance_reward_records.source_type, '') = '' AND COALESCE(EXCLUDED.source_type, '') <> '')
-             OR (COALESCE(attendance_reward_records.time_result, '') = '' AND COALESCE(EXCLUDED.time_result, '') <> '')
-             OR (COALESCE(attendance_reward_records.check_type, '') = '' AND COALESCE(EXCLUDED.check_type, '') <> '')
+             (COALESCE(EXCLUDED.source_type, '') <> '' AND COALESCE(attendance_reward_records.source_type, '') <> EXCLUDED.source_type)
+             OR (COALESCE(EXCLUDED.time_result, '') <> '' AND COALESCE(attendance_reward_records.time_result, '') <> EXCLUDED.time_result)
+             OR (COALESCE(EXCLUDED.check_type, '') <> '' AND COALESCE(attendance_reward_records.check_type, '') <> EXCLUDED.check_type)
            )
          )
        )`,
@@ -1252,53 +1258,63 @@ async function confirmCorrectWorkDateRecord(db, candidate) {
 async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) {
   const effectiveWorkDate = candidate?.work_date || '';
   if (!misdatedWorkDate || !effectiveWorkDate || misdatedWorkDate === effectiveWorkDate) return;
-  // 必须先确认真实工作日的记录已正确落盘（奖励记录须确认为 rewarded），再删除错日 historical 副本。
-  const confirmed = await confirmCorrectWorkDateRecord(db, candidate);
-  if (!confirmed) return;
 
-  const misdatedRow = await db.get(
-    `SELECT id, status FROM attendance_reward_records
-      WHERE userid = ?
-        AND work_date = ?
-        AND check_time_ms = ?
-        AND notify_status = 'historical'
-        AND work_date <> ?
-      LIMIT 1`,
-    [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
-  );
-  if (!misdatedRow) return;
+  const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
+  await runInTx(async (tx) => {
+    if (typeof tx?.exec === 'function') {
+      await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: misdatedWorkDate });
+    }
+    // 必须先确认真实工作日的记录已正确落盘（奖励记录须确认为 rewarded），再删除错日 historical 副本。
+    const confirmed = await confirmCorrectWorkDateRecord(tx, candidate);
+    if (!confirmed) return;
 
-  const delRes = await db.run(
-    `DELETE FROM attendance_reward_records
-      WHERE userid = ?
-        AND work_date = ?
-        AND check_time_ms = ?
-        AND notify_status = 'historical'
-        AND work_date <> ?`,
-    [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
-  );
-  // 若清理的是错日 historical 奖励，将同员工当日因占额被拒的 max_per_day 记录重置为 pending 以便按真实额度重判。
-  if (String(misdatedRow.status || '') === 'rewarded' && Number(delRes?.changes || 0) > 0) {
-    await db.run(
-      `UPDATE attendance_reward_records
-          SET status = 'pending',
-              skip_reason = NULL,
-              updated_at = unixepoch()
+    const misdatedRow = await tx.get(
+      `SELECT id, status FROM attendance_reward_records
         WHERE userid = ?
           AND work_date = ?
-          AND status = 'skipped'
-          AND skip_reason = 'max_per_day'`,
-      [candidate.userid, misdatedWorkDate],
+          AND check_time_ms = ?
+          AND notify_status = 'historical'
+          AND work_date <> ?
+        LIMIT 1
+        FOR UPDATE`,
+      [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
     );
-  }
+    if (!misdatedRow) return;
+
+    const delRes = await tx.run(
+      `DELETE FROM attendance_reward_records
+        WHERE userid = ?
+          AND work_date = ?
+          AND check_time_ms = ?
+          AND notify_status = 'historical'
+          AND work_date <> ?`,
+      [candidate.userid, misdatedWorkDate, candidate.check_time_ms, effectiveWorkDate],
+    );
+    // 若清理的是错日 historical 奖励，在同事务内把同员工当日因占额被拒的 max_per_day 重置为在线 pending
+    // 并清除 historical 标记，避免后续审计回填把它重新覆盖回 max_per_day，且任一步失败时整体回滚可重试。
+    if (String(misdatedRow.status || '') === 'rewarded' && Number(delRes?.changes || 0) > 0) {
+      await tx.run(
+        `UPDATE attendance_reward_records
+            SET status = 'pending',
+                skip_reason = NULL,
+                notify_status = NULL,
+                updated_at = unixepoch()
+          WHERE userid = ?
+            AND work_date = ?
+            AND status = 'skipped'
+            AND skip_reason = 'max_per_day'`,
+        [candidate.userid, misdatedWorkDate],
+      );
+    }
+  });
 }
 
 export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize = AUDIT_SEED_PAGE_SIZE } = {}) {
   const range = getDateRange(date);
   // 不再用 created_at <= range.toTs 截断上限，同时按主键 id 分页读取，
-  // 1) 按 (userid, work_date, check_time_ms) 合并单日目标候选（rewarded > 终态跳过 > deferred > 临时跳过），
-  //    通过受限 ON CONFLICT DO UPDATE 仅升级旧版回填的 historical 临时跳过，不动在线活记录；
-  // 2) 对确凿跨天错写的 historical 重复行，先确保真实工作日的记录已建立，再安全清理错日 historical 副本。
+  // 1) 按 (userid, work_date, check_time_ms) 合并单日目标候选（rewarded > 终态跳过 > deferred > 临时跳过/试运行），
+  //    通过受限 ON CONFLICT DO UPDATE 仅更新旧版回填的 historical 记录，不动在线活记录；
+  // 2) 对确凿跨天错写的 historical 重复行，先确保真实工作日的记录已建立，再原子清理错日 historical 副本并重开受影响的 max_per_day。
   const lowerBoundTs = range.fromTs - 86400;
   const limit = Math.max(1, Math.min(2000, Math.floor(Number(pageSize) || AUDIT_SEED_PAGE_SIZE)));
   const candidatesByKey = new Map();
@@ -1310,7 +1326,7 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
     const auditRows = await db.all(
       `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
          FROM audit_logs
-        WHERE event_type IN ('attendance_reward', 'attendance_skip')
+        WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
           AND created_at >= ?
           AND id > ?
         ORDER BY id ASC
@@ -1341,7 +1357,9 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
       const isMisdatedCreatedOnRangeDate = !isTargetWorkDate && auditCreatedDate === range.date;
       if (!isTargetWorkDate && !isMisdatedCreatedOnRangeDate) continue;
 
-      const isReward = String(row?.event_type || '') === 'attendance_reward';
+      const eventType = String(row?.event_type || '');
+      const isReward = eventType === 'attendance_reward';
+      const isTestPassed = eventType === 'attendance_test_passed';
       const incoming = {
         userid,
         user_name_snapshot: String(row?.actor_name || payload?.name || userid),
@@ -1352,8 +1370,8 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
         source_type: payload?.sourceType ? String(payload.sourceType).trim() : '',
         time_result: payload?.timeResult ? String(payload.timeResult).trim() : '',
         event_source: payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
-        status: isReward ? 'rewarded' : 'skipped',
-        skip_reason: isReward ? null : (payload?.reason ? String(payload.reason) : null),
+        status: isReward ? 'rewarded' : (isTestPassed ? 'test_passed' : 'skipped'),
+        skip_reason: isReward ? null : (isTestPassed ? 'test_mode' : (payload?.reason ? String(payload.reason) : null)),
         reward_amount: isReward ? Number(payload?.amount || 0) : null,
         reward_reason: isReward ? (payload?.reason ? String(payload.reason) : null) : null,
       };
