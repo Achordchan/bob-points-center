@@ -513,13 +513,66 @@ export async function getGroupCardSettings(db) {
   return readGroupCardSettingsRow(db, { forUpdate: false });
 }
 
-export async function upsertGroupCardPreset(db, { name, openConversationId }) {
+function resolveEffectiveGroupAudience(channel, options = {}) {
+  const ch = channel && typeof channel === 'object' ? channel : {};
+  const fallbackId = normalizeOptionalText(options?.fallbackOpenConversationId) || '';
+  const rawEffectiveId = (ch.openConversationId === null || ch.openConversationId === undefined)
+    ? fallbackId
+    : String(ch.openConversationId).trim();
+  const openConversationId = rawEffectiveId || null;
+  const broadcastAll = typeof ch.broadcastAll === 'boolean'
+    ? ch.broadcastAll
+    : (options?.fallbackBroadcastAll === true);
+  const recipients = (ch.recipients === null || ch.recipients === undefined)
+    ? (normalizeOptionalRecipients(options?.fallbackRecipients) || [])
+    : (normalizeOptionalRecipients(ch.recipients) || []);
+  return { openConversationId, broadcastAll, recipients };
+}
+
+function assertExpectedGroupAudience(current, expectedAudience, options = {}, conflictMessage = '群目标或推送范围已被其他管理员修改，请核对最新配置后重新保存') {
+  if (!expectedAudience || typeof expectedAudience !== 'object') return;
+  const effective = resolveEffectiveGroupAudience(current?.channel, options);
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'openConversationId')) {
+    const expectedId = normalizeOptionalText(expectedAudience.openConversationId) || null;
+    if (expectedId !== effective.openConversationId) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'broadcastAll')) {
+    const expectedBroadcast = expectedAudience.broadcastAll === true;
+    if (expectedBroadcast !== effective.broadcastAll) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'recipients')) {
+    const expectedRecipients = normalizeOptionalRecipients(expectedAudience.recipients) || [];
+    const sameRecipients = expectedRecipients.length === effective.recipients.length
+      && expectedRecipients.every((item, idx) => item === effective.recipients[idx]);
+    if (!sameRecipients) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+}
+
+export async function upsertGroupCardPreset(db, { name, openConversationId, expectedAudience }, options = {}) {
   const presetName = String(name || '').trim();
   const convId = String(openConversationId || '').trim();
   if (!presetName || !convId) {
     throw new Error('missing preset name or openConversationId');
   }
   return updateGroupCardSettingsAtomically(db, (current) => {
+    assertExpectedGroupAudience(
+      current,
+      expectedAudience,
+      options,
+      '当前目标群或推送范围已被其他管理员修改，请核对最新推送范围后重新选择群聊',
+    );
     const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
     const nextPresets = [
       { name: presetName, openConversationId: convId },
@@ -535,22 +588,6 @@ export async function upsertGroupCardPreset(db, { name, openConversationId }) {
       },
     };
   });
-}
-
-function resolveEffectiveGroupAudience(channel, options = {}) {
-  const ch = channel && typeof channel === 'object' ? channel : {};
-  const fallbackId = normalizeOptionalText(options?.fallbackOpenConversationId) || '';
-  const rawEffectiveId = (ch.openConversationId === null || ch.openConversationId === undefined)
-    ? fallbackId
-    : String(ch.openConversationId).trim();
-  const openConversationId = rawEffectiveId || null;
-  const broadcastAll = typeof ch.broadcastAll === 'boolean'
-    ? ch.broadcastAll
-    : (options?.fallbackBroadcastAll === true);
-  const recipients = (ch.recipients === null || ch.recipients === undefined)
-    ? (normalizeOptionalRecipients(options?.fallbackRecipients) || [])
-    : (normalizeOptionalRecipients(ch.recipients) || []);
-  return { openConversationId, broadcastAll, recipients };
 }
 
 export async function saveGroupCardSettings(db, input, options = {}) {
@@ -579,35 +616,7 @@ export async function saveGroupCardSettings(db, input, options = {}) {
           throw err;
         }
       }
-      if (expectedAudience) {
-        const effective = resolveEffectiveGroupAudience(current?.channel, options);
-        if (Object.prototype.hasOwnProperty.call(expectedAudience, 'openConversationId')) {
-          const expectedId = normalizeOptionalText(expectedAudience.openConversationId) || null;
-          if (expectedId !== effective.openConversationId) {
-            const err = new Error('群目标或推送范围已被其他管理员修改，请核对最新配置后重新保存');
-            err.statusCode = 409;
-            throw err;
-          }
-        }
-        if (Object.prototype.hasOwnProperty.call(expectedAudience, 'broadcastAll')) {
-          const expectedBroadcast = expectedAudience.broadcastAll === true;
-          if (expectedBroadcast !== effective.broadcastAll) {
-            const err = new Error('群目标或推送范围已被其他管理员修改，请核对最新配置后重新保存');
-            err.statusCode = 409;
-            throw err;
-          }
-        }
-        if (Object.prototype.hasOwnProperty.call(expectedAudience, 'recipients')) {
-          const expectedRecipients = normalizeOptionalRecipients(expectedAudience.recipients) || [];
-          const sameRecipients = expectedRecipients.length === effective.recipients.length
-            && expectedRecipients.every((item, idx) => item === effective.recipients[idx]);
-          if (!sameRecipients) {
-            const err = new Error('群目标或推送范围已被其他管理员修改，请核对最新配置后重新保存');
-            err.statusCode = 409;
-            throw err;
-          }
-        }
-      }
+      assertExpectedGroupAudience(current, expectedAudience, options);
       return {
         ...current,
         channel: {
@@ -620,20 +629,44 @@ export async function saveGroupCardSettings(db, input, options = {}) {
   if (mode === 'delete_preset') {
     const targetId = String(input?.openConversationId || '').trim();
     const fallbackChannelId = String(options?.fallbackOpenConversationId || '').trim();
+    const expectedAudience = input?.expectedAudience && typeof input.expectedAudience === 'object'
+      ? input.expectedAudience
+      : null;
+    const hasExpectedReplacement = Object.prototype.hasOwnProperty.call(input || {}, 'expectedReplacementId');
+    const expectedReplacementId = hasExpectedReplacement
+      ? (normalizeOptionalText(input.expectedReplacementId) || null)
+      : undefined;
     return updateGroupCardSettingsAtomically(db, (current) => {
       if (!targetId) return null;
       const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
       const exists = oldPresets.some((item) => String(item?.openConversationId || '').trim() === targetId);
       if (!exists) return null;
       const nextPresets = oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== targetId);
-      const persistedChannelId = String(current?.channel?.openConversationId || '').trim();
-      const effectiveChannelId = persistedChannelId || fallbackChannelId;
-      if (effectiveChannelId === targetId && !nextPresets[0]?.openConversationId && fallbackChannelId) {
-        const err = new Error('当前环境变量配置了默认目标群，请先添加或切换替代目标群后再删除最后一个预设');
-        err.statusCode = 409;
-        throw err;
+      const effective = resolveEffectiveGroupAudience(current?.channel, options);
+      const effectiveChannelId = effective.openConversationId || '';
+      const willChangeActiveTarget = effectiveChannelId === targetId;
+      if (willChangeActiveTarget) {
+        if (!nextPresets[0]?.openConversationId && fallbackChannelId) {
+          const err = new Error('当前环境变量配置了默认目标群，请先添加或切换替代目标群后再删除最后一个预设');
+          err.statusCode = 409;
+          throw err;
+        }
+        assertExpectedGroupAudience(
+          current,
+          expectedAudience,
+          options,
+          '当前目标群或推送范围已被其他管理员修改，请核对最新配置后再删除预设',
+        );
+        if (hasExpectedReplacement) {
+          const actualReplacementId = nextPresets[0]?.openConversationId || null;
+          if (actualReplacementId !== expectedReplacementId) {
+            const err = new Error('删除当前生效群后的替代目标群已变化，请核对最新预设列表后再删除');
+            err.statusCode = 409;
+            throw err;
+          }
+        }
       }
-      const nextChannelId = effectiveChannelId === targetId
+      const nextChannelId = willChangeActiveTarget
         ? (nextPresets[0]?.openConversationId || null)
         : (current?.channel?.openConversationId ?? null);
       return {

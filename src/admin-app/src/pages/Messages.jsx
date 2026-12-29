@@ -428,13 +428,11 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
     setLoading(true);
     try {
       await api('/admin/settings/notify/test', { method: 'POST', body: values });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqSession !== sessionGenRef.current) return;
       message.success('私聊测试已发送');
-      if (reqSession === sessionGenRef.current) {
-        onClose();
-      }
+      onClose();
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && reqSession === sessionGenRef.current) {
         message.error(err?.message || '私聊测试失败');
       }
     } finally {
@@ -518,13 +516,11 @@ function GroupTestModal({ open, onClose, defaultEvent }) {
     setLoading(true);
     try {
       await api('/admin/settings/group-card/test', { method: 'POST', body: { event: values.event || 'manual' } });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqSession !== sessionGenRef.current) return;
       message.success('群卡测试已发送');
-      if (reqSession === sessionGenRef.current) {
-        onClose();
-      }
+      onClose();
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && reqSession === sessionGenRef.current) {
         modal.error({
           title: '群卡测试失败',
           okText: '知道了',
@@ -1128,6 +1124,15 @@ function SettingsEditor({
     }
   };
 
+  const buildExpectedAudience = (baseline) => {
+    if (!baseline?.channel || typeof baseline.channel !== 'object') return undefined;
+    return {
+      openConversationId: normalizeConversationIdForCompare(baseline.channel.openConversationId),
+      broadcastAll: Boolean(baseline.channel.broadcastAll === true),
+      recipients: normalizeRecipientsForCompare(baseline.channel.recipients),
+    };
+  };
+
   const buildChannelPatch = () => {
     const nextChannel = buildChannelPayload();
     const backup = channelBackupRef.current?.channel;
@@ -1181,12 +1186,9 @@ function SettingsEditor({
         requestBody.selectedPresetId = selectedChannelPreset;
       }
       const audienceKeys = ['openConversationId', 'broadcastAll', 'recipients'];
-      if (audienceKeys.some((key) => Object.prototype.hasOwnProperty.call(channelPatch, key)) && prevBaseline?.channel) {
-        requestBody.expectedAudience = {
-          openConversationId: normalizeConversationIdForCompare(prevBaseline.channel.openConversationId),
-          broadcastAll: Boolean(prevBaseline.channel.broadcastAll === true),
-          recipients: normalizeRecipientsForCompare(prevBaseline.channel.recipients),
-        };
+      if (audienceKeys.some((key) => Object.prototype.hasOwnProperty.call(channelPatch, key))) {
+        const expectedAudience = buildExpectedAudience(prevBaseline);
+        if (expectedAudience) requestBody.expectedAudience = expectedAudience;
       }
       const saved = await api(partialSavePath, {
         method: 'POST',
@@ -1299,7 +1301,7 @@ function SettingsEditor({
     }
   };
 
-  const deleteChannelPresetById = async (deletedPresetId) => {
+  const deleteChannelPresetById = async (deletedPresetId, { expectedAudience, expectedReplacementId } = {}) => {
     if (!lastSavedDataRef.current || typeof lastSavedDataRef.current !== 'object') {
       throw new Error('配置基线未就绪，请先刷新后重试');
     }
@@ -1309,12 +1311,15 @@ function SettingsEditor({
     const prevBaseline = lastSavedDataRef.current;
     let saved;
     try {
+      const deleteBody = {
+        mode: 'delete_preset',
+        openConversationId: deletedPresetId,
+      };
+      if (expectedAudience) deleteBody.expectedAudience = expectedAudience;
+      if (expectedReplacementId !== undefined) deleteBody.expectedReplacementId = expectedReplacementId;
       saved = await api(partialSavePath, {
         method: 'POST',
-        body: {
-          mode: 'delete_preset',
-          openConversationId: deletedPresetId,
-        },
+        body: deleteBody,
       });
     } catch (err) {
       const status = Number(err?.status ?? err?.statusCode);
@@ -1352,10 +1357,13 @@ function SettingsEditor({
 
   const removeChannelPreset = async (preset) => {
     if (!activeRef.current || editorLocked || selectingGroupRef.current || savingRef.current) return;
-    const persistedTargetId = String(lastSavedDataRef.current?.channel?.openConversationId || '').trim();
+    const baselineAtConfirm = lastSavedDataRef.current;
+    const expectedAudience = buildExpectedAudience(baselineAtConfirm);
+    const persistedTargetId = String(baselineAtConfirm?.channel?.openConversationId || '').trim();
     const isKnownActiveTarget = persistedTargetId === preset.openConversationId;
     const remainingPresets = channelPresets.filter((item) => item.openConversationId !== preset.openConversationId);
     const nextPreset = remainingPresets[0] || null;
+    const expectedReplacementId = nextPreset?.openConversationId || null;
     const confirmContent = isKnownActiveTarget
       ? (nextPreset
         ? `“${preset.name}”是当前生效的目标群。删除后会立即生效（即使不保存抽屉配置），并将服务端实际推送目标切换为“${nextPreset.name}”（以服务端最新配置为准）；不会删除钉钉群本身。`
@@ -1387,7 +1395,10 @@ function SettingsEditor({
     savingRef.current = true;
     setSaving(true);
     try {
-      const okDeleted = await deleteChannelPresetById(preset.openConversationId);
+      const okDeleted = await deleteChannelPresetById(preset.openConversationId, {
+        expectedAudience,
+        expectedReplacementId,
+      });
       if (okDeleted) message.success('群预设已删除');
     } catch (err) {
       message.error(err?.message || '删除群预设失败');
@@ -1476,6 +1487,7 @@ function SettingsEditor({
       ownsWriteLock = true;
       postingGroupPickRef.current = true;
       try {
+        const expectedAudience = buildExpectedAudience(prevBaseline);
         data = await api('/admin/settings/group-card/preset', {
           method: 'POST',
           body: {
@@ -1484,15 +1496,17 @@ function SettingsEditor({
             conversationType: conversationMeta.type ?? conversationMeta.chatType ?? conversationMeta.conversationType ?? conversationMeta.bizType ?? '',
             isGroup: conversationMeta.isGroup ?? conversationMeta.group ?? null,
             memberCount: conversationMeta.memberCount || conversationMeta.membersCount || conversationMeta.userCount || null,
+            ...(expectedAudience ? { expectedAudience } : {}),
           },
         });
       } catch (err) {
-        if (isAmbiguousWriteError(err)) {
+        const status = Number(err?.status ?? err?.statusCode);
+        if (status === 409 || isAmbiguousWriteError(err)) {
           message.error(err?.message || '保存群预设状态未知，正在重新同步配置');
           await startPartialWriteRecovery({
             prevBaseline,
-            kind: 'group_pick',
-            pickedConversationId: conversation.openConversationId,
+            kind: status === 409 ? 'channel_reconcile' : 'group_pick',
+            pickedConversationId: status === 409 ? '' : conversation.openConversationId,
           });
           return;
         }

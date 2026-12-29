@@ -265,6 +265,11 @@ export function registerAdminSettingsRoutes(router) {
       const saved = await upsertGroupCardPreset(db, {
         name,
         openConversationId: incomingOpenConversationId,
+        expectedAudience: req.body?.expectedAudience,
+      }, {
+        fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+        fallbackBroadcastAll: cfg?.dingtalk?.groupCardBroadcastAll === true,
+        fallbackRecipients: cfg?.dingtalk?.groupCardRecipients,
       });
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });

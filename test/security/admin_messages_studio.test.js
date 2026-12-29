@@ -320,7 +320,7 @@ function createHarnessPlugin() {
                   return { destroy: rec.destroy };
                 },
                 info: () => {},
-                error: () => {},
+                error: (cfg) => globalThis.__MSG_TEST__.modalErrors.push(cfg),
               },
             }),
           };
@@ -578,11 +578,89 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   assert.deepEqual(afterDeleteActive.channelPresets.map((p) => p.openConversationId), ['cid_ops']);
   assert.equal(afterDeleteActive.channel.openConversationId, 'cid_ops');
 
-  // 4) upsertGroupCardPreset 原子新增预设且保留并发模板
-  const afterUpsert = await upsertGroupCardPreset(db, { name: '钉钉直选群', openConversationId: 'cid_dd' });
+  // 4) upsertGroupCardPreset 原子新增预设且保留并发模板，并在并发推送范围变更时返回 409 拦截
+  await assert.rejects(
+    () => upsertGroupCardPreset(db, {
+      name: '钉钉直选群',
+      openConversationId: 'cid_dd',
+      expectedAudience: { openConversationId: 'cid_ops', broadcastAll: false, recipients: ['u_b'] },
+    }),
+    (err) => err?.statusCode === 409 && String(err?.message || '').includes('推送范围'),
+    'upsertGroupCardPreset must reject stale expectedAudience with 409',
+  );
+  assert.equal((await getGroupCardSettings(db)).channel.openConversationId, 'cid_ops');
+
+  const afterUpsert = await upsertGroupCardPreset(db, {
+    name: '钉钉直选群',
+    openConversationId: 'cid_dd',
+    expectedAudience: { openConversationId: 'cid_ops', broadcastAll: true, recipients: ['u_b'] },
+  });
   assert.equal(afterUpsert.channel.openConversationId, 'cid_dd');
   assert.equal(afterUpsert.channelPresets[0].openConversationId, 'cid_dd');
   assert.equal(afterUpsert.templates.stock_low.title, '并发更新后的低库存标题');
+
+  // 4b) delete_preset 删除当前生效目标群时，校验 expectedAudience 与 expectedReplacementId；
+  //     若并发修改了 broadcastAll 或替代目标群则 409 拒绝，删除非当前生效预设不受阻塞
+  await assert.rejects(
+    () => saveGroupCardSettings(db, {
+      mode: 'delete_preset',
+      openConversationId: 'cid_dd',
+      expectedAudience: { openConversationId: 'cid_dd', broadcastAll: false, recipients: ['u_b'] },
+      expectedReplacementId: 'cid_ops',
+    }),
+    (err) => err?.statusCode === 409 && String(err?.message || '').includes('推送范围'),
+    'delete_preset of active target must reject stale expectedAudience with 409',
+  );
+  await assert.rejects(
+    () => saveGroupCardSettings(db, {
+      mode: 'delete_preset',
+      openConversationId: 'cid_dd',
+      expectedAudience: { openConversationId: 'cid_dd', broadcastAll: true, recipients: ['u_b'] },
+      expectedReplacementId: 'cid_deleted_b',
+    }),
+    (err) => err?.statusCode === 409 && String(err?.message || '').includes('替代目标群已变化'),
+    'delete_preset of active target must reject changed replacement target with 409',
+  );
+  assert.equal((await getGroupCardSettings(db)).channel.openConversationId, 'cid_dd');
+
+  // 4c) 环境变量兜底场景下 upsertGroupCardPreset 与 delete_preset 均按生效推送范围校验
+  const envUpsertDb = createMockSettingsDb();
+  await saveGroupCardSettings(envUpsertDb, {
+    enabled: true,
+    channelPresets: [
+      { name: '环境变量群A', openConversationId: 'cid_env_a' },
+      { name: '替代群B', openConversationId: 'cid_env_b' },
+    ],
+    channel: { openConversationId: null, broadcastAll: null, recipients: null },
+    templates: baseTemplates,
+  });
+  await assert.rejects(
+    () => upsertGroupCardPreset(
+      envUpsertDb,
+      {
+        name: '新群C',
+        openConversationId: 'cid_env_c',
+        expectedAudience: { openConversationId: 'cid_env_a', broadcastAll: false, recipients: [] },
+      },
+      { fallbackOpenConversationId: 'cid_env_a', fallbackBroadcastAll: true, fallbackRecipients: ['u_env'] },
+    ),
+    (err) => err?.statusCode === 409,
+    'upsertGroupCardPreset must check env-inherited effective audience',
+  );
+  await assert.rejects(
+    () => saveGroupCardSettings(
+      envUpsertDb,
+      {
+        mode: 'delete_preset',
+        openConversationId: 'cid_env_a',
+        expectedAudience: { openConversationId: 'cid_env_a', broadcastAll: false, recipients: [] },
+        expectedReplacementId: 'cid_env_b',
+      },
+      { fallbackOpenConversationId: 'cid_env_a', fallbackBroadcastAll: true, fallbackRecipients: ['u_env'] },
+    ),
+    (err) => err?.statusCode === 409,
+    'delete_preset must check env-inherited effective audience when deleting env-active target',
+  );
 
   // 5) mode: 'templates' 字段级局部合并：只改 manual.title 时，不覆盖另一位管理员对 stock_low.title 与 enabled 的并发改动
   const afterTemplatesOnly = await saveGroupCardSettings(db, {
@@ -767,6 +845,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   globalThis.__MSG_TEST__ = {
     messages: [],
     confirms: [],
+    modalErrors: [],
     dingtalk: {
       isClient: true,
       nextChat: () => dingtalkChatQueue.shift(),
@@ -881,7 +960,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
           if (queued) {
             await saveGroupCardSettings(groupDb, queued);
           } else {
-            await upsertGroupCardPreset(groupDb, opts.body);
+            await upsertGroupCardPreset(groupDb, opts.body, {
+              fallbackOpenConversationId: groupFallbackOpenConversationId,
+              fallbackBroadcastAll: testCfg.dingtalk.groupCardBroadcastAll === true,
+              fallbackRecipients: testCfg.dingtalk.groupCardRecipients,
+            });
           }
         }
         if (customNextPresetPostData !== null) {
@@ -1465,7 +1548,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
       'preset manager modal opened for delete confirm',
     );
-    // 删除无关预设 cid_main（列表中第一项）
+    // 删除当前生效预设 cid_main（列表中第一项）：因确认框预期的替代群 cid_picked_2 已被另一位管理员删除，
+    // 服务端必须返回 409 拦截（不得静默切到未确认的 并发新增群），并触发恢复刷新预设列表与抽屉告警
     const deletePresetBtn6 = findNodes(presetModal6, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0];
     const confirmsBeforeDelete6 = globalThis.__MSG_TEST__.confirms.length;
     let deletePresetPromise6;
@@ -1483,14 +1567,20 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     });
     assert.equal(savedPayloads.length, 6, 'preset delete posted');
     assert.equal(savedPayloads[5].body.mode, 'delete_preset', 'preset deletion must use delete_preset mode');
+    assert.equal(savedPayloads[5].body.expectedReplacementId, 'cid_picked_2', 'delete_preset must send expectedReplacementId from confirmation snapshot');
     assert.equal(savedPayloads[5].body.templates, undefined, 'preset deletion must not submit full template snapshot');
     const persistedAfterDelete = await getGroupCardSettings(groupDb);
     assert.ok(
       persistedAfterDelete.channelPresets.some((p) => p.openConversationId === 'cid_concurrent'),
-      'concurrently added preset must survive preset deletion',
+      'concurrently added preset must survive rejected active preset deletion',
+    );
+    assert.equal(
+      persistedAfterDelete.channel.openConversationId,
+      'cid_main',
+      '409 replacement mismatch must keep active preset unchanged instead of silently redirecting to unreviewed concurrent group',
     );
     assert.ok(
-      getGroupPanel().textContent.includes('目标群：并发新增群'),
+      getGroupPanel().textContent.includes('目标群：BOB大群'),
       'disappeared named preset draft must revert to server effective target instead of becoming custom ID',
     );
     assert.ok(
@@ -2533,13 +2623,17 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       clicks.get(findNodes(groupModalS3, (n) => n.tagName === 'BUTTON' && n.textContent === '确定')[0].getAttribute('data-click-id'))();
     });
     await waitFor(() => groupTestPostCount === groupCountBeforeS1 + 2, 'group test session 3 submitted while session 1 still pending');
+    const msgsBeforeStaleGroupFail = globalThis.__MSG_TEST__.messages.length;
+    const modalErrsBeforeStaleGroupFail = globalThis.__MSG_TEST__.modalErrors.length;
     await React.act(async () => {
-      deferredGroupTest1.resolve();
+      deferredGroupTest1.reject(new Error('stale group test failed'));
       await Promise.resolve();
     });
     const stillLoadingGroupS3 = findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0];
-    assert.ok(stillLoadingGroupS3, 'resolving stalled session 1 must not close active session 3');
-    assert.equal(stillLoadingGroupS3.getAttribute('data-confirm-loading'), 'true', 'resolving stalled session 1 must not clear session 3 loading');
+    assert.ok(stillLoadingGroupS3, 'stale session 1 error must not close active session 3');
+    assert.equal(stillLoadingGroupS3.getAttribute('data-confirm-loading'), 'true', 'stale session 1 error must not clear session 3 loading');
+    assert.equal(globalThis.__MSG_TEST__.modalErrors.length, modalErrsBeforeStaleGroupFail, 'stale group test failure must not open an error modal over session 3');
+    assert.equal(globalThis.__MSG_TEST__.messages.length, msgsBeforeStaleGroupFail, 'stale group test failure must not emit toast notifications');
     await React.act(async () => {
       deferredGroupTest3.resolve();
       await Promise.resolve();
@@ -2549,7 +2643,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'group test session 3 closes when its own request completes',
     );
 
-    //        2) 私聊测试弹窗同样按会话代次隔离 loading/cancel/submit
+    //        2) 私聊测试弹窗同样按会话代次隔离 loading/cancel/submit 及结果通知
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: '' }));
     });
@@ -2599,6 +2693,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       clicks.get(findNodes(notifyModalR19S3, (n) => n.tagName === 'BUTTON' && n.textContent === '确定')[0].getAttribute('data-click-id'))();
     });
     await waitFor(() => notifyTestPostCount === notifyCountBeforeS1 + 2, 'notify test r19 session 3 submitted while session 1 still pending');
+    const msgsBeforeStaleNotifyDone = globalThis.__MSG_TEST__.messages.length;
     await React.act(async () => {
       deferredNotifyR19S1.resolve();
       await Promise.resolve();
@@ -2606,6 +2701,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     const stillLoadingNotifyS3 = findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0];
     assert.ok(stillLoadingNotifyS3, 'resolving stalled notify session 1 must not close session 3');
     assert.equal(stillLoadingNotifyS3.getAttribute('data-confirm-loading'), 'true', 'resolving stalled notify session 1 must not clear session 3 loading');
+    assert.equal(globalThis.__MSG_TEST__.messages.length, msgsBeforeStaleNotifyDone, 'stale private test completion must not emit misleading success toast');
     await React.act(async () => {
       deferredNotifyR19S3.resolve();
       await Promise.resolve();
@@ -2614,6 +2710,106 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试').length === 0,
       'notify test session 3 closes when its own request completes',
     );
+
+    // 15) 本轮 2 项目标变更并发校验回归（钉钉直选群 + 删除当前生效预设）：
+    //     a) 管理员在受限推送（broadcastAll=false）视图下通过钉钉选择新群 B，确认前另一位管理员开启 broadcastAll=true：
+    //        服务端 409 拒绝立即激活 B，抽屉同步显示最新 broadcastAll=true 供核对；核对后再次选群确认成功
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [
+        { name: '群A', openConversationId: 'cid_a' },
+        { name: '群B', openConversationId: 'cid_b' },
+        { name: '群C', openConversationId: 'cid_c' },
+      ],
+      channel: { openConversationId: 'cid_a', broadcastAll: false, recipients: ['u_init'] },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：群A'), 'reloaded A/B/C for r20 checks');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR20 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for r20 dingtalk pick & active preset delete checks',
+    );
+    dingtalkChatQueue.push({ openConversationId: 'cid_dd_new', title: '钉钉新群D', chatType: 'group' });
+    const confirmsBeforeR20Pick1 = globalThis.__MSG_TEST__.confirms.length;
+    let r20PickPromise1;
+    await React.act(async () => {
+      r20PickPromise1 = clicks.get(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmR20Pick1 = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeR20Pick1],
+      'r20 dingtalk pick confirm opened',
+    );
+    // 确认前另一位管理员开启全员广播
+    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { broadcastAll: true } });
+    await React.act(async () => {
+      confirmR20Pick1.onOk();
+      await r20PickPromise1;
+    });
+    await waitFor(
+      () => findNodes(findNodes(drawerR20, (n) => n.getAttribute('data-form-item') === 'channel.broadcastAll')[0], (n) => n.getAttribute('role') === 'switch')[0].getAttribute('data-checked') === 'true',
+      '409 on DingTalk pick must reconcile broadcastAll=true into drawer',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_a', '409 on DingTalk pick must not activate unreviewed broadcast target');
+    // 管理员核对 broadcastAll=true 后再次选择并确认，成功激活钉钉新群D
+    dingtalkChatQueue.push({ openConversationId: 'cid_dd_new', title: '钉钉新群D', chatType: 'group' });
+    const confirmsBeforeR20Pick2 = globalThis.__MSG_TEST__.confirms.length;
+    let r20PickPromise2;
+    await React.act(async () => {
+      r20PickPromise2 = clicks.get(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmR20Pick2 = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeR20Pick2],
+      'r20 second dingtalk pick confirm opened',
+    );
+    await React.act(async () => {
+      confirmR20Pick2.onOk();
+      await r20PickPromise2;
+    });
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：钉钉新群D'), 'second DingTalk pick after reviewing broadcastAll succeeds');
+
+    //     b) 删除当前生效预设（钉钉新群D，预期替代群A）：另一位管理员并发删除群A并关闭 broadcastAll，
+    //        服务端 409 拒绝静默切到群B；恢复刷新后确认框展示新替代群B，再次确认后删除成功并切到群B
+    await clickNode(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0]);
+    const presetModalR20 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+      'preset modal opened for r20 active delete conflict check',
+    );
+    const confirmsBeforeR20Del1 = globalThis.__MSG_TEST__.confirms.length;
+    let r20DelPromise1;
+    await React.act(async () => {
+      r20DelPromise1 = clicks.get(findNodes(presetModalR20, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0].getAttribute('data-click-id'))();
+    });
+    const confirmR20Del1 = globalThis.__MSG_TEST__.confirms[confirmsBeforeR20Del1];
+    assert.ok(String(confirmR20Del1.content).includes('群A'), 'initial delete confirm must show expected replacement 群A');
+    await saveGroupCardSettings(groupDb, { mode: 'delete_preset', openConversationId: 'cid_a' });
+    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { broadcastAll: false } });
+    await React.act(async () => {
+      confirmR20Del1.onOk();
+      await r20DelPromise1;
+    });
+    await waitFor(
+      () => findNodes(findNodes(drawerR20, (n) => n.getAttribute('data-form-item') === 'channel.broadcastAll')[0], (n) => n.getAttribute('role') === 'switch')[0].getAttribute('data-checked') === 'false',
+      '409 on active preset delete must refresh broadcastAll and preset list',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_dd_new', '409 must keep active preset unchanged');
+    const confirmsBeforeR20Del2 = globalThis.__MSG_TEST__.confirms.length;
+    let r20DelPromise2;
+    await React.act(async () => {
+      r20DelPromise2 = clicks.get(findNodes(presetModalR20, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0].getAttribute('data-click-id'))();
+    });
+    const confirmR20Del2 = globalThis.__MSG_TEST__.confirms[confirmsBeforeR20Del2];
+    assert.ok(String(confirmR20Del2.content).includes('群B'), 'refreshed delete confirm must now show actual replacement 群B');
+    await React.act(async () => {
+      confirmR20Del2.onOk();
+      await r20DelPromise2;
+    });
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：群B'), 'second active delete confirmation succeeds and activates 群B');
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_b');
   } finally {
     try {
       await React.act(async () => {
