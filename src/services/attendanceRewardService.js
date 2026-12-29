@@ -358,6 +358,8 @@ async function getExistingRecordForUpdate(tx, normalized) {
 }
 
 async function ensureAttendanceRewardRow(tx, normalized, { eventSource }) {
+  const existing = await getExistingRecordForUpdate(tx, normalized);
+  if (existing) return { row: existing, inserted: false };
   await tx.run(
     `INSERT INTO attendance_reward_records(
       userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
@@ -376,7 +378,7 @@ async function ensureAttendanceRewardRow(tx, normalized, { eventSource }) {
       eventSource,
     ],
   );
-  return await getExistingRecordForUpdate(tx, normalized);
+  return { row: await getExistingRecordForUpdate(tx, normalized), inserted: true };
 }
 
 async function countRewardedToday(tx, normalized) {
@@ -399,19 +401,7 @@ export async function lockAttendanceRewardSlot(tx, normalized) {
 
 function punchTimestampLikePatterns(checkTimeMs) {
   const stamp = String(Number(checkTimeMs));
-  return [
-    `%"checkTimeMs":${stamp}%`,
-    `%"checkTimeMs": ${stamp}%`,
-    `%"checkTimeMs":"${stamp}"%`,
-    `%"checkTimeMs": "${stamp}"%`,
-    `%"checkTimeMs" :${stamp}%`,
-    `%"checkTimeMs" : ${stamp}%`,
-    `%"checkTimeMs" :"${stamp}"%`,
-    `%"checkTimeMs" : "${stamp}"%`,
-    `%"checkTimeMs":%${stamp}%`,
-    `%"checkTimeMs" :%${stamp}%`,
-    `%"checkTimeMs"%${stamp}%`,
-  ];
+  return [`%"checkTimeMs"%${stamp}%`];
 }
 
 function punchTimestampLikeSql() {
@@ -483,7 +473,7 @@ async function findLatestPunchVerification(db, userid, checkTimeMs) {
   return merged;
 }
 
-async function applyPunchVerification(tx, existing, normalized) {
+async function applyPunchVerification(tx, existing, normalized, { inserted = false } = {}) {
   if (!existing || typeof tx?.run !== 'function') return;
   const verification = await findLatestPunchVerification(tx, existing.userid, existing.check_time_ms);
   if (!verification) return;
@@ -499,8 +489,7 @@ async function applyPunchVerification(tx, existing, normalized) {
     const stored = String(existing[field] || '').trim();
     if (stored === audited) continue;
     const auditTs = Number(verification[`${field}_audit_created_at`] || 0);
-    const pendingInsert = String(existing.status || '') === 'pending';
-    const mayReplace = !stored || stored === 'unknown' || historical || pendingInsert || auditTs > rowUpdatedAt;
+    const mayReplace = !stored || stored === 'unknown' || historical || (inserted && field === 'check_type') || auditTs > rowUpdatedAt;
     if (!mayReplace) continue;
     next[field] = audited;
   }
@@ -531,6 +520,18 @@ async function countUnrestoredPaidPunches(tx, normalized) {
     if (!parsed || parsed.userid !== normalized.userid || parsed.derivedWorkDate !== normalized.work_date) continue;
     if (Number(parsed.checkTimeMs) === Number(normalized.check_time_ms)) continue;
     paidTimes.add(Number(parsed.checkTimeMs));
+  }
+  const range = getDateRange(normalized.work_date);
+  const misdatedRewards = await tx.all(
+    `SELECT check_time_ms FROM attendance_reward_records
+      WHERE userid = ? AND status = 'rewarded' AND work_date <> ?
+        AND check_time_ms >= ? AND check_time_ms <= ?`,
+    [normalized.userid, normalized.work_date, range.fromTs * 1000, range.toTs * 1000 + 999],
+  );
+  for (const row of misdatedRewards || []) {
+    const checkTimeMs = Number(row.check_time_ms);
+    if (!Number.isFinite(checkTimeMs) || checkTimeMs === Number(normalized.check_time_ms)) continue;
+    paidTimes.add(checkTimeMs);
   }
   if (!paidTimes.size) return 0;
   const rewardedRows = await tx.all(
@@ -694,8 +695,9 @@ export async function handleAttendanceRecord(
   const result = await db.transaction(async (tx) => {
     // 与历史回填保持同一锁序：先拿工作日 advisory lock，再锁打卡行，避免和 seed 并发时死锁。
     await lockAttendanceRewardSlot(tx, normalized);
-    const existing = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
-    await applyPunchVerification(tx, existing, normalized);
+    const ensured = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
+    const existing = ensured.row;
+    await applyPunchVerification(tx, existing, normalized, { inserted: ensured.inserted });
     if (existing && String(existing.status || '') !== 'rewarded') {
       const paid = await findPaidAttendanceAudit(tx, existing.userid, existing.check_time_ms);
       const paidElsewhere = !paid && typeof tx?.get === 'function'
@@ -1713,7 +1715,9 @@ function parseSeedAuditRow(row) {
       check_time_text: payload?.checkTimeText ? String(payload.checkTimeText) : formatCstTime(checkTimeMs),
       check_type: payload?.checkType ? String(payload.checkType) : '',
       source_type: payload?.sourceType ? String(payload.sourceType).trim() : '',
-      time_result: payload?.timeResult ? String(payload.timeResult).trim() : '',
+      time_result: payload?.timeResult
+        ? String(payload.timeResult).trim()
+        : (String(payload?.reason || '') === 'not_signed' ? 'NotSigned' : ''),
       event_source: payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
       status: isReward ? 'rewarded' : (isTestPassed ? 'test_passed' : 'skipped'),
       skip_reason: isReward ? null : (isTestPassed ? 'test_mode' : (payload?.reason ? String(payload.reason) : null)),
