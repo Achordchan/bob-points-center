@@ -995,16 +995,17 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   const badNotifyEnabled = await invokeRoute('POST /settings/notify/patch', {
     mode: 'templates',
     enabled: 'false',
-    templates: { manual: { title: 'NotifyUpdated' } },
+    templates: { grant: { title: 'NotifyUpdated' } },
   });
   assert.equal(badNotifyEnabled.statusCode, 400, 'notify template patch must reject non-boolean enabled');
   const notifyAfterBadSwitch = await getNotifySettings(routeDb);
   assert.equal(notifyAfterBadSwitch.enabled, notifyBeforeBadSwitch.enabled, 'malformed notify switch must not change enabled');
   assert.equal(
-    notifyAfterBadSwitch.templates?.manual?.title,
-    notifyBeforeBadSwitch.templates?.manual?.title,
+    notifyAfterBadSwitch.templates?.grant?.title,
+    notifyBeforeBadSwitch.templates?.grant?.title,
     'malformed notify switch must not persist template edits',
   );
+  assert.notEqual(notifyBeforeBadSwitch.templates?.grant?.title, undefined);
   const badTitleKey = await invokeRoute('POST /settings/group-card/patch', {
     mode: 'channel',
     channel: { titleKey: { label: 'title' } },
