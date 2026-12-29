@@ -64,6 +64,24 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
       'INSERT INTO accounts(userid, balance, updated_at) VALUES(?, 0, unixepoch())',
       [userid],
     );
+    const rejectedPunch = cstMs('2026-12-26T08:10:00');
+    await db.exec(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', ?, '并发员工', 'reject', ?, ?)`,
+      [
+        userid,
+        JSON.stringify({
+          userid,
+          workDate: '2026-12-26',
+          checkTimeMs: rejectedPunch,
+          reason: 'department_not_allowed',
+          sourceType: 'USER',
+          timeResult: 'Normal',
+          checkType: 'on_duty',
+        }),
+        Math.floor(cstMs('2026-12-26T08:40:00') / 1000),
+      ],
+    );
     await db.exec(
       `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
        VALUES('attendance_reward', 'system', ?, '并发员工', 'reward', ?, ?)`,
@@ -128,29 +146,34 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
       { eventSource: 'reconcile', notifyOnReward: false },
     );
 
-    const waitDeadline = Date.now() + 4000;
-    let liveWaiting = false;
-    while (Date.now() < waitDeadline) {
-      const waiting = await admin.query(
-        `SELECT COUNT(*)::int AS cnt
-           FROM pg_locks
-          WHERE locktype = 'advisory'
-            AND NOT granted`,
-      );
-      if (Number(waiting.rows[0]?.cnt || 0) > 0) {
-        liveWaiting = true;
-        break;
+    try {
+      const waitDeadline = Date.now() + 4000;
+      let liveWaiting = false;
+      while (Date.now() < waitDeadline) {
+        const waiting = await admin.query(
+          `SELECT COUNT(*)::int AS cnt
+             FROM pg_locks
+            WHERE locktype = 'advisory'
+              AND NOT granted`,
+        );
+        if (Number(waiting.rows[0]?.cnt || 0) > 0) {
+          liveWaiting = true;
+          break;
+        }
+        await sleep(50);
       }
-      await sleep(50);
+      assert.equal(liveWaiting, true, '历史回填持锁期间，在线发奖必须等待同一日槽位锁');
+    } finally {
+      releaseSeed();
     }
-    assert.equal(liveWaiting, true, '历史回填持锁期间，在线发奖必须等待同一日槽位锁');
-    releaseSeed();
 
     const raced = await Promise.race([
-      Promise.all([seedPromise, livePromise]).then((value) => ({ ok: true, value })),
+      Promise.allSettled([seedPromise, livePromise]).then((value) => ({ ok: true, value })),
       sleep(8000).then(() => ({ ok: false })),
     ]);
     assert.equal(raced.ok, true, '历史奖励回填与在线发奖并发时不得死锁');
+    assert.equal(raced.value[0].status, 'fulfilled', '历史回填必须完成');
+    assert.equal(raced.value[1].status, 'fulfilled', '在线发奖必须完成');
 
     const paid = await db.get(
       'SELECT status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
@@ -165,6 +188,11 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
         WHERE userid = ? AND work_date = ? AND status = 'rewarded'`,
       [userid, '2026-12-26'],
     );
+    const rejected = await db.get(
+      'SELECT status, skip_reason FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      [userid, '2026-12-26', rejectedPunch],
+    );
+    assert.equal(rejected.status, 'skipped', '同一槽位里先出现的部门拒绝也必须在释放锁前落盘');
     assert.equal(paid.status, 'rewarded', '历史奖励审计必须先恢复为 rewarded');
     assert.equal(Number(rewarded.cnt), 1, '同一天只能保留一笔 rewarded');
     assert.equal(live.status, 'skipped');

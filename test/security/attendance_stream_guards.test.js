@@ -69,6 +69,12 @@ function createAttendanceMemoryDb(settings = {}) {
         ).length;
         return { cnt };
       }
+      if (s.includes('FROM attendance_reward_records') && s.includes("skip_reason = 'max_per_day'") && s.includes('SELECT id')) {
+        const [userid, workDate] = params;
+        return state.records.find(
+          (r) => r.userid === userid && r.work_date === workDate && r.status === 'skipped' && r.skip_reason === 'max_per_day',
+        ) || null;
+      }
       if (s.includes('FROM attendance_reward_records') && s.includes("notify_status = 'historical'")) {
         const [userid, workDate, checkTimeMs, effectiveWorkDate] = params;
         return state.records.find(
@@ -697,7 +703,9 @@ test('手工补卡/HR 改考勤经 Stream 推送时不误发币，reconcile 按�
     restoredDb.all = async (sql, params = []) => {
       const s = String(sql);
       if (s.includes('FROM audit_logs')) {
-        const afterId = s.includes('actor_id =') ? Number(params[2] || 0) : Number(params[1] || 0);
+        const afterId = s.includes('actor_id IN')
+          ? Number(params[params.length - 2] || 0)
+          : (s.includes('actor_id =') ? Number(params[2] || 0) : Number(params[1] || 0));
         if (afterId >= 1) return [];
         return [{
           id: 1,
@@ -850,7 +858,9 @@ test('手工补卡/HR 改考勤经 Stream 推送时不误发币，reconcile 按�
     restoredDeferDb.all = async (sql, params = []) => {
       const s = String(sql);
       if (s.includes('FROM audit_logs')) {
-        const afterId = s.includes('actor_id =') ? Number(params[2] || 0) : Number(params[1] || 0);
+        const afterId = s.includes('actor_id IN')
+          ? Number(params[params.length - 2] || 0)
+          : (s.includes('actor_id =') ? Number(params[2] || 0) : Number(params[1] || 0));
         return deferMetaAudits.filter((a) => a.id > afterId);
       }
       if (s.includes('FROM users')) return [{ userid: 'u1' }];
@@ -966,7 +976,9 @@ test('手工补卡/HR 改考勤经 Stream 推送时不误发币，reconcile 按�
     restoredPendingDb.all = async (sql, params = []) => {
       const s = String(sql);
       if (s.includes('FROM audit_logs')) {
-        const afterId = s.includes('actor_id =') ? Number(params[2] || 0) : Number(params[1] || 0);
+        const afterId = s.includes('actor_id IN')
+          ? Number(params[params.length - 2] || 0)
+          : (s.includes('actor_id =') ? Number(params[2] || 0) : Number(params[1] || 0));
         return pendingAudits.filter((a) => a.id > afterId);
       }
       if (s.includes('FROM users')) return [{ userid: 'u1' }];
@@ -1214,6 +1226,12 @@ test('seedAttendanceRewardRecordsFromAudit 按主键分页扫描并按真实打�
       records,
       async get(sql, params = []) {
         const s = String(sql);
+        if (s.includes("skip_reason = 'max_per_day'") && s.includes('SELECT id')) {
+          const [userid, workDate] = params;
+          return records.find(
+            (r) => r.userid === userid && r.work_date === workDate && r.skip_reason === 'max_per_day',
+          ) || null;
+        }
         if (s.includes("notify_status = 'historical'")) {
           const [userid, workDate, checkTimeMs, effectiveWorkDate] = params;
           return records.find(
@@ -1233,8 +1251,9 @@ test('seedAttendanceRewardRecordsFromAudit 按主键分页扫描并按真实打�
         const s = String(sql);
         const limit = Number(params[params.length - 1] || 500);
         let page;
-        const lowerTs = Number(params[0] || 0);
-        const afterId = Number(params[1] || 0);
+        const verificationScan = s.includes('actor_id IN');
+        const lowerTs = verificationScan ? 0 : Number(params[0] || 0);
+        const afterId = verificationScan ? Number(params[params.length - 2] || 0) : Number(params[1] || 0);
         page = auditLogs
           .filter((row) => row.created_at >= lowerTs && row.id > afterId)
           .sort((a, b) => a.id - b.id)
@@ -1274,7 +1293,7 @@ test('seedAttendanceRewardRecordsFromAudit 按主键分页扫描并按真实打�
     { id: 902, userid: 'u1', work_date: '2026-12-27', check_time_ms: cstMs('2026-12-26T08:20:00'), status: 'rewarded', notify_status: 'historical' },
   ]);
   await seedAttendanceRewardRecordsFromAudit(db27, { date: '2026-12-27', pageSize: 2 });
-  const db27PageQueries = db27.queries.filter((q) => q.sql.includes('payload LIKE'));
+  const db27PageQueries = db27.queries.filter((q) => q.sql.includes('payload LIKE') && q.sql.includes('workDate') && !q.sql.includes('actor_id IN'));
   assert.match(db27PageQueries[0].sql, /payload LIKE/);
   assert.match(db27PageQueries[0].sql, /workDate/);
   assert.match(db27PageQueries[0].sql, /id\s*>\s*\?[\s\S]*LIMIT\s*\?/i);
@@ -1295,7 +1314,7 @@ test('seedAttendanceRewardRecordsFromAudit 按主键分页扫描并按真实打�
     { id: 904, userid: 'u4', work_date: '2026-12-29', check_time_ms: cstMs('2026-12-26T08:30:00'), status: 'skipped', notify_status: 'historical' },
   ]);
   await seedAttendanceRewardRecordsFromAudit(db26, { date: '2026-12-26', pageSize: 2 });
-  assert.equal(db26.queries.filter((q) => q.sql.includes('payload LIKE')).length, 3);
+  assert.equal(db26.queries.filter((q) => q.sql.includes('payload LIKE') && q.sql.includes('workDate') && !q.sql.includes('actor_id IN')).length, 3);
   assert.deepEqual(db26.inserted, [
     { userid: 'u1', workDate: '2026-12-26', checkTimeMs: cstMs('2026-12-26T08:20:00'), status: 'rewarded' },
     { userid: 'u4', workDate: '2026-12-26', checkTimeMs: cstMs('2026-12-26T08:30:00'), status: 'skipped' },
@@ -1405,6 +1424,10 @@ test('seedAttendanceRewardRecordsFromAudit 跨页合并时 rewarded 优先于早
     const s = String(sql);
     if (s.includes('FROM audit_logs')) {
       const limit = Number(params[params.length - 1] || 500);
+      if (s.includes('actor_id IN')) {
+        const afterId = Number(params[params.length - 2] || 0);
+        return crossPageAudits.filter((row) => row.id > afterId).sort((a, b) => a.id - b.id).slice(0, limit);
+      }
       if (s.includes('actor_id =')) {
         const userid = String(params[0] || '');
         const afterId = Number(params[2] || 0);
@@ -1566,6 +1589,10 @@ test('seedAttendanceRewardRecordsFromAudit 终态拒绝审计可修复既有的 
     const s = String(sql);
     if (s.includes('FROM audit_logs')) {
       const limit = Number(params[params.length - 1] || 500);
+      if (s.includes('actor_id IN')) {
+        const afterId = Number(params[params.length - 2] || 0);
+        return audits.filter((r) => r.id > afterId).slice(0, limit);
+      }
       if (s.includes('actor_id =')) {
         const userid = String(params[0] || '');
         const afterId = Number(params[2] || 0);
@@ -1683,8 +1710,9 @@ test('seedAttendanceRewardRecordsFromAudit 向既有的 historical 临时跳过�
   ];
 
   const rankOf = (status, skipReason) => {
-    if (status === 'rewarded') return 3;
-    if (status === 'skipped' && skipReason && !['department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check'].includes(skipReason)) return 2;
+    if (status === 'rewarded') return 4;
+    if (status === 'skipped' && skipReason === 'max_per_day') return 2;
+    if (status === 'skipped' && skipReason && !['department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check', 'max_per_day'].includes(skipReason)) return 3;
     if (status === 'skipped' && skipReason === 'deferred_stream_source_check') return 1;
     return 0;
   };
@@ -1719,6 +1747,10 @@ test('seedAttendanceRewardRecordsFromAudit 向既有的 historical 临时跳过�
   db.all = async (sql, params = []) => {
     const s = String(sql);
     if (s.includes('FROM audit_logs')) {
+      if (s.includes('actor_id IN')) {
+        const afterId = Number(params[params.length - 2] || 0);
+        return audits.filter((a) => a.id > afterId);
+      }
       if (s.includes('actor_id =')) {
         const userid = String(params[0] || '');
         const afterId = Number(params[2] || 0);
@@ -1822,8 +1854,9 @@ test('seedAttendanceRewardRecordsFromAudit 提升冲突的 historical 终态跳�
   ];
 
   const rankOf = (status, skipReason) => {
-    if (status === 'rewarded') return 3;
-    if (status === 'skipped' && skipReason && !['department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check'].includes(skipReason)) return 2;
+    if (status === 'rewarded') return 4;
+    if (status === 'skipped' && skipReason === 'max_per_day') return 2;
+    if (status === 'skipped' && skipReason && !['department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check', 'max_per_day'].includes(skipReason)) return 3;
     if (status === 'skipped' && skipReason === 'deferred_stream_source_check') return 1;
     return 0;
   };
@@ -1874,6 +1907,10 @@ test('seedAttendanceRewardRecordsFromAudit 提升冲突的 historical 终态跳�
     const s = String(sql);
     if (s.includes('FROM audit_logs')) {
       const limit = Number(params[params.length - 1] || 500);
+      if (s.includes('actor_id IN')) {
+        const afterId = Number(params[params.length - 2] || 0);
+        return audits.filter((r) => r.id > afterId).slice(0, limit);
+      }
       if (s.includes('actor_id =')) {
         const userid = String(params[0] || '');
         const afterId = Number(params[2] || 0);
@@ -1978,8 +2015,6 @@ test('seedAttendanceRewardRecordsFromAudit 提升冲突的 historical 终态跳�
       'upsert:2026-12-26',
       'delete:2026-12-27',
       'reopen_max_per_day:2026-12-27',
-      'upsert:2026-12-26',
-      'reopen_max_per_day:2026-12-27',
     ]);
     const rec26 = db.state.records.find((r) => r.work_date === '2026-12-26' && r.check_time_ms === dec26CheckMs);
     assert.equal(rec26?.status, 'rewarded', '12-26 冲突的 historical 终态跳过必须被奖励审计提升为 rewarded');
@@ -2003,6 +2038,10 @@ test('seedAttendanceRewardRecordsFromAudit 提升冲突的 historical 终态跳�
   );
   blockedDb.all = async (sql, params = []) => {
     if (String(sql).includes('FROM audit_logs')) {
+      if (String(sql).includes('actor_id IN')) {
+        const afterId = Number(params[params.length - 2] || 0);
+        return audits.filter((a) => a.id > afterId);
+      }
       if (String(sql).includes('actor_id =')) {
         const userid = String(params[0] || '');
         const afterId = Number(params[2] || 0);
@@ -2879,8 +2918,119 @@ test('真实 SQL 数据库回归：验证 historical 冲突元数据修正、tes
       ['u11', '2026-12-27', u11Dec27],
     );
     assert.equal(u11Paid.status, 'rewarded', '清理错日奖励前必须先按 12-27 奖励审计恢复已支付打卡，不能先清 historical 再重开');
+
+    // 场景 10：actor_id 为空的旧核验审计仍须恢复 APPROVE
+    const u13Check = cstMs('2026-12-26T08:26:00');
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u13', '员工十三', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u13']);
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', NULL, '员工十三', 'approve', ?, ?)`,
+      [JSON.stringify({ userid: 'u13', workDate: '2026-12-26', checkTimeMs: u13Check, reason: 'skipped_approve_source', sourceType: 'APPROVE', timeResult: 'Normal', checkType: 'on_duty' }), Math.floor(cstMs('2026-12-27T08:40:00') / 1000)],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u13', '员工十三', 'partial', ?, ?)`,
+      [JSON.stringify({ userid: 'u13', workDate: '2026-12-26', checkTimeMs: u13Check, reason: 'department_not_allowed', timeResult: 'Normal' }), Math.floor(cstMs('2026-12-29T15:10:00') / 1000)],
+    );
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-29' });
+    const u13Row = await db.get(
+      'SELECT source_type FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u13', '2026-12-26', u13Check],
+    );
+    assert.equal(u13Row.source_type, 'APPROVE', 'actor_id 为空的旧 APPROVE 核验不得被二次扫描漏掉');
+
+    // 场景 11：historical max_per_day 之后若有 skipped_approve_source，名额空闲时不得重开成 pending
+    const u14Check = cstMs('2026-12-26T08:12:00');
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u14', '员工十四', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u14']);
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result,
+        status, skip_reason, notify_status
+      ) VALUES('u14', '员工十四', '2026-12-26', ?, 'on_duty', 'USER', 'Normal', 'skipped', 'max_per_day', 'historical')`,
+      [u14Check],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u14', '员工十四', 'limit', ?, ?)`,
+      [JSON.stringify({ userid: 'u14', workDate: '2026-12-26', checkTimeMs: u14Check, reason: 'max_per_day', sourceType: 'USER', timeResult: 'Normal', checkType: 'on_duty' }), Math.floor(cstMs('2026-12-26T09:00:00') / 1000)],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_skip', 'system', 'u14', '员工十四', 'approve', ?, ?)`,
+      [JSON.stringify({ userid: 'u14', workDate: '2026-12-26', checkTimeMs: u14Check, reason: 'skipped_approve_source', sourceType: 'APPROVE', timeResult: 'Normal', checkType: 'on_duty' }), Math.floor(cstMs('2026-12-26T10:00:00') / 1000)],
+    );
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
+    const u14Row = await db.get(
+      'SELECT status, skip_reason, source_type FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u14', '2026-12-26', u14Check],
+    );
+    assert.equal(u14Row.status, 'skipped');
+    assert.equal(u14Row.skip_reason, 'skipped_approve_source', '终态审批拒绝必须覆盖 historical max_per_day，不能在名额空闲时被重开');
+    assert.equal(u14Row.source_type, 'APPROVE');
   } finally {
     globalThis.fetch = origFetch;
+    await db.close();
+  }
+});
+
+test('已有支付审计的 historical 行在在线重判时必须恢复为 rewarded，不能清掉 historical 后再次发奖', async () => {
+  const db = await createRealSqlAttendanceDb();
+  try {
+    const settings = {
+      enabled: true,
+      testMode: false,
+      onlyCheckin: true,
+      workStartTime: '08:30',
+      lateGraceMinutes: 0,
+      maxPerDay: 1,
+      rewardMin: 5,
+      rewardMax: 5,
+      reason: '打卡奖励',
+      departmentMode: 'selected',
+      departmentIds: ['dept_allow'],
+    };
+    await db.run('INSERT INTO system_settings(key, value) VALUES(?, ?)', ['attendance_reward_settings', JSON.stringify(settings)]);
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u15', '员工十五', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u15']);
+    const checkTimeMs = cstMs('2026-12-26T08:18:00');
+    await db.run(
+      `INSERT INTO attendance_reward_records(
+        userid, user_name_snapshot, work_date, check_time_ms, check_type, source_type, time_result,
+        status, skip_reason, notify_status
+      ) VALUES('u15', '员工十五', '2026-12-26', ?, 'on_duty', 'USER', 'Normal', 'skipped', 'department_not_allowed', 'historical')`,
+      [checkTimeMs],
+    );
+    await db.run(
+      `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+       VALUES('attendance_reward', 'system', NULL, '员工十五', 'paid', ?, ?)`,
+      [JSON.stringify({ userid: 'u15', workDate: '2026-12-26', checkTimeMs, amount: 5, reason: '打卡奖励', sourceType: 'USER' }), Math.floor(cstMs('2026-12-26T09:00:00') / 1000)],
+    );
+    await handleAttendanceRecord(
+      db,
+      {},
+      settings,
+      { userId: 'u15', userCheckTime: checkTimeMs, checkType: 'OnDuty', sourceType: 'USER', timeResult: 'Normal' },
+      { eventSource: 'reconcile', notifyOnReward: false },
+    );
+    const restored = await db.get(
+      'SELECT status, notify_status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',
+      ['u15', '2026-12-26', checkTimeMs],
+    );
+    assert.equal(restored.status, 'rewarded', '在线重判前必须识别尚未回填的支付审计并恢复 rewarded');
+    assert.notEqual(restored.notify_status, 'historical');
+    const openSettings = { ...settings, departmentMode: 'all', departmentIds: [] };
+    await handleAttendanceRecord(
+      db,
+      {},
+      openSettings,
+      { userId: 'u15', userCheckTime: checkTimeMs, checkType: 'OnDuty', timeResult: 'Normal' },
+      { eventSource: 'reconcile', notifyOnReward: false },
+    );
+    const balance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u15']);
+    assert.equal(Number(balance.balance), 0, '已恢复的支付记录不得因部门放开再次发币');
+  } finally {
     await db.close();
   }
 });

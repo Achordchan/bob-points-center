@@ -397,14 +397,38 @@ export async function lockAttendanceRewardSlot(tx, normalized) {
   );
 }
 
+async function findPaidAttendanceAudit(db, userid, checkTimeMs) {
+  if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return null;
+  const rows = await db.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type = 'attendance_reward'
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+      ORDER BY id ASC`,
+    [userid],
+  );
+  let paid = null;
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== userid || Number(parsed.checkTimeMs) !== Number(checkTimeMs)) continue;
+    if (parsed.incoming.status !== 'rewarded') continue;
+    paid = parsed.incoming;
+  }
+  return paid;
+}
+
 async function finalizeAttendanceRecord(tx, recordId, fields) {
   const nextFields = { ...(fields || {}) };
   if (!Object.prototype.hasOwnProperty.call(nextFields, 'notify_status') && typeof tx?.get === 'function') {
     const current = await tx.get(
-      'SELECT notify_status FROM attendance_reward_records WHERE id = ? LIMIT 1',
+      'SELECT userid, check_time_ms, notify_status FROM attendance_reward_records WHERE id = ? LIMIT 1',
       [recordId],
     );
-    if (String(current?.notify_status || '') === 'historical') nextFields.notify_status = null;
+    if (String(current?.notify_status || '') === 'historical') {
+      const paid = await findPaidAttendanceAudit(tx, current?.userid, current?.check_time_ms);
+      // 已有支付审计时保留 historical，交给回填提升为 rewarded，避免在线跳过把已支付打卡变成可再次发奖。
+      if (!paid) nextFields.notify_status = null;
+    }
   }
   const keys = Object.keys(nextFields);
   if (!keys.length) return;
@@ -536,6 +560,41 @@ export async function handleAttendanceRecord(
     // 与历史回填保持同一锁序：先拿工作日 advisory lock，再锁打卡行，避免和 seed 并发时死锁。
     await lockAttendanceRewardSlot(tx, normalized);
     const existing = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
+    if (existing && String(existing.notify_status || '') === 'historical') {
+      const paid = await findPaidAttendanceAudit(tx, existing.userid, existing.check_time_ms);
+      if (paid) {
+        await tx.run(
+          `UPDATE attendance_reward_records
+              SET status = 'rewarded',
+                  skip_reason = NULL,
+                  reward_amount = COALESCE(?, reward_amount),
+                  reward_reason = COALESCE(?, reward_reason),
+                  source_type = COALESCE(NULLIF(?, ''), source_type),
+                  time_result = COALESCE(NULLIF(?, ''), time_result),
+                  check_type = COALESCE(NULLIF(?, ''), check_type),
+                  notify_status = NULL,
+                  updated_at = unixepoch()
+            WHERE id = ?
+              AND notify_status = 'historical'`,
+          [
+            paid.reward_amount,
+            paid.reward_reason,
+            paid.source_type || '',
+            paid.time_result || '',
+            paid.check_type || '',
+            existing.id,
+          ],
+        );
+        return {
+          ok: true,
+          reused: true,
+          status: 'rewarded',
+          recordId: existing.id,
+          amount: paid.reward_amount,
+          rewardReason: paid.reward_reason,
+        };
+      }
+    }
     // 重判已有记录时保留先前已核验落库的 source_type / time_result / check_type（如 APPROVE / NotSigned / OffDuty），
     // 防止后续不带来源或类型元数据的事件覆盖或绕过已确认的拦截。
     const persistedSourceType = existing?.source_type ? String(existing.source_type).trim() : '';
@@ -1151,11 +1210,12 @@ export async function reconcileAttendanceRewards(db, cfg, { date, userids, notif
 }
 
 function auditSeedPriority(status, skipReason) {
-  if (status === 'rewarded') return 3;
+  if (status === 'rewarded') return 4;
   if (status === 'test_passed') return 0;
   if (skipReason === 'deferred_stream_source_check') return 1;
   if (skipReason === 'department_not_allowed' || skipReason === 'deferred_late_offset_pending') return 0;
-  return 2; // 终态跳过（如 skipped_approve_source / skipped_late_offset / skipped_late 等）
+  if (skipReason === 'max_per_day') return 2;
+  return 3; // 终态跳过（如 skipped_approve_source / skipped_late_offset / skipped_late 等）
 }
 
 function seedFieldIsNewer(nextTs, nextId, prevTs, prevId) {
@@ -1244,8 +1304,9 @@ function findSeedCandidateByPunch(candidatesByKey, misdatedCandidatesByKey, disc
 }
 
 const SEED_RANK_SQL = (alias) => `CASE
-  WHEN ${alias}.status = 'rewarded' THEN 3
-  WHEN ${alias}.status = 'skipped' AND COALESCE(${alias}.skip_reason, '') NOT IN ('', 'department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check') THEN 2
+  WHEN ${alias}.status = 'rewarded' THEN 4
+  WHEN ${alias}.status = 'skipped' AND COALESCE(${alias}.skip_reason, '') = 'max_per_day' THEN 2
+  WHEN ${alias}.status = 'skipped' AND COALESCE(${alias}.skip_reason, '') NOT IN ('', 'department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check', 'max_per_day') THEN 3
   WHEN ${alias}.status = 'skipped' AND ${alias}.skip_reason = 'deferred_stream_source_check' THEN 1
   ELSE 0
 END`;
@@ -1419,7 +1480,7 @@ async function restoreRewardAuditsForUserDate(db, { userid, workDate }) {
     sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
          FROM audit_logs
         WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
-          AND actor_id = ?
+          AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
           AND created_at >= ?
           AND id > ?
         ORDER BY id ASC
@@ -1514,18 +1575,35 @@ async function scanSeedAuditPages(db, { sql, paramsForPage, limit, onRows }) {
   }
 }
 
-async function persistSeedCandidate(db, candidate) {
-  const lockDates = [...new Set([candidate.work_date, ...candidate.misdatedWorkDates].filter(Boolean))].sort();
+async function persistSeedCandidates(db, candidates) {
+  const groups = new Map();
+  for (const candidate of candidates) {
+    const key = `${candidate.userid}:${candidate.work_date}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(candidate);
+  }
   const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
-  await runInTx(async (tx) => {
-    if (typeof tx?.exec === 'function') {
-      for (const workDate of lockDates) {
-        // eslint-disable-next-line no-await-in-loop
-        await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: workDate });
+  for (const group of groups.values()) {
+    const userid = group[0]?.userid;
+    const lockDates = [...new Set(group.flatMap((candidate) => [candidate.work_date, ...candidate.misdatedWorkDates].filter(Boolean)))].sort();
+    const ordered = [...group].sort((a, b) => {
+      const rank = (item) => (item.status === 'rewarded' ? 0 : 1);
+      return rank(a) - rank(b);
+    });
+    // eslint-disable-next-line no-await-in-loop
+    await runInTx(async (tx) => {
+      if (typeof tx?.exec === 'function') {
+        for (const workDate of lockDates) {
+          // eslint-disable-next-line no-await-in-loop
+          await lockAttendanceRewardSlot(tx, { userid, work_date: workDate });
+        }
       }
-    }
-    await upsertSeedCandidate(tx, candidate);
-  });
+      for (const candidate of ordered) {
+        // eslint-disable-next-line no-await-in-loop
+        await upsertSeedCandidate(tx, candidate);
+      }
+    });
+  }
 }
 
 export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize = AUDIT_SEED_PAGE_SIZE } = {}) {
@@ -1617,39 +1695,48 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
 
   if (discoveredPunches.size > 0) {
     const discoveredUsers = [...new Set([...discoveredPunches.values()].map((item) => item.userid))];
+    const discoveredPunchTimes = [...new Set([...discoveredPunches.values()].map((item) => Number(item.checkTimeMs)).filter((value) => Number.isFinite(value) && value > 0))];
     let verifyLowerBoundTs = lowerBoundTs;
     for (const punch of discoveredPunches.values()) {
       const punchRange = getDateRange(punch.workDate || range.date);
       verifyLowerBoundTs = Math.min(verifyLowerBoundTs, punchRange.fromTs - 86400);
     }
     const userPlaceholders = discoveredUsers.map(() => '?').join(', ');
-    await scanSeedAuditPages(db, {
-      sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
-           FROM audit_logs
-          WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
-            AND actor_id IN (${userPlaceholders})
-            AND created_at >= ?
-            AND id > ?
-          ORDER BY id ASC
-          LIMIT ?`,
-      limit,
-      paramsForPage: (lastId, pageLimit) => [...discoveredUsers, verifyLowerBoundTs, lastId, pageLimit],
-      onRows: (auditRows) => {
-        for (const row of auditRows) {
-          const parsed = parseSeedAuditRow(row);
-          if (!parsed) continue;
-          if (!discoveredPunches.has(`${parsed.userid}:${parsed.checkTimeMs}`)) continue;
-          ingestParsed(parsed, { allowExistingPunch: true });
-        }
-      },
-    });
+    const punchBatchSize = 40;
+    for (let offset = 0; offset < discoveredPunchTimes.length; offset += punchBatchSize) {
+      const punchBatch = discoveredPunchTimes.slice(offset, offset + punchBatchSize);
+      const punchPredicates = punchBatch.map(() => '(payload LIKE ? OR payload LIKE ?)').join(' OR ');
+      const punchParams = punchBatch.flatMap((checkTimeMs) => [
+        `%"checkTimeMs":${checkTimeMs}%`,
+        `%"checkTimeMs": ${checkTimeMs}%`,
+      ]);
+      // eslint-disable-next-line no-await-in-loop
+      await scanSeedAuditPages(db, {
+        sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+             FROM audit_logs
+            WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+              AND (actor_id IN (${userPlaceholders}) OR actor_id IS NULL OR actor_id = '')
+              AND (${punchPredicates})
+              AND created_at >= ?
+              AND id > ?
+            ORDER BY id ASC
+            LIMIT ?`,
+        limit,
+        paramsForPage: (lastId, pageLimit) => [...discoveredUsers, ...punchParams, verifyLowerBoundTs, lastId, pageLimit],
+        onRows: (auditRows) => {
+          for (const row of auditRows) {
+            const parsed = parseSeedAuditRow(row);
+            if (!parsed) continue;
+            if (!discoveredPunches.has(`${parsed.userid}:${parsed.checkTimeMs}`)) continue;
+            ingestParsed(parsed, { allowExistingPunch: true });
+          }
+        },
+      });
+    }
   }
 
   const allCandidates = [...candidatesByKey.values(), ...misdatedCandidatesByKey.values()];
-  for (const candidate of allCandidates) {
-    // eslint-disable-next-line no-await-in-loop
-    await persistSeedCandidate(db, candidate);
-  }
+  await persistSeedCandidates(db, allCandidates);
 
   for (const candidate of allCandidates) {
     for (const misdatedWorkDate of candidate.misdatedWorkDates) {
@@ -1678,6 +1765,15 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
       if (typeof tx?.exec === 'function') {
         await lockAttendanceRewardSlot(tx, { userid: slot.userid, work_date: slot.workDate });
       }
+      const limitRow = typeof tx?.get === 'function'
+        ? await tx.get(
+          `SELECT id FROM attendance_reward_records
+            WHERE userid = ? AND work_date = ? AND status = 'skipped' AND skip_reason = 'max_per_day'
+            LIMIT 1`,
+          [slot.userid, slot.workDate],
+        )
+        : null;
+      if (!limitRow?.id) return;
       await restoreRewardAuditsForUserDate(tx, {
         userid: slot.userid,
         workDate: slot.workDate,
