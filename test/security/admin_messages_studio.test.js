@@ -653,8 +653,9 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let notifyLoadMode = 'fail';
   let notifyTitlePrefix = '标题';
   let failNextGroupGet = false;
-  let emptyNextGroupGet = false;
-  let emptyNextGroupPostData = false;
+  let customNextGroupGetData = null;
+  let customNextGroupPostData = null;
+  let customNextPresetPostData = null;
   const savedPayloads = [];
   const searchDeferreds = new Map();
   let presetResponseQueue = [];
@@ -700,6 +701,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     async api(url, opts = {}) {
       if (url === '/admin/settings/notify' && !opts.method) {
         if (notifyLoadMode === 'fail') throw new Error('notify load failed');
+        if (notifyLoadMode === 'empty_templates') return { ok: true, data: { enabled: true, templates: {} } };
         const cur = await getNotifySettings(notifyDb);
         if (notifyTitlePrefix !== '标题') {
           const nextTpls = { ...cur.templates };
@@ -718,18 +720,20 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
           failNextGroupGet = false;
           throw new Error('post-save reload failed');
         }
-        if (emptyNextGroupGet) {
-          emptyNextGroupGet = false;
-          return { ok: true, data: {} };
+        if (customNextGroupGetData !== null) {
+          const payload = customNextGroupGetData;
+          customNextGroupGetData = null;
+          return { ok: true, data: payload };
         }
         return { data: toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
       }
       if (url === '/admin/settings/group-card' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
         const saved = await saveGroupCardSettings(groupDb, opts.body);
-        if (emptyNextGroupPostData) {
-          emptyNextGroupPostData = false;
-          return { ok: true, data: {} };
+        if (customNextGroupPostData !== null) {
+          const payload = customNextGroupPostData;
+          customNextGroupPostData = null;
+          return { ok: true, data: payload };
         }
         return { ok: true, data: toFrontendGroupCard(saved) };
       }
@@ -737,10 +741,15 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         const queued = presetResponseQueue.shift();
         if (queued) {
           await saveGroupCardSettings(groupDb, queued);
-          return { ok: true, data: toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
+        } else {
+          await upsertGroupCardPreset(groupDb, opts.body);
         }
-        const saved = await upsertGroupCardPreset(groupDb, opts.body);
-        return { ok: true, data: toFrontendGroupCard(saved) };
+        if (customNextPresetPostData !== null) {
+          const payload = customNextPresetPostData;
+          customNextPresetPostData = null;
+          return { ok: true, data: payload };
+        }
+        return { ok: true, data: toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
       }
       if (url.startsWith('/admin/users?')) {
         const keyword = new URLSearchParams(url.split('?')[1]).get('keyword');
@@ -805,6 +814,17 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     const disabledTestBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
     assert.equal(disabledSaveBtn.disabled, true, 'save button must be disabled before config loads');
     assert.equal(disabledTestBtn.disabled, true, 'test button must be disabled before config loads');
+
+    // 1a) 私聊通知返回嵌套空 templates: {} 时必须视为不完整响应，不得解锁保存与测试
+    notifyLoadMode = 'empty_templates';
+    const reloadBtnEmpty = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    await clickNode(reloadBtnEmpty);
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('配置响应不完整'))[0],
+      'incomplete notify templates rejected',
+    );
+    assert.equal(findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true);
+    assert.equal(findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0].disabled, true);
 
     // 恢复加载并真实点击 {{amount}} 变量胶囊插入到正文，验证提交载荷
     notifyLoadMode = 'ok';
@@ -1313,17 +1333,97 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     const closeDrawer7Btn = findNodes(drawer7, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closeDrawer7Btn);
 
-    // 测试 POST 返回不完整空对象 {} 且 follow-up GET 也返回空对象 {}：必须保持未加载锁定状态禁止发送测试与保存
-    emptyNextGroupPostData = true;
-    emptyNextGroupGet = true;
-    const saveGroupIncompleteBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
-    await clickNode(saveGroupIncompleteBtn);
-    await waitFor(() => savedPayloads.length === 8, 'incomplete save posted');
+    // 6) 局部写入（抽屉保存、删除预设、钉钉选群）返回不完整响应时：
+    //    a) 抽屉保存返回不完整对象，后续 GET 成功恢复时必须保留主编辑器未保存模板草稿
+    const manualTitleForRecovery = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(manualTitleForRecovery.getAttribute('data-change-id'))({ target: { value: '恢复期间必须保留的草稿' } });
+    });
+    const drawerOpenBtn8 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenBtn8);
+    const drawer8 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for incomplete channel save recovery',
+    );
+    const titleKey8 = findNodes(
+      findNodes(drawer8, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(titleKey8.getAttribute('data-change-id'))({ target: { value: 'recovered_title_key' } });
+    });
+    customNextGroupPostData = { enabled: true, templates: {}, channel: {} };
+    const saveChannelBtn8 = findNodes(drawer8, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveChannelBtn8);
+    await waitFor(
+      () => savedPayloads.length === 8 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'drawer save recovered via authoritative GET',
+    );
+    const manualTitleAfterDrawerRecovery = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(manualTitleAfterDrawerRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete drawer save recovery');
+
+    //    b) 删除预设返回不完整对象，后续 GET 成功恢复时同样必须保留未保存模板草稿
+    await upsertGroupCardPreset(groupDb, { name: '待删恢复群', openConversationId: 'cid_del_recover' });
+    const drawerOpenBtn9 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenBtn9);
+    const drawer9 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for incomplete preset delete recovery',
+    );
+    const managePresetBtn9 = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0];
+    await clickNode(managePresetBtn9);
+    const presetModal9 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+      'preset modal opened for incomplete delete recovery',
+    );
+    customNextGroupPostData = { enabled: true, templates: {}, channel: {} };
+    const deletePresetBtn9 = findNodes(presetModal9, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0];
+    let deletePresetPromise9;
+    await React.act(async () => {
+      deletePresetPromise9 = clicks.get(deletePresetBtn9.getAttribute('data-click-id'))();
+    });
+    const confirmDelete9 = globalThis.__MSG_TEST__.confirms[3];
+    await React.act(async () => {
+      confirmDelete9.onOk();
+      await deletePresetPromise9;
+    });
+    await waitFor(
+      () => savedPayloads.length === 9 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'preset delete recovered via authoritative GET',
+    );
+    const manualTitleAfterDeleteRecovery = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(manualTitleAfterDeleteRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete preset delete recovery');
+
+    //    c) 钉钉选群返回不完整对象 {} 且恢复 GET 也返回嵌套空结构 { enabled: true, templates: {}, channel: {} }：
+    //       不得捏造基线或解锁测试，必须保持未加载锁定态
+    const drawerOpenBtn10 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenBtn10);
+    const drawer10 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for incomplete dingtalk preset response check',
+    );
+    dingtalkChatQueue.push({ openConversationId: 'cid_incomplete_dd', title: '不完整响应群', chatType: 'group' });
+    customNextPresetPostData = {};
+    customNextGroupGetData = { enabled: true, templates: {}, channel: {}, channelPresets: [] };
+    const pickGroupBtn10 = findNodes(drawer10, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
+    await clickNode(pickGroupBtn10);
+    await waitFor(
+      () => getGroupPanel().textContent.includes('配置未获取'),
+      'incomplete dingtalk preset response and incomplete recovery GET must lock editor',
+    );
     const testBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
     const saveBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0];
-    assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled when POST and reload return incomplete {} payload');
-    assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled when POST and reload return incomplete {} payload');
-    assert.ok(getGroupPanel().textContent.includes('配置未获取'), 'incomplete payload must keep editor in unloaded state');
+    assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled after incomplete preset response + incomplete nested reload');
+    assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled after incomplete preset response + incomplete nested reload');
   } finally {
     try {
       await React.act(async () => {
