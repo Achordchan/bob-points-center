@@ -579,15 +579,15 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     'effective target must switch to remaining preset when deleting env-inherited preset',
   );
 
-  // 仅剩最后一个预设且环境变量有默认目标群时，拒绝删除并保持原预设完整
+  // 仅剩最后一个预设且环境变量有默认目标群时，拒绝删除（409 冲突）并保持原预设完整
   await assert.rejects(
     () => saveGroupCardSettings(
       inheritedDb,
       { mode: 'delete_preset', openConversationId: 'cid_backup' },
       { fallbackOpenConversationId: 'cid_env' },
     ),
-    (err) => err?.statusCode === 400 && String(err?.message || '').includes('替代目标群'),
-    'deleting the last active preset when env fallback exists must be rejected with 400',
+    (err) => err?.statusCode === 409 && String(err?.message || '').includes('替代目标群'),
+    'deleting the last active preset when env fallback exists must be rejected with 409',
   );
   const stillHasBackup = await getGroupCardSettings(inheritedDb);
   assert.deepEqual(stillHasBackup.channelPresets.map((p) => p.openConversationId), ['cid_backup']);
@@ -610,7 +610,7 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
       { mode: 'delete_preset', openConversationId: 'cid_env' },
       { fallbackOpenConversationId: 'cid_env' },
     ),
-    (err) => err?.statusCode === 400,
+    (err) => err?.statusCode === 409,
     'deleting last env-inherited preset must be rejected instead of silently continuing delivery',
   );
   assert.equal(
@@ -657,6 +657,9 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let notifyLoadMode = 'fail';
   let notifyTitlePrefix = '标题';
   let failNextGroupGet = false;
+  let deferredNextGroupGet = null;
+  let deferredNextPresetPost = null;
+  let groupFallbackOpenConversationId = '';
   let dropBeforeNextGroupPost = false;
   let dropAfterNextGroupPost = false;
   let customNextGroupGetData = null;
@@ -725,6 +728,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         return { ok: true, data: saved };
       }
       if (url === '/admin/settings/group-card' && !opts.method) {
+        if (deferredNextGroupGet) {
+          const d = deferredNextGroupGet;
+          deferredNextGroupGet = null;
+          await d.promise;
+        }
         if (failNextGroupGet) {
           failNextGroupGet = false;
           throw new Error('post-save reload failed');
@@ -742,7 +750,9 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
           dropBeforeNextGroupPost = false;
           throw new TypeError('Failed to fetch');
         }
-        const saved = await saveGroupCardSettings(groupDb, opts.body);
+        const saved = await saveGroupCardSettings(groupDb, opts.body, {
+          fallbackOpenConversationId: groupFallbackOpenConversationId,
+        });
         if (dropAfterNextGroupPost) {
           dropAfterNextGroupPost = false;
           throw new TypeError('Failed to fetch');
@@ -755,6 +765,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         return { ok: true, data: toFrontendGroupCard(saved) };
       }
       if (url === '/admin/settings/group-card/preset' && opts.method === 'POST') {
+        if (deferredNextPresetPost) {
+          const d = deferredNextPresetPost;
+          deferredNextPresetPost = null;
+          await d.promise;
+        }
         const queued = presetResponseQueue.shift();
         if (queued) {
           await saveGroupCardSettings(groupDb, queued);
@@ -1724,6 +1739,172 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await waitFor(() => savedPayloads.length === 15, 'reverted enabled saved after ambiguous recovery');
     assert.equal(savedPayloads[14].body.enabled, true, 'reverting field after ambiguous template save recovery must emit delta patch');
     assert.equal((await getGroupCardSettings(groupDb)).enabled, true);
+
+    // 10) 本轮四个并发/边界回归场景：
+    //     a) 未提交的预设删除发生传输中断（服务端仍保留预设 B）：恢复后应保留抽屉内对 B 的未保存选中状态
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [
+        { name: '群A', openConversationId: 'cid_a' },
+        { name: '群B', openConversationId: 'cid_b' },
+      ],
+      channel: { openConversationId: 'cid_a', broadcastAll: false },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    const refreshR14Btn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0];
+    await clickNode(refreshR14Btn);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：群A'), 'loaded group A and B');
+    const drawerOpenR14Btn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenR14Btn);
+    const drawerR14 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for r14 tests',
+    );
+    const presetSelectR14 = findNodes(drawerR14, (n) => n.getAttribute('data-testid') === 'select')[0];
+    await React.act(async () => {
+      clicks.get(presetSelectR14.getAttribute('data-change-id'))('cid_b');
+    });
+    assert.ok(getGroupPanel().textContent.includes('目标群：群B'));
+    const managePresetR14Btn = findNodes(drawerR14, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0];
+    await clickNode(managePresetR14Btn);
+    const presetModalR14 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+      'preset modal opened for uncommitted delete check',
+    );
+    // 点删除群B（第二项），但请求未到服务端即断开连接
+    dropBeforeNextGroupPost = true;
+    const deleteBBtn = findNodes(presetModalR14, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[1];
+    const confirmsBeforeUncommittedDel = globalThis.__MSG_TEST__.confirms.length;
+    let uncommittedDelPromise;
+    await React.act(async () => {
+      uncommittedDelPromise = clicks.get(deleteBBtn.getAttribute('data-click-id'))();
+    });
+    await React.act(async () => {
+      globalThis.__MSG_TEST__.confirms[confirmsBeforeUncommittedDel].onOk();
+      await uncommittedDelPromise;
+    });
+    assert.ok(
+      getGroupPanel().textContent.includes('目标群：群B'),
+      'uncommitted delete_preset transport failure must preserve local selection of B when B still exists on server',
+    );
+
+    //     b) 另一位管理员并发激活 B 并删除 A，且环境变量有默认群；本地尝试删除 B 触发 409 冲突：
+    //        必须自动刷新权威配置将界面从旧 A 更新为 B
+    groupFallbackOpenConversationId = 'cid_env_fallback';
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [{ name: '群B', openConversationId: 'cid_b' }],
+      channel: { openConversationId: 'cid_b', broadcastAll: false },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    const deleteB409Btn = findNodes(presetModalR14, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[1];
+    const confirmsBefore409Del = globalThis.__MSG_TEST__.confirms.length;
+    let del409Promise;
+    await React.act(async () => {
+      del409Promise = clicks.get(deleteB409Btn.getAttribute('data-click-id'))();
+    });
+    await React.act(async () => {
+      globalThis.__MSG_TEST__.confirms[confirmsBefore409Del].onOk();
+      await del409Promise;
+    });
+    groupFallbackOpenConversationId = '';
+    const closePresetModalR14 = findNodes(presetModalR14, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closePresetModalR14);
+    const closeDrawerR14After409 = findNodes(drawerR14, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closeDrawerR14After409);
+    assert.ok(
+      getGroupPanel().textContent.includes('目标群：群B'),
+      '409 on last-active-preset deletion must refresh authoritative target B before closing drawer',
+    );
+
+    //     c) 抽屉内发起普通重载 GET 期间用户关闭抽屉：GET 返回后必须保留未保存模板草稿，同时应用权威群配置
+    const manualTitleR14 = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(manualTitleR14.getAttribute('data-change-id'))({ target: { value: '抽屉重载关闭期间的模板草稿' } });
+    });
+    failNextGroupGet = true;
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert')[0],
+      'refresh error alert for drawer reload cancel test',
+    );
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerCancelReload = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for in-flight reload cancellation test',
+    );
+    const inFlightReload = createDeferred();
+    deferredNextGroupGet = inFlightReload;
+    const retryInsideDrawerBtn = findNodes(drawerCancelReload, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    let inFlightReloadPromise;
+    await React.act(async () => {
+      inFlightReloadPromise = clicks.get(retryInsideDrawerBtn.getAttribute('data-click-id'))();
+    });
+    // 重载 GET 尚未返回时关闭抽屉
+    await clickNode(findNodes(drawerCancelReload, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    await React.act(async () => {
+      inFlightReload.resolve();
+      await inFlightReloadPromise;
+    });
+    const manualTitleAfterCancelReload = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(
+      manualTitleAfterCancelReload.value,
+      '抽屉重载关闭期间的模板草稿',
+      'closing drawer during in-drawer reload must preserve unsaved template draft',
+    );
+
+    //     d) 钉钉选群已确认且 POST 正在执行期间切走 Tab：
+    //        POST 完成后必须释放 selectingGroup 锁并自动关闭抽屉，切回 group Tab 时编辑/保存/刷新均恢复可用
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerPostInFlight = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for deferred preset POST tab-switch test',
+    );
+    dingtalkChatQueue.push({ openConversationId: 'cid_post_inflight', title: '提交中切Tab群', chatType: 'group' });
+    const deferredPost = createDeferred();
+    deferredNextPresetPost = deferredPost;
+    const pickInFlightBtn = findNodes(drawerPostInFlight, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
+    const confirmsBeforeInFlightPost = globalThis.__MSG_TEST__.confirms.length;
+    let inFlightPostPromise;
+    await React.act(async () => {
+      inFlightPostPromise = clicks.get(pickInFlightBtn.getAttribute('data-click-id'))();
+    });
+    const confirmInFlight = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeInFlightPost],
+      'activation confirm for deferred POST test',
+    );
+    await React.act(async () => {
+      confirmInFlight.onOk();
+    });
+    // POST 挂起期间切到 notify Tab
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    // POST 完成后应释放锁并自动关闭抽屉
+    await React.act(async () => {
+      deferredPost.resolve();
+      await inFlightPostPromise;
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+      'drawer must auto-close once deferred preset POST finishes while tab is inactive',
+    );
+    // 切回 group Tab：目标群已同步且保存/刷新按钮不再被锁死
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：提交中切Tab群')
+        && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled
+        && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新')[0].disabled,
+      'group tab must be unlocked and synced after returning from deferred preset POST',
+    );
   } finally {
     try {
       await React.act(async () => {

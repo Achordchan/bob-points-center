@@ -772,7 +772,10 @@ function SettingsEditor({
 
     const currentChannel = form.getFieldValue('channel') || {};
     const draftChannelId = String(currentChannel.openConversationId || '').trim();
-    const deletedDraftTarget = Boolean(deletedPresetId) && (draftChannelId === deletedPresetId || selectedChannelPreset === deletedPresetId);
+    const presetActuallyDeleted = Boolean(deletedPresetId)
+      && !presets.some((item) => item.openConversationId === deletedPresetId);
+    const deletedDraftTarget = presetActuallyDeleted
+      && (draftChannelId === deletedPresetId || selectedChannelPreset === deletedPresetId);
     const isNamedPresetDraft = Boolean(selectedChannelPreset) && selectedChannelPreset !== CUSTOM_CHANNEL_PRESET;
     const namedPresetStillExists = isNamedPresetDraft
       && presets.some((item) => item.openConversationId === selectedChannelPreset);
@@ -835,9 +838,11 @@ function SettingsEditor({
     return load({ allowDuringWrite: true });
   };
 
-  const load = async ({ allowDuringWrite = false } = {}) => {
+  const load = async ({ allowDuringWrite = false, preserveTemplateDrafts = false } = {}) => {
     if (!allowDuringWrite && (savingRef.current || resetting || selectingGroupRef.current)) return false;
     const reqId = ++loadReqIdRef.current;
+    const startedFromDrawer = Boolean(withChannel && (preserveTemplateDrafts || channelBackupRef.current));
+    const preLoadBaseline = lastSavedDataRef.current;
     setLoading(true);
     setLoadError('');
     try {
@@ -864,12 +869,15 @@ function SettingsEditor({
             applyAuthoritativeChannelReplace(nextData);
           }
         }
-      } else if (withChannel && channelBackupRef.current) {
-        const prevBaseline = lastSavedDataRef.current;
-        const replacedFields = reconcileTemplatesAndEnabled(form, nextData, prevBaseline);
+      } else if (startedFromDrawer) {
+        const replacedFields = reconcileTemplatesAndEnabled(form, nextData, preLoadBaseline);
         clearActiveFieldIfReplaced(replacedFields);
         lastSavedDataRef.current = nextData;
-        applyReconciledPresetDelete(nextData, '');
+        if (channelBackupRef.current) {
+          applyReconciledPresetDelete(nextData, '');
+        } else {
+          applyAuthoritativeChannelReplace(nextData);
+        }
       } else {
         applyLoadedConfig(nextData);
       }
@@ -1129,9 +1137,14 @@ function SettingsEditor({
         },
       });
     } catch (err) {
-      if (isAmbiguousWriteError(err)) {
+      const status = Number(err?.status ?? err?.statusCode);
+      if (status === 409 || isAmbiguousWriteError(err)) {
         message.error(err?.message || '删除群预设状态未知，正在重新同步配置');
-        await startPartialWriteRecovery({ prevBaseline, kind: 'preset_delete', deletedPresetId });
+        await startPartialWriteRecovery({
+          prevBaseline,
+          kind: 'preset_delete',
+          deletedPresetId: status === 409 ? '' : deletedPresetId,
+        });
         return false;
       }
       throw err;
@@ -1203,6 +1216,7 @@ function SettingsEditor({
     selectingGroupRef.current = true;
     setSelectingGroup(true);
     const pickGen = ++pickGenRef.current;
+    let ownsWriteLock = false;
     try {
       const { dd, cfg } = await initDingtalkJsapi(['chooseChat', 'biz.chat.chooseChat']);
       if (pickGen !== pickGenRef.current || !activeRef.current || !mountedRef.current) return;
@@ -1269,6 +1283,7 @@ function SettingsEditor({
       const conversationMeta = getRawConversation(selected);
       const prevBaseline = lastSavedDataRef.current;
       let data;
+      ownsWriteLock = true;
       postingGroupPickRef.current = true;
       try {
         data = await api('/admin/settings/group-card/preset', {
@@ -1303,11 +1318,15 @@ function SettingsEditor({
       applyReconciledGroupPick(savedPresetData);
       message.success('已保存群预设并立即启用为当前目标群（未保存的接收人等配置需点击“保存配置”生效）');
     } catch (err) {
-      if (pickGen === pickGenRef.current && String(err?.message || '') !== 'cancel') {
+      if ((ownsWriteLock || pickGen === pickGenRef.current) && String(err?.message || '') !== 'cancel') {
         message.error(err?.message || '选择群聊失败');
       }
     } finally {
-      if (pickGen === pickGenRef.current) {
+      if (ownsWriteLock) {
+        postingGroupPickRef.current = false;
+        selectingGroupRef.current = false;
+        setSelectingGroup(false);
+      } else if (pickGen === pickGenRef.current) {
         selectingGroupRef.current = false;
         setSelectingGroup(false);
       }
@@ -1502,7 +1521,7 @@ function SettingsEditor({
                 showIcon
                 style={{ marginBottom: 12 }}
                 message={`配置加载失败：${loadError}`}
-                action={<Button size="small" loading={loading} disabled={saving || resetting || selectingGroup} onClick={() => load()}>重新加载</Button>}
+                action={<Button size="small" loading={loading} disabled={saving || resetting || selectingGroup} onClick={() => load({ preserveTemplateDrafts: true })}>重新加载</Button>}
               />
             )}
             <div className="product-form-section">
@@ -1604,7 +1623,7 @@ function SettingsEditor({
               showIcon
               style={{ marginBottom: 12 }}
               message={`配置加载失败：${loadError}`}
-              action={<Button size="small" loading={loading} disabled={saving || resetting || selectingGroup} onClick={() => load()}>重新加载</Button>}
+              action={<Button size="small" loading={loading} disabled={saving || resetting || selectingGroup} onClick={() => load({ preserveTemplateDrafts: true })}>重新加载</Button>}
             />
           )}
           {channelPresets.length ? (

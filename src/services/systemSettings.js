@@ -582,7 +582,7 @@ export async function saveGroupCardSettings(db, input, options = {}) {
       const effectiveChannelId = persistedChannelId || fallbackChannelId;
       if (effectiveChannelId === targetId && !nextPresets[0]?.openConversationId && fallbackChannelId) {
         const err = new Error('当前环境变量配置了默认目标群，请先添加或切换替代目标群后再删除最后一个预设');
-        err.statusCode = 400;
+        err.statusCode = 409;
         throw err;
       }
       const nextChannelId = effectiveChannelId === targetId
