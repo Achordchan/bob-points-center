@@ -1934,6 +1934,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(manualTitleAfterDrawerRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive failed recovery GET and retry');
 
     //    b) 删除预设：确认框必须明确提示删除生效目标群会立即切换推送目标；返回不完整响应恢复时同时保留模板草稿与抽屉内本地 recipients 编辑
+    const closeDrawer8Btn = findNodes(drawer8, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closeDrawer8Btn);
     await upsertGroupCardPreset(groupDb, { name: '待删恢复群', openConversationId: 'cid_del_recover' });
     const refreshAfterRecoverActivate = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0];
     await clickNode(refreshAfterRecoverActivate);
@@ -1941,6 +1943,13 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => getGroupPanel().textContent.includes('目标群：待删恢复群'),
       'editor must show the newly activated preset before deletion recovery',
     );
+    const manualTitleForDeleteRecovery = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(manualTitleForDeleteRecovery.getAttribute('data-change-id'))({ target: { value: '恢复期间必须保留的草稿' } });
+    });
     const drawerOpenBtn9 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
     await clickNode(drawerOpenBtn9);
     const drawer9 = await waitFor(
