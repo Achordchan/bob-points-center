@@ -318,8 +318,51 @@ export async function getNotifySettings(db) {
   }
 }
 
+function mergeTemplatePatch(currentTemplates, incomingTemplates) {
+  const merged = { ...(currentTemplates || {}) };
+  if (!incomingTemplates || typeof incomingTemplates !== 'object') return merged;
+  for (const [tplKey, patchTpl] of Object.entries(incomingTemplates)) {
+    if (!patchTpl || typeof patchTpl !== 'object') continue;
+    merged[tplKey] = {
+      ...(merged[tplKey] || {}),
+      ...patchTpl,
+    };
+  }
+  return merged;
+}
+
 export async function saveNotifySettings(db, input) {
   if (!db) return DEFAULT_NOTIFY_SETTINGS;
+  const mode = String(input?.mode || '').trim();
+  if (mode === 'templates') {
+    const run = async (tx, locked) => {
+      if (locked) {
+        await tx.exec(
+          'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO NOTHING',
+          ['notify_settings', JSON.stringify(DEFAULT_NOTIFY_SETTINGS)],
+        );
+      }
+      const sql = locked
+        ? 'SELECT value FROM system_settings WHERE key = ? LIMIT 1 FOR UPDATE'
+        : 'SELECT value FROM system_settings WHERE key = ? LIMIT 1';
+      const row = await tx.get(sql, ['notify_settings']);
+      let current = DEFAULT_NOTIFY_SETTINGS;
+      if (row?.value) {
+        try { current = normalizeNotifySettings(JSON.parse(String(row.value))); } catch { current = DEFAULT_NOTIFY_SETTINGS; }
+      }
+      const normalized = normalizeNotifySettings({
+        ...current,
+        enabled: input?.enabled !== undefined ? input.enabled : current.enabled,
+        templates: mergeTemplatePatch(current.templates, input?.templates),
+      });
+      await tx.exec(
+        'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()',
+        ['notify_settings', JSON.stringify(normalized)],
+      );
+      return normalized;
+    };
+    return typeof db.transaction === 'function' ? db.transaction((tx) => run(tx, true)) : run(db, false);
+  }
   const normalized = input?.reset === true
     ? DEFAULT_NOTIFY_SETTINGS
     : normalizeNotifySettings(input);
@@ -422,9 +465,11 @@ export function normalizeGroupCardSettings(input) {
   };
 }
 
-export async function getGroupCardSettings(db) {
-  if (!db) return getDefaultGroupCardSettings();
-  const row = await db.get('SELECT value FROM system_settings WHERE key = ? LIMIT 1', ['group_card_settings']);
+async function readGroupCardSettingsRow(tx, { forUpdate = false } = {}) {
+  const sql = forUpdate
+    ? 'SELECT value FROM system_settings WHERE key = ? LIMIT 1 FOR UPDATE'
+    : 'SELECT value FROM system_settings WHERE key = ? LIMIT 1';
+  const row = await tx.get(sql, ['group_card_settings']);
   if (!row?.value) return getDefaultGroupCardSettings();
   try {
     const parsed = JSON.parse(String(row.value));
@@ -434,16 +479,220 @@ export async function getGroupCardSettings(db) {
   }
 }
 
-export async function saveGroupCardSettings(db, input) {
-  if (!db) return getDefaultGroupCardSettings();
-  const normalized = input?.reset === true
-    ? getDefaultGroupCardSettings()
-    : normalizeGroupCardSettings(input);
-  await db.exec(
+async function writeGroupCardSettingsRow(tx, normalized) {
+  await tx.exec(
     'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()',
     ['group_card_settings', JSON.stringify(normalized)],
   );
   return normalized;
+}
+
+async function updateGroupCardSettingsAtomically(db, updater) {
+  if (!db) return getDefaultGroupCardSettings();
+  const run = async (tx, locked) => {
+    if (locked) {
+      await tx.exec(
+        'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO NOTHING',
+        ['group_card_settings', JSON.stringify(getDefaultGroupCardSettings())],
+      );
+    }
+    const current = await readGroupCardSettingsRow(tx, { forUpdate: locked });
+    const nextInput = await updater(current);
+    if (!nextInput) return current;
+    const normalized = normalizeGroupCardSettings(nextInput);
+    return writeGroupCardSettingsRow(tx, normalized);
+  };
+  if (typeof db.transaction === 'function') {
+    return db.transaction((tx) => run(tx, true));
+  }
+  return run(db, false);
+}
+
+export async function getGroupCardSettings(db) {
+  if (!db) return getDefaultGroupCardSettings();
+  return readGroupCardSettingsRow(db, { forUpdate: false });
+}
+
+function resolveEffectiveGroupAudience(channel, options = {}) {
+  const ch = channel && typeof channel === 'object' ? channel : {};
+  const openConversationIdInherited = ch.openConversationId === null || ch.openConversationId === undefined;
+  const fallbackId = normalizeOptionalText(options?.fallbackOpenConversationId) || '';
+  const rawEffectiveId = openConversationIdInherited
+    ? fallbackId
+    : String(ch.openConversationId).trim();
+  const openConversationId = rawEffectiveId || null;
+  const broadcastAll = typeof ch.broadcastAll === 'boolean'
+    ? ch.broadcastAll
+    : (options?.fallbackBroadcastAll === true);
+  const recipients = (ch.recipients === null || ch.recipients === undefined)
+    ? (normalizeOptionalRecipients(options?.fallbackRecipients) || [])
+    : (normalizeOptionalRecipients(ch.recipients) || []);
+  return { openConversationId, openConversationIdInherited, broadcastAll, recipients };
+}
+
+function assertExpectedGroupAudience(current, expectedAudience, options = {}, conflictMessage = '群目标或推送范围已被其他管理员修改，请核对最新配置后重新保存') {
+  if (!expectedAudience || typeof expectedAudience !== 'object') return;
+  const effective = resolveEffectiveGroupAudience(current?.channel, options);
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'openConversationId')) {
+    const expectedId = normalizeOptionalText(expectedAudience.openConversationId) || null;
+    if (expectedId !== effective.openConversationId) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'openConversationIdInherited')) {
+    const expectedInherited = expectedAudience.openConversationIdInherited === true;
+    if (expectedInherited !== effective.openConversationIdInherited) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'broadcastAll')) {
+    const expectedBroadcast = expectedAudience.broadcastAll === true;
+    if (expectedBroadcast !== effective.broadcastAll) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'recipients')) {
+    const expectedRecipients = normalizeOptionalRecipients(expectedAudience.recipients) || [];
+    const sameRecipients = expectedRecipients.length === effective.recipients.length
+      && expectedRecipients.every((item, idx) => item === effective.recipients[idx]);
+    if (!sameRecipients) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+}
+
+export async function upsertGroupCardPreset(db, { name, openConversationId, expectedAudience }, options = {}) {
+  const presetName = String(name || '').trim();
+  const convId = String(openConversationId || '').trim();
+  if (!presetName || !convId) {
+    throw new Error('missing preset name or openConversationId');
+  }
+  return updateGroupCardSettingsAtomically(db, (current) => {
+    assertExpectedGroupAudience(
+      current,
+      expectedAudience,
+      options,
+      '当前目标群或推送范围已被其他管理员修改，请核对最新推送范围后重新选择群聊',
+    );
+    const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
+    const nextPresets = [
+      { name: presetName, openConversationId: convId },
+      ...oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== convId),
+    ];
+    return {
+      ...current,
+      channelPresets: nextPresets,
+      channelPresetsEmpty: false,
+      channel: {
+        ...(current?.channel || {}),
+        openConversationId: convId,
+      },
+    };
+  });
+}
+
+export async function saveGroupCardSettings(db, input, options = {}) {
+  if (!db) return getDefaultGroupCardSettings();
+  const mode = String(input?.mode || '').trim();
+  if (mode === 'templates') {
+    return updateGroupCardSettingsAtomically(db, (current) => ({
+      ...current,
+      enabled: input?.enabled !== undefined ? input.enabled : current.enabled,
+      templates: mergeTemplatePatch(current?.templates, input?.templates),
+    }));
+  }
+  if (mode === 'channel') {
+    const patch = input?.channel && typeof input.channel === 'object' ? input.channel : {};
+    const selectedPresetId = String(input?.selectedPresetId || '').trim();
+    const expectedAudience = input?.expectedAudience && typeof input.expectedAudience === 'object'
+      ? input.expectedAudience
+      : null;
+    return updateGroupCardSettingsAtomically(db, (current) => {
+      if (selectedPresetId) {
+        const presets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
+        const presetExists = presets.some((item) => String(item?.openConversationId || '').trim() === selectedPresetId);
+        if (!presetExists) {
+          const err = new Error('所选群预设已被其他管理员删除，请刷新配置后重新选择目标群');
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+      assertExpectedGroupAudience(current, expectedAudience, options);
+      return {
+        ...current,
+        channel: {
+          ...(current?.channel || {}),
+          ...patch,
+        },
+      };
+    });
+  }
+  if (mode === 'delete_preset') {
+    const targetId = String(input?.openConversationId || '').trim();
+    const fallbackChannelId = String(options?.fallbackOpenConversationId || '').trim();
+    const expectedAudience = input?.expectedAudience && typeof input.expectedAudience === 'object'
+      ? input.expectedAudience
+      : null;
+    const hasExpectedReplacement = Object.prototype.hasOwnProperty.call(input || {}, 'expectedReplacementId');
+    const expectedReplacementId = hasExpectedReplacement
+      ? (normalizeOptionalText(input.expectedReplacementId) || null)
+      : undefined;
+    return updateGroupCardSettingsAtomically(db, (current) => {
+      if (!targetId) return null;
+      const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
+      const exists = oldPresets.some((item) => String(item?.openConversationId || '').trim() === targetId);
+      if (!exists) return null;
+      const nextPresets = oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== targetId);
+      const effective = resolveEffectiveGroupAudience(current?.channel, options);
+      const effectiveChannelId = effective.openConversationId || '';
+      const willChangeActiveTarget = effectiveChannelId === targetId;
+      if (willChangeActiveTarget) {
+        if (!nextPresets[0]?.openConversationId && fallbackChannelId) {
+          const err = new Error('当前环境变量配置了默认目标群，请先添加或切换替代目标群后再删除最后一个预设');
+          err.statusCode = 409;
+          throw err;
+        }
+        assertExpectedGroupAudience(
+          current,
+          expectedAudience,
+          options,
+          '当前目标群或推送范围已被其他管理员修改，请核对最新配置后再删除预设',
+        );
+        if (hasExpectedReplacement) {
+          const actualReplacementId = nextPresets[0]?.openConversationId || null;
+          if (actualReplacementId !== expectedReplacementId) {
+            const err = new Error('删除当前生效群后的替代目标群已变化，请核对最新预设列表后再删除');
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+      }
+      const nextChannelId = willChangeActiveTarget
+        ? (nextPresets[0]?.openConversationId || null)
+        : (current?.channel?.openConversationId ?? null);
+      return {
+        ...current,
+        channelPresets: nextPresets,
+        channelPresetsEmpty: nextPresets.length === 0,
+        channel: {
+          ...(current?.channel || {}),
+          openConversationId: nextChannelId,
+        },
+      };
+    });
+  }
+  const normalized = input?.reset === true
+    ? getDefaultGroupCardSettings()
+    : normalizeGroupCardSettings(input);
+  return writeGroupCardSettingsRow(db, normalized);
 }
 
 // ─── 钉钉连接设置 ────────────────────────────────────────────────────────────

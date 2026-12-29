@@ -17,6 +17,7 @@ import {
   toPublicDingtalkConnectionSettings,
   saveGroupCardSettings,
   saveNotifySettings,
+  upsertGroupCardPreset,
 } from '../../services/systemSettings.js';
 import {
   ExternalAuthError,
@@ -82,7 +83,7 @@ export function registerAdminSettingsRoutes(router) {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const data = await getNotifySettings(db);
-      return res.json({ ok: true, data });
+      return res.json({ ok: true, data: { ...data, supportedModes: ['templates'] } });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
     }
@@ -90,10 +91,37 @@ export function registerAdminSettingsRoutes(router) {
 
   router.post('/settings/notify', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
+    if (String(req.body?.mode || '').trim()) {
+      return res.status(400).json({ error: 'use /settings/notify/patch for partial updates' });
+    }
     try {
       res.setHeader('Cache-Control', 'no-store');
       const data = await saveNotifySettings(db, req.body || {});
-      return res.json({ ok: true, data });
+      return res.json({ ok: true, data: { ...data, supportedModes: ['templates'] } });
+    } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
+  router.post('/settings/notify/patch', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    if (typeof req.body?.mode !== 'string') {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    const mode = req.body.mode.trim();
+    if (mode !== 'templates') {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    if (!isValidTemplatePatch(req.body?.templates)) {
+      return res.status(400).json({ error: 'missing or invalid templates' });
+    }
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, 'enabled') && typeof req.body.enabled !== 'boolean') {
+      return res.status(400).json({ error: 'missing or invalid enabled' });
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await saveNotifySettings(db, req.body || {});
+      return res.json({ ok: true, data: { ...data, supportedModes: ['templates'] } });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
     }
@@ -179,24 +207,166 @@ export function registerAdminSettingsRoutes(router) {
   router.post('/settings/group-card', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
+    if (String(req.body?.mode || '').trim()) {
+      return res.status(400).json({ error: 'use /settings/group-card/patch for partial updates' });
+    }
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const saved = await saveGroupCardSettings(db, req.body || {});
+      const saved = await saveGroupCardSettings(db, req.body || {}, {
+        fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+        fallbackBroadcastAll: cfg?.dingtalk?.groupCardBroadcastAll === true,
+        fallbackRecipients: cfg?.dingtalk?.groupCardRecipients,
+      });
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });
     } catch (err) {
-      return res.status(500).json({ error: String(err?.message || err) });
+      const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+      return res.status(status).json({ error: String(err?.message || err) });
     }
   });
 
-  router.post('/settings/group-card/preset', requireAdminSession(), async (req, res) => {
+  const isValidTemplatePatch = (templates) => {
+    if (templates === undefined) return true;
+    if (!templates || typeof templates !== 'object' || Array.isArray(templates)) return false;
+    return Object.values(templates).every((item) => item && typeof item === 'object' && !Array.isArray(item));
+  };
+
+  const isValidExpectedAudience = (val) => {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    if (!Object.prototype.hasOwnProperty.call(val, 'openConversationId')) return false;
+    if (val.openConversationId !== null && typeof val.openConversationId !== 'string') return false;
+    if (typeof val.openConversationIdInherited !== 'boolean') return false;
+    if (typeof val.broadcastAll !== 'boolean') return false;
+    if (!Object.prototype.hasOwnProperty.call(val, 'recipients')) return false;
+    if (
+      val.recipients !== null
+      && typeof val.recipients !== 'string'
+      && !(Array.isArray(val.recipients) && val.recipients.every((item) => typeof item === 'string'))
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  router.post('/settings/group-card/patch', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
+    if (typeof req.body?.mode !== 'string') {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    const mode = req.body.mode.trim();
+    if (!['templates', 'channel', 'delete_preset'].includes(mode)) {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    if (mode === 'templates' && !isValidTemplatePatch(req.body?.templates)) {
+      return res.status(400).json({ error: 'missing or invalid templates' });
+    }
+    if (mode === 'templates' && Object.prototype.hasOwnProperty.call(req.body || {}, 'enabled') && typeof req.body.enabled !== 'boolean') {
+      return res.status(400).json({ error: 'missing or invalid enabled' });
+    }
+    if (mode === 'channel') {
+      const rawChannel = req.body?.channel;
+      if (!rawChannel || typeof rawChannel !== 'object' || Array.isArray(rawChannel)) {
+        return res.status(400).json({ error: 'missing or invalid channel' });
+      }
+      const ch = rawChannel;
+      if (
+        Object.prototype.hasOwnProperty.call(ch, 'openConversationId')
+        && ch.openConversationId !== null
+        && typeof ch.openConversationId !== 'string'
+      ) {
+        return res.status(400).json({ error: 'missing or invalid channel.openConversationId' });
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(ch, 'broadcastAll')
+        && ch.broadcastAll !== null
+        && typeof ch.broadcastAll !== 'boolean'
+      ) {
+        return res.status(400).json({ error: 'missing or invalid channel.broadcastAll' });
+      }
+      for (const key of ['cardTemplateId', 'operatorUserid', 'titleKey', 'contentKey', 'searchIcon']) {
+        if (
+          Object.prototype.hasOwnProperty.call(ch, key)
+          && ch[key] !== null
+          && typeof ch[key] !== 'string'
+        ) {
+          return res.status(400).json({ error: `missing or invalid channel.${key}` });
+        }
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(ch, 'recipients')
+        && ch.recipients !== null
+        && typeof ch.recipients !== 'string'
+        && !(Array.isArray(ch.recipients) && ch.recipients.every((item) => typeof item === 'string'))
+      ) {
+        return res.status(400).json({ error: 'missing or invalid channel.recipients' });
+      }
+      if (Object.prototype.hasOwnProperty.call(req.body || {}, 'selectedPresetId')) {
+        if (typeof req.body.selectedPresetId !== 'string' || !req.body.selectedPresetId.trim()) {
+          return res.status(400).json({ error: 'missing or invalid selectedPresetId' });
+        }
+        const proposedId = typeof ch.openConversationId === 'string' ? ch.openConversationId.trim() : '';
+        if (req.body.selectedPresetId.trim() !== proposedId) {
+          return res.status(400).json({ error: 'selectedPresetId must match channel.openConversationId' });
+        }
+      }
+      const touchesAudience = ['openConversationId', 'broadcastAll', 'recipients'].some(
+        (key) => Object.prototype.hasOwnProperty.call(ch, key),
+      );
+      if (touchesAudience && !isValidExpectedAudience(req.body?.expectedAudience)) {
+        return res.status(400).json({ error: 'missing or invalid expectedAudience' });
+      }
+    }
+    if (mode === 'delete_preset') {
+      if (typeof req.body?.openConversationId !== 'string' || !req.body.openConversationId.trim()) {
+        return res.status(400).json({ error: 'missing or invalid openConversationId' });
+      }
+      if (!isValidExpectedAudience(req.body?.expectedAudience)) {
+        return res.status(400).json({ error: 'missing or invalid expectedAudience' });
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(req.body || {}, 'expectedReplacementId')
+        || (req.body.expectedReplacementId !== null && typeof req.body.expectedReplacementId !== 'string')
+      ) {
+        return res.status(400).json({ error: 'missing or invalid expectedReplacementId' });
+      }
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const saved = await saveGroupCardSettings(db, req.body || {}, {
+        fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+        fallbackBroadcastAll: cfg?.dingtalk?.groupCardBroadcastAll === true,
+        fallbackRecipients: cfg?.dingtalk?.groupCardRecipients,
+      });
+      const data = buildEffectiveGroupCardSettings(cfg, saved);
+      return res.json({ ok: true, data });
+    } catch (err) {
+      const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+      return res.status(status).json({ error: String(err?.message || err) });
+    }
+  });
+
+  const handleGroupCardPresetUpsert = ({ requireExpectedAudience = false } = {}) => async (req, res) => {
+    const db = req.app?.locals?.db;
+    const cfg = req.app?.locals?.cfg;
+    if (requireExpectedAudience && (typeof req.body?.openConversationId !== 'string' || !req.body.openConversationId.trim())) {
+      return res.status(400).json({ error: 'missing or invalid openConversationId' });
+    }
+    if (requireExpectedAudience && (typeof req.body?.name !== 'string' || !req.body.name.trim())) {
+      return res.status(400).json({ error: 'missing or invalid preset name' });
+    }
     const rawOpenConversationId = req.body?.openConversationId ? String(req.body.openConversationId).trim() : '';
     const incomingOpenConversationId = rawOpenConversationId;
     const name = req.body?.name ? String(req.body.name).trim() : '';
     if (!incomingOpenConversationId) return res.status(400).json({ error: '缺少钉钉群会话' });
     if (!name) return res.status(400).json({ error: 'missing preset name' });
+    if (requireExpectedAudience && !isValidExpectedAudience(req.body?.expectedAudience)) {
+      return res.status(400).json({ error: 'missing or invalid expectedAudience' });
+    }
     const rawConversationType = req.body?.conversationType ?? '';
     const conversationType = String(rawConversationType).toLowerCase();
     const hasGroupFlag = req.body?.isGroup !== undefined && req.body?.isGroup !== null;
@@ -215,28 +385,27 @@ export function registerAdminSettingsRoutes(router) {
     }
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const openConversationId = incomingOpenConversationId;
-      const current = await getGroupCardSettings(db);
-      const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
-      const nextPresets = [
-        { name, openConversationId },
-        ...oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== openConversationId),
-      ];
-      const saved = await saveGroupCardSettings(db, {
-        ...current,
-        channelPresets: nextPresets,
-        channelPresetsEmpty: false,
-        channel: {
-          ...(current?.channel || {}),
-          openConversationId,
-        },
+      const saved = await upsertGroupCardPreset(db, {
+        name,
+        openConversationId: incomingOpenConversationId,
+        expectedAudience: req.body?.expectedAudience,
+      }, {
+        fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+        fallbackBroadcastAll: cfg?.dingtalk?.groupCardBroadcastAll === true,
+        fallbackRecipients: cfg?.dingtalk?.groupCardRecipients,
       });
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });
     } catch (err) {
-      return res.status(500).json({ error: String(err?.message || err) });
+      const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+      return res.status(status).json({ error: String(err?.message || err) });
     }
-  });
+  };
+
+  router.post('/settings/group-card/preset', requireAdminSession(), handleGroupCardPresetUpsert({ requireExpectedAudience: false }));
+  router.post('/settings/group-card/preset/patch', requireAdminSession(), handleGroupCardPresetUpsert({ requireExpectedAudience: true }));
 
   router.get('/settings/group-card/check', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
