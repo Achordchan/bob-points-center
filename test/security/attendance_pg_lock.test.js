@@ -127,12 +127,15 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
     };
 
     const seedPromise = seedAttendanceRewardRecordsFromAudit(gatedDb, { date: '2026-12-26' });
+    seedPromise.catch(() => {});
+    let livePromise = Promise.resolve();
+    try {
     await Promise.race([
       seedHasLock,
       sleep(5000).then(() => { throw new Error('historical restoration did not acquire slot lock'); }),
     ]);
 
-    const livePromise = handleAttendanceRecord(
+    livePromise = handleAttendanceRecord(
       db,
       {},
       settings,
@@ -146,7 +149,6 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
       { eventSource: 'reconcile', notifyOnReward: false },
     );
 
-    try {
       const waitDeadline = Date.now() + 4000;
       let liveWaiting = false;
       while (Date.now() < waitDeadline) {
@@ -174,6 +176,7 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
     assert.equal(raced.ok, true, '历史奖励回填与在线发奖并发时不得死锁');
     assert.equal(raced.value[0].status, 'fulfilled', '历史回填必须完成');
     assert.equal(raced.value[1].status, 'fulfilled', '在线发奖必须完成');
+    await Promise.allSettled([seedPromise, livePromise]);
 
     const paid = await db.get(
       'SELECT status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',

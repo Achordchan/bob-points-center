@@ -397,15 +397,30 @@ export async function lockAttendanceRewardSlot(tx, normalized) {
   );
 }
 
+function punchTimestampLikePatterns(checkTimeMs) {
+  const stamp = String(Number(checkTimeMs));
+  return [
+    `%"checkTimeMs":${stamp}%`,
+    `%"checkTimeMs": ${stamp}%`,
+    `%"checkTimeMs":"${stamp}"%`,
+    `%"checkTimeMs": "${stamp}"%`,
+    `%"checkTimeMs":%${stamp}%`,
+  ];
+}
+
 async function findPaidAttendanceAudit(db, userid, checkTimeMs) {
   if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return null;
+  const cacheKey = `${userid}:${Number(checkTimeMs)}`;
+  if (db.__paidAuditCache?.has(cacheKey)) return db.__paidAuditCache.get(cacheKey);
+  const patterns = punchTimestampLikePatterns(checkTimeMs);
   const rows = await db.all(
     `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
        FROM audit_logs
       WHERE event_type = 'attendance_reward'
         AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)
       ORDER BY id ASC`,
-    [userid],
+    [userid, ...patterns],
   );
   let paid = null;
   for (const row of rows || []) {
@@ -414,7 +429,33 @@ async function findPaidAttendanceAudit(db, userid, checkTimeMs) {
     if (parsed.incoming.status !== 'rewarded') continue;
     paid = parsed.incoming;
   }
+  if (db && typeof db === 'object') {
+    if (!db.__paidAuditCache) db.__paidAuditCache = new Map();
+    db.__paidAuditCache.set(cacheKey, paid);
+  }
   return paid;
+}
+
+async function findLatestPunchVerification(db, userid, checkTimeMs) {
+  if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return null;
+  const patterns = punchTimestampLikePatterns(checkTimeMs);
+  const rows = await db.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)
+      ORDER BY id ASC`,
+    [userid, ...patterns],
+  );
+  let latest = null;
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== userid || Number(parsed.checkTimeMs) !== Number(checkTimeMs)) continue;
+    if (!parsed.incoming.source_type && !parsed.incoming.time_result && !parsed.incoming.check_type) continue;
+    latest = parsed.incoming;
+  }
+  return latest;
 }
 
 async function finalizeAttendanceRecord(tx, recordId, fields) {
@@ -427,7 +468,13 @@ async function finalizeAttendanceRecord(tx, recordId, fields) {
     if (String(current?.notify_status || '') === 'historical') {
       const paid = await findPaidAttendanceAudit(tx, current?.userid, current?.check_time_ms);
       // 已有支付审计时保留 historical，交给回填提升为 rewarded，避免在线跳过把已支付打卡变成可再次发奖。
-      if (!paid) nextFields.notify_status = null;
+      if (!paid) {
+        const verification = await findLatestPunchVerification(tx, current?.userid, current?.check_time_ms);
+        if (verification?.source_type && !nextFields.source_type) nextFields.source_type = verification.source_type;
+        if (verification?.time_result && !nextFields.time_result) nextFields.time_result = verification.time_result;
+        if (verification?.check_type && !nextFields.check_type) nextFields.check_type = verification.check_type;
+        nextFields.notify_status = null;
+      }
     }
   }
   const keys = Object.keys(nextFields);
@@ -560,7 +607,24 @@ export async function handleAttendanceRecord(
     // 与历史回填保持同一锁序：先拿工作日 advisory lock，再锁打卡行，避免和 seed 并发时死锁。
     await lockAttendanceRewardSlot(tx, normalized);
     const existing = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
-    if (existing && String(existing.notify_status || '') === 'historical') {
+    if (existing && !normalized.source_type) {
+      const verification = await findLatestPunchVerification(tx, existing.userid, existing.check_time_ms);
+      if (verification?.source_type && verification.source_type !== String(existing.source_type || '')) {
+        await tx.run(
+          `UPDATE attendance_reward_records
+              SET source_type = ?,
+                  time_result = COALESCE(NULLIF(?, ''), time_result),
+                  check_type = COALESCE(NULLIF(?, ''), check_type),
+                  updated_at = unixepoch()
+            WHERE id = ?`,
+          [verification.source_type, verification.time_result || '', verification.check_type || '', existing.id],
+        );
+        existing.source_type = verification.source_type;
+        if (verification.time_result) existing.time_result = verification.time_result;
+        if (verification.check_type) existing.check_type = verification.check_type;
+      }
+    }
+    if (existing && String(existing.status || '') !== 'rewarded') {
       const paid = await findPaidAttendanceAudit(tx, existing.userid, existing.check_time_ms);
       if (paid) {
         await tx.run(
@@ -574,8 +638,7 @@ export async function handleAttendanceRecord(
                   check_type = COALESCE(NULLIF(?, ''), check_type),
                   notify_status = NULL,
                   updated_at = unixepoch()
-            WHERE id = ?
-              AND notify_status = 'historical'`,
+            WHERE id = ?`,
           [
             paid.reward_amount,
             paid.reward_reason,
@@ -1341,7 +1404,8 @@ async function upsertSeedCandidate(db, candidate) {
                AND attendance_reward_records.skip_reason IN (
                  'department_not_allowed',
                  'deferred_late_offset_pending',
-                 'deferred_stream_source_check'
+                 'deferred_stream_source_check',
+                 'max_per_day'
                )
              )
            )
@@ -1694,45 +1758,55 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
   });
 
   if (discoveredPunches.size > 0) {
-    const discoveredUsers = [...new Set([...discoveredPunches.values()].map((item) => item.userid))];
     const discoveredPunchTimes = [...new Set([...discoveredPunches.values()].map((item) => Number(item.checkTimeMs)).filter((value) => Number.isFinite(value) && value > 0))];
     let verifyLowerBoundTs = lowerBoundTs;
     for (const punch of discoveredPunches.values()) {
       const punchRange = getDateRange(punch.workDate || range.date);
       verifyLowerBoundTs = Math.min(verifyLowerBoundTs, punchRange.fromTs - 86400);
     }
-    const userPlaceholders = discoveredUsers.map(() => '?').join(', ');
-    const punchBatchSize = 40;
-    for (let offset = 0; offset < discoveredPunchTimes.length; offset += punchBatchSize) {
-      const punchBatch = discoveredPunchTimes.slice(offset, offset + punchBatchSize);
-      const punchPredicates = punchBatch.map(() => '(payload LIKE ? OR payload LIKE ?)').join(' OR ');
-      const punchParams = punchBatch.flatMap((checkTimeMs) => [
-        `%"checkTimeMs":${checkTimeMs}%`,
-        `%"checkTimeMs": ${checkTimeMs}%`,
-      ]);
-      // eslint-disable-next-line no-await-in-loop
-      await scanSeedAuditPages(db, {
-        sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
-             FROM audit_logs
-            WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
-              AND (actor_id IN (${userPlaceholders}) OR actor_id IS NULL OR actor_id = '')
-              AND (${punchPredicates})
-              AND created_at >= ?
-              AND id > ?
-            ORDER BY id ASC
-            LIMIT ?`,
-        limit,
-        paramsForPage: (lastId, pageLimit) => [...discoveredUsers, ...punchParams, verifyLowerBoundTs, lastId, pageLimit],
-        onRows: (auditRows) => {
-          for (const row of auditRows) {
-            const parsed = parseSeedAuditRow(row);
-            if (!parsed) continue;
-            if (!discoveredPunches.has(`${parsed.userid}:${parsed.checkTimeMs}`)) continue;
-            ingestParsed(parsed, { allowExistingPunch: true });
-          }
-        },
-      });
+    const punchesByUser = new Map();
+    for (const punch of discoveredPunches.values()) {
+      if (!punchesByUser.has(punch.userid)) punchesByUser.set(punch.userid, []);
+      punchesByUser.get(punch.userid).push(Number(punch.checkTimeMs));
     }
+    const scanVerification = async (actorSql, actorParams, punchTimes) => {
+      const uniqueTimes = [...new Set(punchTimes.filter((value) => Number.isFinite(value) && value > 0))];
+      const punchBatchSize = 40;
+      for (let offset = 0; offset < uniqueTimes.length; offset += punchBatchSize) {
+        const punchBatch = uniqueTimes.slice(offset, offset + punchBatchSize);
+        const punchPredicates = punchBatch
+          .map(() => '(payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)')
+          .join(' OR ');
+        const punchParams = punchBatch.flatMap((checkTimeMs) => punchTimestampLikePatterns(checkTimeMs));
+        // eslint-disable-next-line no-await-in-loop
+        await scanSeedAuditPages(db, {
+          sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+               FROM audit_logs
+              WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+                AND ${actorSql}
+                AND (${punchPredicates})
+                AND created_at >= ?
+                AND id > ?
+              ORDER BY id ASC
+              LIMIT ?`,
+          limit,
+          paramsForPage: (lastId, pageLimit) => [...actorParams, ...punchParams, verifyLowerBoundTs, lastId, pageLimit],
+          onRows: (auditRows) => {
+            for (const row of auditRows) {
+              const parsed = parseSeedAuditRow(row);
+              if (!parsed) continue;
+              if (!discoveredPunches.has(`${parsed.userid}:${parsed.checkTimeMs}`)) continue;
+              ingestParsed(parsed, { allowExistingPunch: true });
+            }
+          },
+        });
+      }
+    };
+    for (const [userid, punchTimes] of punchesByUser.entries()) {
+      // eslint-disable-next-line no-await-in-loop
+      await scanVerification('actor_id = ?', [userid], punchTimes);
+    }
+    await scanVerification("(actor_id IS NULL OR actor_id = '')", [], discoveredPunchTimes);
   }
 
   const allCandidates = [...candidatesByKey.values(), ...misdatedCandidatesByKey.values()];
@@ -1758,7 +1832,16 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
       });
     }
   }
-  for (const slot of reopenSlots.values()) {
+  let reopenCandidates = [...reopenSlots.values()];
+  if (typeof db?.all === 'function' && reopenCandidates.length) {
+    const limitRows = await db.all(
+      `SELECT userid, work_date FROM attendance_reward_records
+        WHERE status = 'skipped' AND skip_reason = 'max_per_day'`,
+    );
+    const limited = new Set((limitRows || []).map((row) => `${row.userid}:${row.work_date}`));
+    reopenCandidates = reopenCandidates.filter((slot) => limited.has(`${slot.userid}:${slot.workDate}`));
+  }
+  for (const slot of reopenCandidates) {
     const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
     // eslint-disable-next-line no-await-in-loop
     await runInTx(async (tx) => {
