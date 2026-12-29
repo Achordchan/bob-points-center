@@ -1,8 +1,34 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Alert, App, Button, Card, Collapse, Divider, Form, Input, Modal, Select, Space, Switch, Tabs, Typography } from 'antd';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Alert,
+  App,
+  Button,
+  Card,
+  Collapse,
+  Divider,
+  Drawer,
+  Form,
+  Input,
+  Modal,
+  Select,
+  Space,
+  Switch,
+  Tabs,
+  Tag,
+  Tooltip,
+  Typography,
+} from 'antd';
+import {
+  DeleteOutlined,
+  PlusOutlined,
+  SendOutlined,
+  SettingOutlined,
+  TeamOutlined,
+} from '@ant-design/icons';
 import { api, qs } from '../api.js';
 import { hasPermission } from '../permissions.js';
 import { initDingtalkJsapi, isDingtalkClient } from '../utils/dingtalkJsapi.js';
+import { resolveTabKey } from '../utils/navHash.js';
 
 const notifyTemplates = [
   { key: 'grant', label: '发币通知', vars: '{{name}} {{userid}} {{reason}} {{amount}} {{balance}}' },
@@ -13,9 +39,9 @@ const notifyTemplates = [
   { key: 'transfer_in', label: '转入通知', vars: '{{name}} {{userid}} {{from_name}} {{amount}} {{balance}} {{transfer_id}}' },
   { key: 'red_packet', label: '红包通知', vars: '{{name}} {{userid}} {{amount}} {{balance}} {{activity_id}}' },
   { key: 'charity', label: '公益通知', vars: '{{name}} {{userid}} {{project_name}} {{amount}} {{balance}}' },
-  { key: 'market_sold', label: '市场售出通知（卖家）', vars: '{{name}} {{userid}} {{product_name}} {{buyer_name}} {{amount}} {{balance}} {{listing_id}}' },
-  { key: 'market_bought', label: '市场购买通知（买家）', vars: '{{name}} {{userid}} {{product_name}} {{seller_name}} {{amount}} {{balance}} {{listing_id}}' },
-  { key: 'late_offset', label: '迟到券自动核销通知', vars: '{{name}} {{product_name}} {{work_date}} {{original_check_time}} {{plan_check_time}} {{late_minutes}} {{exchange_id}}' },
+  { key: 'market_sold', label: '市场售出（卖家）', vars: '{{name}} {{userid}} {{product_name}} {{buyer_name}} {{amount}} {{balance}} {{listing_id}}' },
+  { key: 'market_bought', label: '市场购买（买家）', vars: '{{name}} {{userid}} {{product_name}} {{seller_name}} {{amount}} {{balance}} {{listing_id}}' },
+  { key: 'late_offset', label: '迟到券自动核销', vars: '{{name}} {{product_name}} {{work_date}} {{original_check_time}} {{plan_check_time}} {{late_minutes}} {{exchange_id}}' },
 ];
 
 const groupTemplates = [
@@ -41,6 +67,33 @@ const defaultGroupConversationPresets = [
 ];
 
 const CUSTOM_CHANNEL_PRESET = '__custom__';
+
+const variableDescriptions = {
+  name: '用户姓名',
+  userid: '钉钉 UserID',
+  reason: '发币 / 减币原因',
+  amount: 'BOB 币数量',
+  balance: '操作后余额',
+  exchange_id: '兑换 / 核销单号',
+  transfer_id: '转账流水号',
+  product_name: '商品名称',
+  to_name: '收款人姓名',
+  from_name: '转出人姓名',
+  activity_id: '红包活动编号',
+  project_name: '公益项目名称',
+  buyer_name: '买家姓名',
+  seller_name: '卖家姓名',
+  listing_id: '市场挂单编号',
+  work_date: '迟到考勤日期',
+  original_check_time: '原始打卡时间',
+  plan_check_time: '标准上班时间',
+  late_minutes: '迟到分钟数',
+  title: '群消息标题',
+  content: '群消息正文',
+  open_time: '商城开启时间',
+  close_time: '商城关闭时间',
+  stock: '商品当前库存',
+};
 
 function normalizeChannelPresets(value, currentOpenConversationId = '', allowEmpty = false) {
   const normalize = (source) => {
@@ -120,21 +173,6 @@ function collectConversationCandidates(value, key = '', result = [], depth = 0) 
   return result;
 }
 
-function extractDingtalkConversation(data) {
-  const source = getRawConversation(data);
-  const candidates = collectConversationCandidates(data);
-  const openConversationId = (
-    candidates.find((item) => isOpenConversationIdKey(item.key) && hasUsableConversationId(item.value))
-  )?.value || '';
-  const chatId = candidates.find((item) => isChatIdKey(item.key) && item.value !== openConversationId)?.value || '';
-  const name = String(source.title || source.name || source.conversationTitle || source.groupName || '钉钉群聊').trim();
-  return { openConversationId, chatId, name };
-}
-
-function getConversationTypeText(source) {
-  return String(source.type ?? source.chatType ?? source.conversationType ?? source.bizType ?? '').toLowerCase();
-}
-
 function hasUsableConversationId(value) {
   return Boolean(String(value || '').trim());
 }
@@ -153,6 +191,21 @@ function isOpenConversationIdKey(key) {
 
 function isChatIdKey(key) {
   return normalizeConversationKey(key).endsWith('chatid');
+}
+
+function extractDingtalkConversation(data) {
+  const source = getRawConversation(data);
+  const candidates = collectConversationCandidates(data);
+  const openConversationId = (
+    candidates.find((item) => isOpenConversationIdKey(item.key) && hasUsableConversationId(item.value))
+  )?.value || '';
+  const chatId = candidates.find((item) => isChatIdKey(item.key) && item.value !== openConversationId)?.value || '';
+  const name = String(source.title || source.name || source.conversationTitle || source.groupName || '钉钉群聊').trim();
+  return { openConversationId, chatId, name };
+}
+
+function getConversationTypeText(source) {
+  return String(source.type ?? source.chatType ?? source.conversationType ?? source.bizType ?? '').toLowerCase();
 }
 
 function isSingleConversation(data) {
@@ -199,113 +252,300 @@ function toDebugJson(value) {
   }
 }
 
-const variableDescriptions = {
-  name: '接收消息的用户姓名',
-  userid: '接收消息的钉钉 Userid',
-  reason: '发币或减币的业务原因',
-  amount: '本次变动的 BOB 币数量',
-  balance: '操作完成后的账户余额',
-  exchange_id: '订单或核销单号',
-  transfer_id: '转账流水编号',
-  product_name: '商品名称',
-  to_name: '转账接收人姓名',
-  from_name: '转账发起人姓名',
-  activity_id: '红包活动编号',
-  project_name: '公益项目名称',
-  title: '群消息标题',
-  content: '群消息正文',
-  open_time: '商城开启时间',
-  close_time: '商城关闭时间',
-  stock: '商品当前库存',
-};
-
 function parseTemplateVars(vars) {
-  const keys = Array.from(String(vars || '').matchAll(/\{\{([^}]+)\}\}/g)).map((m) => m[1]).filter(Boolean);
-  return keys;
+  return Array.from(String(vars || '').matchAll(/\{\{([^}]+)\}\}/g)).map((m) => m[1]).filter(Boolean);
 }
 
-function collectTemplateVars(templates) {
-  const seen = new Set();
-  const keys = [];
-  templates.forEach((item) => {
-    parseTemplateVars(item.vars).forEach((key) => {
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    });
-  });
-  return keys;
-}
-
-function renderVariableHelp(keys, onInsert, canEdit) {
-  if (!keys.length) return null;
-  return <div className="template-variable-help">
-    <Typography.Text type="secondary">{canEdit ? '模板变量（点击插入到当前编辑框）' : '模板变量'}</Typography.Text>
-    <div className="template-variable-grid">
-      {keys.map((key) => <div className="template-variable-item" key={key}>
-        {canEdit
-          ? <button type="button" className="template-variable-chip" onClick={() => onInsert?.(key)}><code>{`{{${key}}}`}</code></button>
-          : <code>{`{{${key}}}`}</code>}
-        <span>{variableDescriptions[key] || '模板变量'}</span>
-      </div>)}
-    </div>
-  </div>;
-}
-
-function Toolbar({ onRefresh, onReset, onSave, canEdit = true }) {
-  return <Space className="table-toolbar" wrap>
-    <Button onClick={onRefresh}>刷新</Button>
-    {canEdit && <Button danger onClick={onReset}>恢复默认</Button>}
-    {canEdit && <Button type="primary" onClick={onSave}>保存</Button>}
-  </Space>;
-}
-
-function TemplateFields({ namePrefix, withButtons = false, canEdit = true, onActiveField }) {
+function TemplateEditorPane({ item, withButtons = false, canEdit = true, locked = false, onActiveField, onInsertVar }) {
+  const namePrefix = ['templates', item.key];
+  const varKeys = useMemo(() => parseTemplateVars(item.vars), [item.vars]);
+  const disabled = !canEdit || locked;
   const bindField = (name) => {
     const updateTarget = (event) => onActiveField?.({
+      templateKey: item.key,
       namePath: [...namePrefix, name],
       start: event?.target?.selectionStart ?? null,
       end: event?.target?.selectionEnd ?? null,
     });
     return { onFocus: updateTarget, onClick: updateTarget, onKeyUp: updateTarget, onSelect: updateTarget };
   };
-  return <Space direction="vertical" style={{ width: '100%' }} size={12}>
-    <Form.Item label="启用" name={[...namePrefix, 'enabled']} valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item>
-    <Form.Item label="标题" name={[...namePrefix, 'title']} rules={[{ required: true, message: '请输入标题' }]}><Input readOnly={!canEdit} className={!canEdit ? 'readonly-input' : ''} {...bindField('title')} /></Form.Item>
-    <Form.Item label="正文" name={[...namePrefix, 'content']} rules={[{ required: true, message: '请输入正文' }]}><Input.TextArea rows={6} readOnly={!canEdit} className={!canEdit ? 'readonly-input' : ''} {...bindField('content')} /></Form.Item>
-    {withButtons && <>
-      <Divider style={{ margin: '4px 0' }} />
-      <Form.List name={[...namePrefix, 'buttons']}>
-        {(fields, { add, remove }) => <Space direction="vertical" style={{ width: '100%' }} size={10}>
-          <Space><Typography.Text strong>按钮</Typography.Text>{canEdit && <Button onClick={() => add({ text: '', url: '', color: 'blue' })}>新增按钮</Button>}</Space>
-          {fields.map((field) => <Card size="small" key={field.key}>
-            <Space direction="vertical" style={{ width: '100%' }}>
-              <Form.Item label="按钮文字" name={[field.name, 'text']} rules={[{ required: true, message: '请输入按钮文字' }]}><Input readOnly={!canEdit} /></Form.Item>
-              <Form.Item label="跳转链接" name={[field.name, 'url']} rules={[{ required: true, message: '请输入跳转链接' }]}><Input readOnly={!canEdit} /></Form.Item>
-              <Form.Item label="颜色" name={[field.name, 'color']}><Select disabled={!canEdit} options={colorOptions} /></Form.Item>
-              {canEdit && <Button danger onClick={() => remove(field.name)}>删除按钮</Button>}
-            </Space>
-          </Card>)}
-        </Space>}
-      </Form.List>
-    </>}
-  </Space>;
+
+  return (
+    <div className="msg-editor-pane">
+      <div className="msg-editor-head">
+        <div className="msg-editor-title">{item.label}</div>
+        <div className="msg-editor-enable">
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>启用此模板</Typography.Text>
+          <Form.Item name={[...namePrefix, 'enabled']} valuePropName="checked" noStyle>
+            <Switch disabled={disabled} />
+          </Form.Item>
+        </div>
+      </div>
+
+      {varKeys.length > 0 && (
+        <div className="msg-var-bar">
+          <span className="msg-var-label">{canEdit ? '可用变量（点击插入）' : '可用变量'}</span>
+          <div className="msg-var-chips">
+            {varKeys.map((key) => {
+              const desc = variableDescriptions[key] || key;
+              return canEdit ? (
+                <Tooltip key={key} title={`点击插入 {{${key}}}`}>
+                  <button type="button" className="msg-var-pill" disabled={disabled} onClick={() => onInsertVar(item.key, key)}>
+                    <code>{`{{${key}}}`}</code>
+                    <span>{desc}</span>
+                  </button>
+                </Tooltip>
+              ) : (
+                <span key={key} className="msg-var-pill is-readonly">
+                  <code>{`{{${key}}}`}</code>
+                  <span>{desc}</span>
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <Form.Item
+        label="消息标题"
+        name={[...namePrefix, 'title']}
+        rules={[{ required: true, message: `请填写「${item.label}」标题` }]}
+      >
+        <Input readOnly={!canEdit} disabled={locked} className={!canEdit ? 'readonly-input' : ''} {...bindField('title')} />
+      </Form.Item>
+
+      <Form.Item
+        label="消息正文"
+        name={[...namePrefix, 'content']}
+        rules={[{ required: true, message: `请填写「${item.label}」正文` }]}
+        style={{ marginBottom: withButtons ? 14 : 0 }}
+      >
+        <Input.TextArea rows={7} readOnly={!canEdit} disabled={locked} className={!canEdit ? 'readonly-input' : ''} {...bindField('content')} />
+      </Form.Item>
+
+      {withButtons && (
+        <>
+          <Divider style={{ margin: '12px 0' }} />
+          <Form.List name={[...namePrefix, 'buttons']}>
+            {(fields, { add, remove }) => (
+              <div className="msg-btn-list">
+                <div className="msg-btn-list-head">
+                  <Typography.Text strong>卡片底部按钮</Typography.Text>
+                  {canEdit && (
+                    <Button size="small" icon={<PlusOutlined />} disabled={disabled} onClick={() => add({ text: '', url: '', color: 'blue' })}>
+                      新增按钮
+                    </Button>
+                  )}
+                </div>
+                {fields.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>未配置按钮</Typography.Text>
+                ) : (
+                  fields.map((field) => (
+                    <div className="msg-btn-row" key={field.key}>
+                      <Form.Item name={[field.name, 'text']} rules={[{ required: true, message: '按钮文字' }]} style={{ marginBottom: 0 }}>
+                        <Input placeholder="按钮文字" readOnly={!canEdit} disabled={locked} />
+                      </Form.Item>
+                      <Form.Item name={[field.name, 'url']} rules={[{ required: true, message: '跳转链接' }]} style={{ marginBottom: 0 }}>
+                        <Input placeholder="跳转链接（https://...）" readOnly={!canEdit} disabled={locked} />
+                      </Form.Item>
+                      <Form.Item name={[field.name, 'color']} style={{ marginBottom: 0 }}>
+                        <Select disabled={disabled} options={colorOptions} />
+                      </Form.Item>
+                      {canEdit && (
+                        <Button type="text" danger icon={<DeleteOutlined />} disabled={disabled} onClick={() => remove(field.name)} aria-label="删除按钮" />
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </Form.List>
+        </>
+      )}
+    </div>
+  );
 }
 
-function SettingsEditor({ title, loadPath, savePath, templates, withChannel = false, withButtons = false, canEdit = true, topPanel = null, extraPanel = null }) {
+function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
+  const { message } = App.useApp();
+  const [form] = Form.useForm();
+  const [loading, setLoading] = useState(false);
+  const [userOptions, setUserOptions] = useState([]);
+  const searchReqIdRef = useRef(0);
+
+  useEffect(() => {
+    if (open) {
+      form.setFieldsValue({ event: defaultEvent || notifyTemplates[0].key });
+    } else {
+      searchReqIdRef.current += 1;
+      setUserOptions([]);
+    }
+  }, [defaultEvent, form, open]);
+
+  useEffect(() => () => { searchReqIdRef.current += 1; }, []);
+
+  const searchUsers = async (keyword) => {
+    const reqId = ++searchReqIdRef.current;
+    const q = String(keyword || '').trim();
+    if (!q) {
+      setUserOptions([]);
+      return;
+    }
+    try {
+      const data = await api(`/admin/users?${qs({ keyword: q, page: 1, pageSize: 20, source: 'dingtalk' })}`);
+      if (reqId !== searchReqIdRef.current) return;
+      setUserOptions((data.data || []).map((row) => ({
+        value: row.userid,
+        label: row.name ? `${row.name}（${row.userid}）` : row.userid,
+        name: row.name || '',
+      })));
+    } catch (err) {
+      if (reqId === searchReqIdRef.current) {
+        message.error(err?.message || '搜索接收人失败');
+      }
+    }
+  };
+
+  const submit = async (values) => {
+    if (loading) return;
+    setLoading(true);
+    try {
+      await api('/admin/settings/notify/test', { method: 'POST', body: values });
+      message.success('私聊测试已发送');
+      onClose();
+    } catch (err) {
+      message.error(err?.message || '私聊测试失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <Modal
+      title="发送私聊测试"
+      open={open}
+      onCancel={() => { if (!loading) onClose(); }}
+      onOk={() => form.submit()}
+      confirmLoading={loading}
+      okText="发送测试"
+      cancelText="取消"
+      width={480}
+    >
+      <Form form={form} layout="vertical" onFinish={submit} style={{ marginTop: 12 }}>
+        <Form.Item label="测试模板" name="event" rules={[{ required: true, message: '请选择模板' }]}>
+          <Select options={notifyTemplates.map((item) => ({ value: item.key, label: item.label }))} />
+        </Form.Item>
+        {canSearchUsers ? (
+          <Form.Item label="测试接收人（钉钉员工）" name="userid" rules={[{ required: true, message: '请选择测试用户' }]}>
+            <Select
+              showSearch
+              placeholder="输入姓名或 UserID 搜索"
+              filterOption={false}
+              onSearch={searchUsers}
+              options={userOptions}
+              onChange={(userid, option) => form.setFieldsValue({ userid, name: option?.name || '' })}
+            />
+          </Form.Item>
+        ) : (
+          <Form.Item label="测试接收人 UserID" name="userid" rules={[{ required: true, message: '请输入测试用户 UserID' }]}>
+            <Input placeholder="内部测试用户 UserID" />
+          </Form.Item>
+        )}
+        <Form.Item label="接收人姓名" name="name" style={{ marginBottom: 0 }}>
+          <Input placeholder={canSearchUsers ? '自动填充' : '可选'} readOnly={canSearchUsers} />
+        </Form.Item>
+      </Form>
+    </Modal>
+  );
+}
+
+function GroupTestModal({ open, onClose, defaultEvent }) {
   const { message, modal } = App.useApp();
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      form.setFieldsValue({ event: defaultEvent || groupTemplates[0].key });
+    }
+  }, [defaultEvent, form, open]);
+
+  const submit = async (values) => {
+    if (loading) return;
+    setLoading(true);
+    try {
+      await api('/admin/settings/group-card/test', { method: 'POST', body: { event: values.event || 'manual' } });
+      message.success('群卡测试已发送');
+      onClose();
+    } catch (err) {
+      modal.error({
+        title: '群卡测试失败',
+        okText: '知道了',
+        content: err.message || '请检查群会话、机器人编码、卡片模板和操作人配置。',
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <Modal
+      title="发送群卡片测试"
+      open={open}
+      onCancel={() => { if (!loading) onClose(); }}
+      onOk={() => form.submit()}
+      confirmLoading={loading}
+      okText="发送测试"
+      cancelText="取消"
+      width={440}
+    >
+      <Form form={form} layout="vertical" onFinish={submit} style={{ marginTop: 12 }}>
+        <Form.Item label="测试模板" name="event" rules={[{ required: true }]} style={{ marginBottom: 0 }}>
+          <Select options={groupTemplates.map((item) => ({ value: item.key, label: item.label }))} />
+        </Form.Item>
+      </Form>
+    </Modal>
+  );
+}
+
+function SettingsEditor({
+  title,
+  loadPath,
+  savePath,
+  templates,
+  withChannel = false,
+  withButtons = false,
+  canEdit = true,
+  canTest = false,
+  canSearchUsers = false,
+}) {
+  const { message, modal } = App.useApp();
+  const [form] = Form.useForm();
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [checking, setChecking] = useState(false);
   const [selectingGroup, setSelectingGroup] = useState(false);
+  const [channelDrawerOpen, setChannelDrawerOpen] = useState(false);
   const [presetManagerOpen, setPresetManagerOpen] = useState(false);
-  const [channelEditing, setChannelEditing] = useState(false);
+  const [testModalOpen, setTestModalOpen] = useState(false);
   const [channelPresets, setChannelPresets] = useState(defaultGroupConversationPresets);
   const [selectedChannelPreset, setSelectedChannelPreset] = useState(CUSTOM_CHANNEL_PRESET);
   const [inDingtalk, setInDingtalk] = useState(false);
+  const [activeKey, setActiveKey] = useState(templates[0]?.key || '');
   const [activeField, setActiveField] = useState(null);
+  const loadReqIdRef = useRef(0);
+  const savingRef = useRef(false);
+  const lastSavedDataRef = useRef(null);
+  const channelBackupRef = useRef(null);
+
+  const watchedTemplates = Form.useWatch('templates', form);
+  const watchedEnabled = Form.useWatch('enabled', form);
   const channelPresetOptions = useMemo(() => buildConversationPresetOptions(channelPresets), [channelPresets]);
+  const formBusy = !loaded || loading || saving || resetting;
+  const editorLocked = !canEdit || formBusy;
 
   const setChannelOpenConversationId = (value) => {
     const currentChannel = form.getFieldValue('channel') || {};
@@ -318,10 +558,14 @@ function SettingsEditor({ title, loadPath, savePath, templates, withChannel = fa
   };
 
   const load = async () => {
+    const reqId = ++loadReqIdRef.current;
     setLoading(true);
+    setLoadError('');
     try {
       const data = await api(loadPath);
+      if (reqId !== loadReqIdRef.current) return false;
       const nextData = data.data || {};
+      lastSavedDataRef.current = nextData;
       form.setFieldsValue(nextData);
       if (withChannel) {
         const currentChannelId = nextData?.channel?.openConversationId;
@@ -333,67 +577,144 @@ function SettingsEditor({ title, loadPath, savePath, templates, withChannel = fa
           setChannelOpenConversationId(selectedPreset);
         }
       }
-      setChannelEditing(false);
+      setLoaded(true);
+      return true;
+    } catch (err) {
+      if (reqId === loadReqIdRef.current) {
+        const msg = err?.message || '配置加载失败';
+        setLoadError(msg);
+        message.error(msg);
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) setLoading(false);
     }
   };
 
-  useEffect(() => { load().catch((e) => message.error(e.message)); }, []);
+  useEffect(() => {
+    load();
+    return () => { loadReqIdRef.current += 1; };
+  }, [loadPath]);
   useEffect(() => { setInDingtalk(isDingtalkClient()); }, []);
 
-  const save = async () => {
-    await form.validateFields();
-    const payload = form.getFieldsValue(true);
-    if (withChannel) {
-      payload.channelPresets = channelPresets;
-      payload.channelPresetsEmpty = channelPresets.length === 0;
-      payload.channel = { ...(payload.channel || {}) };
-      if (selectedChannelPreset !== CUSTOM_CHANNEL_PRESET) {
-        payload.channel.openConversationId = selectedChannelPreset;
-      } else {
-        payload.channel.openConversationId = String(payload.channel.openConversationId || '').trim() || null;
-      }
-    }
-    await api(savePath, { method: 'POST', body: payload });
-    message.success(`${title}已保存`);
-    setChannelEditing(false);
-    load();
+  const openChannelDrawer = () => {
+    const currentChannel = form.getFieldValue('channel') || {};
+    channelBackupRef.current = {
+      channel: { ...currentChannel },
+      selectedChannelPreset,
+    };
+    setChannelDrawerOpen(true);
   };
 
-  const reset = async () => {
-    await api(savePath, { method: 'POST', body: { reset: true } });
-    message.success('已恢复默认');
-    load();
+  const closeChannelDrawer = (restoreDraft = true) => {
+    if (saving || selectingGroup) return;
+    if (restoreDraft && channelBackupRef.current) {
+      form.setFieldsValue({ channel: { ...channelBackupRef.current.channel } });
+      setSelectedChannelPreset(channelBackupRef.current.selectedChannelPreset);
+    }
+    channelBackupRef.current = null;
+    setChannelDrawerOpen(false);
+  };
+
+  const save = async () => {
+    if (!canEdit || !loaded || loading || savingRef.current || resetting) return false;
+    try {
+      await form.validateFields();
+    } catch (err) {
+      const firstPath = err?.errorFields?.[0]?.name;
+      if (Array.isArray(firstPath) && firstPath[0] === 'templates' && firstPath[1]) {
+        setActiveKey(String(firstPath[1]));
+      }
+      message.warning(err?.errorFields?.[0]?.errors?.[0] || '请补全必填字段');
+      return false;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const payload = form.getFieldsValue(true);
+      if (withChannel) {
+        payload.channelPresets = channelPresets;
+        payload.channelPresetsEmpty = channelPresets.length === 0;
+        payload.channel = { ...(payload.channel || {}) };
+        if (selectedChannelPreset !== CUSTOM_CHANNEL_PRESET) {
+          payload.channel.openConversationId = selectedChannelPreset;
+        } else {
+          payload.channel.openConversationId = String(payload.channel.openConversationId || '').trim() || null;
+        }
+      }
+      await api(savePath, { method: 'POST', body: payload });
+      message.success(`${title}已保存`);
+      channelBackupRef.current = null;
+      await load();
+      return true;
+    } catch (err) {
+      message.error(err?.message || '保存失败');
+      return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  const reset = () => {
+    if (!canEdit || !loaded || loading || savingRef.current || resetting) return;
+    modal.confirm({
+      title: `恢复「${title}」默认配置？`,
+      content: '将还原所有模板文案为系统默认版本。',
+      okText: '确认恢复',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        setResetting(true);
+        try {
+          await api(savePath, { method: 'POST', body: { reset: true } });
+          message.success('已恢复默认');
+          await load();
+        } catch (err) {
+          message.error(err?.message || '恢复默认失败');
+        } finally {
+          setResetting(false);
+        }
+      },
+    });
   };
 
   const selectChannelPreset = (value) => {
+    if (editorLocked) return;
     setSelectedChannelPreset(value);
-    if (value === CUSTOM_CHANNEL_PRESET) {
-      setChannelEditing(true);
-      return;
+    if (value !== CUSTOM_CHANNEL_PRESET) {
+      setChannelOpenConversationId(value);
     }
-    setChannelOpenConversationId(value);
-    setChannelEditing(false);
   };
 
   const persistChannelPresets = async (nextPresets, nextChannelId) => {
-    const payload = form.getFieldsValue(true);
-    payload.channelPresets = nextPresets;
-    payload.channelPresetsEmpty = nextPresets.length === 0;
+    const basePayload = lastSavedDataRef.current
+      ? { ...lastSavedDataRef.current, channel: { ...(lastSavedDataRef.current.channel || {}) } }
+      : { ...form.getFieldsValue(true) };
+    basePayload.channelPresets = nextPresets;
+    basePayload.channelPresetsEmpty = nextPresets.length === 0;
     if (nextChannelId !== undefined) {
-      payload.channel = { ...(payload.channel || {}), openConversationId: nextChannelId || null };
+      basePayload.channel = { ...(basePayload.channel || {}), openConversationId: nextChannelId || null };
       setChannelOpenConversationId(nextChannelId || null);
     }
-    const saved = await api(savePath, { method: 'POST', body: payload });
-    const savedData = saved.data || payload;
-    const presets = normalizeChannelPresets(savedData.channelPresets, savedData?.channel?.openConversationId, savedData.channelPresetsEmpty === true);
+    const saved = await api(savePath, { method: 'POST', body: basePayload });
+    const savedData = saved.data || basePayload;
+    lastSavedDataRef.current = savedData;
+    const nextChannelValue = savedData?.channel?.openConversationId ?? (nextChannelId !== undefined ? nextChannelId : form.getFieldValue(['channel', 'openConversationId']));
+    const presets = normalizeChannelPresets(savedData.channelPresets, nextChannelValue, savedData.channelPresetsEmpty === true);
+    const matchedPreset = matchConversationPreset(nextChannelValue, presets, true);
     setChannelPresets(presets);
-    setSelectedChannelPreset(matchConversationPreset(savedData?.channel?.openConversationId, presets, true));
-    setChannelEditing(false);
+    setSelectedChannelPreset(matchedPreset);
+    if (channelBackupRef.current) {
+      channelBackupRef.current = {
+        channel: { ...channelBackupRef.current.channel, openConversationId: nextChannelValue || null },
+        selectedChannelPreset: matchedPreset,
+      };
+    }
   };
 
   const removeChannelPreset = async (preset) => {
+    if (editorLocked) return;
     const ok = await new Promise((resolve) => {
       modal.confirm({
         title: '删除群预设？',
@@ -406,15 +727,24 @@ function SettingsEditor({ title, loadPath, savePath, templates, withChannel = fa
       });
     });
     if (!ok) return;
-    const nextPresets = channelPresets.filter((item) => item.openConversationId !== preset.openConversationId);
-    const currentId = form.getFieldValue(['channel', 'openConversationId']);
-    const nextChannelId = currentId === preset.openConversationId ? (nextPresets[0]?.openConversationId || '') : undefined;
-    await persistChannelPresets(nextPresets, nextChannelId);
-    message.success('群预设已删除');
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const nextPresets = channelPresets.filter((item) => item.openConversationId !== preset.openConversationId);
+      const currentId = form.getFieldValue(['channel', 'openConversationId']);
+      const nextChannelId = currentId === preset.openConversationId ? (nextPresets[0]?.openConversationId || '') : undefined;
+      await persistChannelPresets(nextPresets, nextChannelId);
+      message.success('群预设已删除');
+    } catch (err) {
+      message.error(err?.message || '删除群预设失败');
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   };
 
   const chooseDingtalkGroup = async () => {
-    if (!canEdit) return;
+    if (editorLocked || selectingGroup) return;
     if (!isDingtalkClient()) {
       message.info('请在钉钉客户端内打开后台后再选择群聊');
       return;
@@ -474,10 +804,23 @@ function SettingsEditor({ title, loadPath, savePath, templates, withChannel = fa
       setChannelPresets(nextPresets);
       setSelectedChannelPreset(conversation.openConversationId);
       setChannelOpenConversationId(conversation.openConversationId);
-      setChannelEditing(false);
+      if (lastSavedDataRef.current) {
+        lastSavedDataRef.current = {
+          ...lastSavedDataRef.current,
+          channelPresets: nextPresets,
+          channelPresetsEmpty: false,
+          channel: { ...(lastSavedDataRef.current.channel || {}), openConversationId: conversation.openConversationId },
+        };
+      }
+      if (channelBackupRef.current) {
+        channelBackupRef.current = {
+          channel: { ...channelBackupRef.current.channel, openConversationId: conversation.openConversationId },
+          selectedChannelPreset: conversation.openConversationId,
+        };
+      }
       message.success('群聊已保存为预设');
     } catch (err) {
-      if (String(err?.message || '') !== 'cancel') message.error(err.message || '选择群聊失败');
+      if (String(err?.message || '') !== 'cancel') message.error(err?.message || '选择群聊失败');
     } finally {
       setSelectingGroup(false);
     }
@@ -520,184 +863,329 @@ function SettingsEditor({ title, loadPath, savePath, templates, withChannel = fa
       setChecking(false);
     }
   };
-  const insertVariable = (key) => {
-    if (!activeField) {
-      message.warning('请先点击标题或正文编辑框');
-      return;
-    }
+
+  const insertVariable = (templateKey, key) => {
+    if (editorLocked) return;
     const token = `{{${key}}}`;
-    const current = String(form.getFieldValue(activeField.namePath) || '');
-    const start = Number.isInteger(activeField.start) ? activeField.start : current.length;
-    const end = Number.isInteger(activeField.end) ? activeField.end : start;
-    form.setFieldValue(activeField.namePath, `${current.slice(0, start)}${token}${current.slice(end)}`);
-    setActiveField({ ...activeField, start: start + token.length, end: start + token.length });
+    const targetPath = (activeField?.templateKey === templateKey && activeField?.namePath)
+      ? activeField.namePath
+      : ['templates', templateKey, 'content'];
+    const current = String(form.getFieldValue(targetPath) || '');
+    const rawStart = (activeField?.templateKey === templateKey && Number.isInteger(activeField.start))
+      ? activeField.start
+      : current.length;
+    const start = Math.max(0, Math.min(current.length, rawStart));
+    const rawEnd = (activeField?.templateKey === templateKey && Number.isInteger(activeField.end))
+      ? activeField.end
+      : start;
+    const end = Math.max(start, Math.min(current.length, rawEnd));
+    form.setFieldValue(targetPath, `${current.slice(0, start)}${token}${current.slice(end)}`);
+    setActiveField({
+      templateKey,
+      namePath: targetPath,
+      start: start + token.length,
+      end: start + token.length,
+    });
   };
 
   const selectedPresetName = getPresetName(selectedChannelPreset, channelPresets);
+  const enabledCount = templates.filter((item) => watchedTemplates?.[item.key]?.enabled !== false).length;
+  const globalStatusText = !loaded
+    ? (loading ? '配置加载中' : '配置未获取')
+    : (watchedEnabled === false ? '全局已关闭' : '全局已启用');
 
-  const items = templates.map((item) => ({
-    key: item.key,
-    label: item.label,
-    children: <TemplateFields namePrefix={['templates', item.key]} withButtons={withButtons} canEdit={canEdit} onActiveField={setActiveField} />,
-  }));
-  const templateVars = collectTemplateVars(templates);
-
-  return <Card loading={loading}>
-    <Toolbar onRefresh={load} onReset={reset} onSave={save} canEdit={canEdit} />
-    {topPanel}
+  return (
+    <>
     <Form form={form} layout="vertical">
-      <Form.Item label="总开关" name="enabled" valuePropName="checked"><Switch disabled={!canEdit} /></Form.Item>
-      {renderVariableHelp(templateVars, insertVariable, canEdit)}
-      {withChannel && <Card
-        size="small"
-        title="群发送配置"
-        extra={canEdit ? <Button onClick={() => setChannelEditing((v) => !v)}>{channelEditing ? '锁定配置' : '编辑配置'}</Button> : null}
-        style={{ marginBottom: 12 }}
-      >
+      {loadError && !loading && (
         <Alert
-          type="info"
+          type="error"
           showIcon
-          className="group-channel-config-help"
-          message="日常只需要选择群预设"
-          description={inDingtalk
-            ? '当前在钉钉客户端内打开，可以直接选择群聊并保存为群预设。复杂 ID 已收进高级配置，只有换模板时才需要维护。'
-            : '普通浏览器保留群预设；在钉钉客户端内打开后台后，可以直接选择群聊并保存为群预设。'}
+          style={{ marginBottom: 12 }}
+          message={`配置加载失败：${loadError}`}
+          action={<Button size="small" onClick={load}>重新加载</Button>}
         />
-        <div className="group-channel-config-grid group-channel-basic-grid">
-          <Form.Item label="群会话预设" className="group-channel-span-2">
-            <Select disabled={!canEdit} value={selectedChannelPreset} options={channelPresetOptions} onChange={selectChannelPreset} />
-            <Typography.Text type="secondary" className="group-channel-current">
-              {selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? '当前为自定义群，请在高级配置里填写群会话 ID。' : `当前选择：${selectedPresetName || '群预设'}`}
-            </Typography.Text>
-          </Form.Item>
-          <div className="group-channel-actions">
-            {inDingtalk
-              ? <Button type="primary" htmlType="button" onClick={chooseDingtalkGroup} loading={selectingGroup} disabled={!canEdit}>从钉钉选择群聊</Button>
-              : <Typography.Text type="secondary">钉钉客户端内可选择群聊</Typography.Text>}
-            {canEdit && <Button htmlType="button" onClick={() => setPresetManagerOpen(true)}>管理预设</Button>}
-            <Button htmlType="button" onClick={checkGroupCardConfig} loading={checking}>检测配置</Button>
+      )}
+      <div className="msg-studio-topbar">
+        <Space size={14} wrap>
+          <Space size={8}>
+            <Form.Item name="enabled" valuePropName="checked" noStyle>
+              <Switch disabled={editorLocked} />
+            </Form.Item>
+            <Typography.Text strong>{globalStatusText}</Typography.Text>
+          </Space>
+          <Tag>{loaded ? `${enabledCount} / ${templates.length} 项启用` : `- / ${templates.length} 项启用`}</Tag>
+          {withChannel && (
+            <Tag icon={<TeamOutlined />} color="blue">
+              目标群：{loaded ? (selectedPresetName || '自定义群') : '未获取'}
+            </Tag>
+          )}
+        </Space>
+        <Space wrap>
+          {withChannel && (
+            <Button icon={<SettingOutlined />} disabled={!loaded || loading} onClick={openChannelDrawer}>
+              群发送配置
+            </Button>
+          )}
+          {canTest && (
+            <Button icon={<SendOutlined />} disabled={loading} onClick={() => setTestModalOpen(true)}>
+              发送测试
+            </Button>
+          )}
+          <Button onClick={load} loading={loading} disabled={saving || resetting}>刷新</Button>
+          {canEdit && <Button danger loading={resetting} disabled={!loaded || loading || saving} onClick={reset}>恢复默认</Button>}
+          {canEdit && <Button type="primary" loading={saving} disabled={!loaded || loading || resetting} onClick={save}>保存</Button>}
+        </Space>
+      </div>
+
+      <div className="msg-studio-grid">
+        <Card className="msg-studio-nav" styles={{ body: { padding: 8 } }} loading={loading}>
+          <div className="msg-nav-list">
+            {templates.map((item) => {
+              const isEnabled = loaded && watchedTemplates?.[item.key]?.enabled !== false;
+              const isActive = item.key === activeKey;
+              return (
+                <button
+                  type="button"
+                  key={item.key}
+                  className={`msg-nav-item${isActive ? ' is-active' : ''}`}
+                  onClick={() => setActiveKey(item.key)}
+                >
+                  <span className={`msg-nav-dot${isEnabled ? ' is-on' : ''}`} aria-hidden="true" />
+                  <span className="msg-nav-label">{item.label}</span>
+                  {loaded && !isEnabled && <span className="msg-nav-off">关</span>}
+                </button>
+              );
+            })}
           </div>
-          <Form.Item label="全员广播" name={['channel', 'broadcastAll']} valuePropName="checked"><Switch disabled={!channelEditing} /></Form.Item>
-          <Form.Item label="指定接收人" name={['channel', 'recipients']} className="group-channel-span-2"><Input.TextArea readOnly={!channelEditing} className={!channelEditing ? 'readonly-input' : ''} rows={2} placeholder="不填时按默认接收人；多个 Userid 可用换行或逗号分隔" /></Form.Item>
-        </div>
-        <Collapse
-          className="group-channel-advanced"
-          ghost
-          items={[{
-            key: 'advanced',
-            label: '高级配置：群 ID、模板和字段映射',
-            forceRender: true,
-            children: <div className="group-channel-config-grid">
-              <Form.Item label="群会话 ID" name={['channel', 'openConversationId']} className="group-channel-span-2"><Input readOnly={!channelEditing || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET} className={!channelEditing || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET ? 'readonly-input' : ''} placeholder={selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? '填写钉钉群 openConversationId' : '已从预设自动填入'} /></Form.Item>
-              <Form.Item label="操作人 Userid" name={['channel', 'operatorUserid']}><Input readOnly={!channelEditing} className={!channelEditing ? 'readonly-input' : ''} /></Form.Item>
-              <Form.Item label="卡片模板 ID" name={['channel', 'cardTemplateId']} className="group-channel-span-2"><Input readOnly={!channelEditing} className={!channelEditing ? 'readonly-input' : ''} /></Form.Item>
-              <Form.Item label="搜索图标" name={['channel', 'searchIcon']}><Input readOnly={!channelEditing} className={!channelEditing ? 'readonly-input' : ''} placeholder="可选，填写图标地址" /></Form.Item>
-              <Form.Item label="标题字段 Key" name={['channel', 'titleKey']}><Input readOnly={!channelEditing} className={!channelEditing ? 'readonly-input' : ''} placeholder="留空使用默认标题字段" /></Form.Item>
-              <Form.Item label="内容字段 Key" name={['channel', 'contentKey']}><Input readOnly={!channelEditing} className={!channelEditing ? 'readonly-input' : ''} placeholder="例如 spyj_neirong" /></Form.Item>
-            </div>,
-          }]}
+        </Card>
+
+        <Card className="msg-studio-editor" loading={loading}>
+          {templates.map((item) => (
+            <div key={item.key} style={{ display: item.key === activeKey ? 'block' : 'none' }}>
+              <TemplateEditorPane
+                item={item}
+                withButtons={withButtons}
+                canEdit={canEdit}
+                locked={formBusy}
+                onActiveField={setActiveField}
+                onInsertVar={insertVariable}
+              />
+            </div>
+          ))}
+        </Card>
+      </div>
+
+      {withChannel && (
+        <Drawer
+          title="群发送配置"
+          open={channelDrawerOpen}
+          onClose={() => closeChannelDrawer(true)}
+          width={560}
+          className="product-edit-drawer"
+          forceRender
+          footer={
+            <div className="product-drawer-footer" style={{ justifyContent: 'space-between' }}>
+              <Button onClick={checkGroupCardConfig} loading={checking} disabled={saving}>检测配置</Button>
+              <Space>
+                <Button disabled={saving || selectingGroup} onClick={() => closeChannelDrawer(true)}>关闭</Button>
+                {canEdit && (
+                  <Button
+                    type="primary"
+                    loading={saving}
+                    disabled={!loaded || loading || resetting || selectingGroup}
+                    onClick={async () => {
+                      const ok = await save();
+                      if (ok) closeChannelDrawer(false);
+                    }}
+                  >
+                    保存配置
+                  </Button>
+                )}
+              </Space>
+            </div>
+          }
+        >
+          <div className="product-edit-form">
+            <div className="product-form-section">
+              <div className="product-form-section-title">目标群聊</div>
+              <Form.Item label="群会话预设">
+                <Select
+                  disabled={editorLocked}
+                  value={selectedChannelPreset}
+                  options={channelPresetOptions}
+                  onChange={selectChannelPreset}
+                />
+              </Form.Item>
+              <Space wrap style={{ marginBottom: 14 }}>
+                {inDingtalk && (
+                  <Button type="primary" htmlType="button" onClick={chooseDingtalkGroup} loading={selectingGroup} disabled={editorLocked}>
+                    从钉钉选择群聊
+                  </Button>
+                )}
+                {canEdit && (
+                  <Button htmlType="button" disabled={editorLocked} onClick={() => setPresetManagerOpen(true)}>
+                    管理群预设
+                  </Button>
+                )}
+              </Space>
+              <div className="product-form-grid-2">
+                <Form.Item label="全员广播" name={['channel', 'broadcastAll']} valuePropName="checked" style={{ marginBottom: 0 }}>
+                  <Switch disabled={editorLocked} />
+                </Form.Item>
+              </div>
+              <Form.Item label="指定接收人" name={['channel', 'recipients']} style={{ marginTop: 12, marginBottom: 0 }}>
+                <Input.TextArea
+                  readOnly={!canEdit}
+                  disabled={formBusy}
+                  className={!canEdit ? 'readonly-input' : ''}
+                  rows={2}
+                  placeholder="留空按默认；多个 UserID 用逗号或换行分隔"
+                />
+              </Form.Item>
+            </div>
+
+            <div className="product-form-section">
+              <Collapse
+                className="group-channel-advanced"
+                ghost
+                items={[{
+                  key: 'advanced',
+                  label: '高级配置：群 ID、卡片模板与字段映射',
+                  forceRender: true,
+                  children: (
+                    <Space direction="vertical" style={{ width: '100%' }} size={4}>
+                      <Form.Item label="群会话 ID" name={['channel', 'openConversationId']}>
+                        <Input
+                          readOnly={!canEdit || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET}
+                          disabled={formBusy}
+                          className={!canEdit || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET ? 'readonly-input' : ''}
+                          placeholder={selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? '填写钉钉群 openConversationId' : '已从预设自动填入'}
+                        />
+                      </Form.Item>
+                      <Form.Item label="操作人 UserID" name={['channel', 'operatorUserid']}>
+                        <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} />
+                      </Form.Item>
+                      <Form.Item label="卡片模板 ID" name={['channel', 'cardTemplateId']}>
+                        <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} />
+                      </Form.Item>
+                      <Form.Item label="搜索图标" name={['channel', 'searchIcon']}>
+                        <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} placeholder="可选，填写图标地址" />
+                      </Form.Item>
+                      <div className="product-form-grid-2">
+                        <Form.Item label="标题字段 Key" name={['channel', 'titleKey']} style={{ marginBottom: 0 }}>
+                          <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} placeholder="留空使用默认" />
+                        </Form.Item>
+                        <Form.Item label="内容字段 Key" name={['channel', 'contentKey']} style={{ marginBottom: 0 }}>
+                          <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} placeholder="例如 spyj_neirong" />
+                        </Form.Item>
+                      </div>
+                    </Space>
+                  ),
+                }]}
+              />
+            </div>
+          </div>
+        </Drawer>
+      )}
+
+      </Form>
+
+      {withChannel && (
+        <Modal
+          title="管理群预设"
+          open={presetManagerOpen}
+          onCancel={() => { if (!saving) setPresetManagerOpen(false); }}
+          footer={<Button disabled={saving} onClick={() => setPresetManagerOpen(false)}>关闭</Button>}
+          width={560}
+        >
+          {channelPresets.length ? (
+            <div className="group-channel-preset-list">
+              {channelPresets.map((preset) => (
+                <div className="group-channel-preset-item" key={preset.openConversationId}>
+                  <Typography.Text strong>{preset.name}</Typography.Text>
+                  <Button danger size="small" loading={saving} onClick={() => removeChannelPreset(preset)} disabled={editorLocked}>删除</Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Typography.Text type="secondary">暂无群预设</Typography.Text>
+          )}
+        </Modal>
+      )}
+
+      {withChannel ? (
+        <GroupTestModal
+          open={testModalOpen}
+          onClose={() => setTestModalOpen(false)}
+          defaultEvent={activeKey}
         />
-      </Card>}
-      <Collapse defaultActiveKey={[]} items={items} />
-    </Form>
-    {withChannel && <Modal
-      title="管理群预设"
-      open={presetManagerOpen}
-      onCancel={() => setPresetManagerOpen(false)}
-      footer={<Button onClick={() => setPresetManagerOpen(false)}>关闭</Button>}
-      width={640}
-    >
-      {channelPresets.length ? <div className="group-channel-preset-list">
-        {channelPresets.map((preset) => <div className="group-channel-preset-item" key={preset.openConversationId}>
-          <div>
-            <Typography.Text strong>{preset.name}</Typography.Text>
-            <Typography.Text type="secondary">已保存为后台群预设</Typography.Text>
-          </div>
-          <Button danger size="small" onClick={() => removeChannelPreset(preset)} disabled={!canEdit}>删除</Button>
-        </div>)}
-      </div> : <Alert type="info" showIcon message="暂无群预设" description="可以在钉钉客户端内选择群聊后保存为预设。" />}
-    </Modal>}
-    {extraPanel}
-  </Card>;
+      ) : (
+        <NotifyTestModal
+          open={testModalOpen}
+          onClose={() => setTestModalOpen(false)}
+          defaultEvent={activeKey}
+          canSearchUsers={canSearchUsers}
+        />
+      )}
+    </>
+  );
 }
 
-
-function NotifyTestPanel({ disabled, canSearchUsers }) {
-  const { message } = App.useApp();
-  const [form] = Form.useForm();
-  const [loading, setLoading] = useState(false);
-  const [userOptions, setUserOptions] = useState([]);
-  const searchUsers = async (keyword) => {
-    if (!String(keyword || '').trim()) return;
-    const data = await api(`/admin/users?${qs({ keyword, page: 1, pageSize: 20, source: 'dingtalk' })}`);
-    setUserOptions((data.data || []).map((row) => ({ value: row.userid, label: row.name ? `${row.name}（${row.userid}）` : row.userid, name: row.name || '' })));
-  };
-  const submit = async (values) => {
-    setLoading(true);
-    try {
-      await api('/admin/settings/notify/test', { method: 'POST', body: values });
-      message.success('私聊测试已发送');
-    } catch (err) {
-      message.error(err.message || '私聊测试失败');
-    } finally {
-      setLoading(false);
-    }
-  };
-  return <Card size="small" title="私聊测试" style={{ margin: '12px 0' }}>
-    <Form form={form} layout="inline" onFinish={submit} className="notify-test-form">
-      <Form.Item name="event" rules={[{ required: true, message: '请选择事件' }]}><Select placeholder="选择通知类型" style={{ width: 180 }} options={notifyTemplates.map((item) => ({ value: item.key, label: item.label }))} /></Form.Item>
-{canSearchUsers ? <Form.Item name="userid" rules={[{ required: true, message: '请选择测试用户' }]}><Select showSearch placeholder="搜索并选择内部测试用户" style={{ width: 280 }} filterOption={false} onSearch={searchUsers} options={userOptions} onChange={(userid, option) => form.setFieldsValue({ userid, name: option?.name || '' })} /></Form.Item> : <Form.Item name="userid" rules={[{ required: true, message: '请输入测试用户 Userid' }]}><Input placeholder="内部测试用户 Userid" style={{ width: 220 }} /></Form.Item>}
-      <Form.Item name="name"><Input placeholder={canSearchUsers ? "用户姓名" : "可选：用户姓名"} style={{ width: 160 }} readOnly={canSearchUsers} /></Form.Item>
-      <Button type="primary" htmlType="submit" loading={loading} disabled={disabled}>发送测试</Button>
-    </Form>
-  </Card>;
-}
-
-function GroupCardActions({ canTest }) {
-  const { message, modal } = App.useApp();
-  const [testForm] = Form.useForm();
-  const [loading, setLoading] = useState(false);
-
-  const testSend = async () => {
-    if (!canTest || loading) return;
-    const values = testForm.getFieldsValue(true);
-    const hide = message.loading('正在发送群卡测试…', 0);
-    setLoading(true);
-    try {
-      await api('/admin/settings/group-card/test', { method: 'POST', body: { event: values.event || 'manual' } });
-      modal.success({
-        title: '群卡测试已提交',
-        okText: '知道了',
-        content: '已按当前群发送配置发送模板测试。',
-      });
-    } catch (err) {
-      modal.error({
-        title: '群卡测试失败',
-        okText: '知道了',
-        content: err.message || '请检查群会话、机器人编码、卡片模板和操作人配置。',
-      });
-    } finally {
-      hide?.();
-      setLoading(false);
-    }
-  };
-
-  return <Card size="small" title="群卡模板测试" style={{ width: '100%', marginTop: 12 }}>
-    <Form form={testForm} layout="inline" initialValues={{ event: 'manual' }} className="group-card-test-form">
-      <Form.Item name="event">
-        <Select style={{ width: 200 }} options={groupTemplates.map((item) => ({ value: item.key, label: item.label }))} />
-      </Form.Item>
-      <Button type="primary" htmlType="button" onClick={testSend} loading={loading} disabled={!canTest}>发送模板测试</Button>
-    </Form>
-  </Card>;
-}
-
-export default function Messages({ me }) {
+export default function Messages({ me, onTabChange, initialTab }) {
   const canEdit = hasPermission(me, 'messages:edit');
   const canTest = hasPermission(me, 'messages:test');
   const canSearchUsers = hasPermission(me, 'users:view');
-  return <Tabs items={[
-    { key: 'notify', label: '私聊通知模板', children: <SettingsEditor title="私聊通知模板" loadPath="/admin/settings/notify" savePath="/admin/settings/notify" templates={notifyTemplates} canEdit={canEdit} topPanel={<NotifyTestPanel disabled={!canTest} canSearchUsers={canSearchUsers} />} /> },
-    { key: 'group', label: '群卡片模板', children: <SettingsEditor title="群卡片模板" loadPath="/admin/settings/group-card" savePath="/admin/settings/group-card" templates={groupTemplates} withChannel withButtons canEdit={canEdit} extraPanel={<GroupCardActions canTest={canTest} />} /> },
-  ]} />;
+  const validTabs = ['notify', 'group'];
+  const [activeTab, setActiveTab] = useState(() => resolveTabKey(initialTab, validTabs, 'notify'));
+
+  useEffect(() => {
+    setActiveTab(resolveTabKey(initialTab, validTabs, 'notify'));
+  }, [initialTab]);
+
+  const changeTab = (next) => {
+    setActiveTab(next);
+    onTabChange?.(next);
+  };
+
+  return (
+    <Tabs
+      className="page-tabs"
+      activeKey={activeTab}
+      onChange={changeTab}
+      items={[
+        {
+          key: 'notify',
+          label: '私聊通知模板',
+          children: (
+            <SettingsEditor
+              title="私聊通知模板"
+              loadPath="/admin/settings/notify"
+              savePath="/admin/settings/notify"
+              templates={notifyTemplates}
+              canEdit={canEdit}
+              canTest={canTest}
+              canSearchUsers={canSearchUsers}
+            />
+          ),
+        },
+        {
+          key: 'group',
+          label: '群卡片模板',
+          children: (
+            <SettingsEditor
+              title="群卡片模板"
+              loadPath="/admin/settings/group-card"
+              savePath="/admin/settings/group-card"
+              templates={groupTemplates}
+              withChannel
+              withButtons
+              canEdit={canEdit}
+              canTest={canTest}
+            />
+          ),
+        },
+      ]}
+    />
+  );
 }

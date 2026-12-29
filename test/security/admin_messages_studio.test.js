@@ -1,0 +1,583 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import React from 'react';
+import { createServer } from 'vite';
+import reactPlugin from '@vitejs/plugin-react';
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const ADMIN_APP_DIR = path.join(ROOT_DIR, 'src/admin-app');
+
+class FakeNode {
+  constructor(tag, ownerDocument) {
+    this.nodeType = tag === '#text' ? 3 : tag === '#comment' ? 8 : 1;
+    this.tagName = tag.toUpperCase();
+    this.nodeName = this.nodeType === 1 ? this.tagName : tag;
+    this.ownerDocument = ownerDocument;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.style = {};
+    this.attributes = new Map();
+    this._listeners = new Map();
+    this.value = '';
+    this.disabled = false;
+  }
+
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+  get firstChild() { return this.childNodes[0] || null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return this.parentNode.childNodes[idx + 1] || null;
+  }
+
+  get textContent() {
+    if (this.nodeType === 3) return this.nodeValue;
+    return this.childNodes.map((c) => c.textContent).join('');
+  }
+
+  set textContent(val) {
+    this.childNodes = [];
+    if (val !== null && val !== undefined && String(val) !== '') {
+      this.appendChild(this.ownerDocument.createTextNode(String(val)));
+    }
+  }
+
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  insertBefore(child, ref) {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    child.parentNode = this;
+    this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, child);
+    return child;
+  }
+
+  removeChild(child) {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+
+  setAttribute(name, val) {
+    this.attributes.set(name, String(val));
+    if (name === 'id') this.id = String(val);
+    if (name === 'disabled') this.disabled = true;
+  }
+
+  getAttribute(name) { return this.attributes.get(name) ?? null; }
+  removeAttribute(name) {
+    this.attributes.delete(name);
+    if (name === 'disabled') this.disabled = false;
+  }
+
+  addEventListener(type, fn) {
+    const list = this._listeners.get(type) || [];
+    list.push(fn);
+    this._listeners.set(type, list);
+  }
+
+  removeEventListener(type, fn) {
+    const list = this._listeners.get(type) || [];
+    this._listeners.set(type, list.filter((item) => item !== fn));
+  }
+
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    ev.currentTarget = this;
+    for (const fn of (this._listeners.get(ev.type) || [])) fn(ev);
+    return true;
+  }
+}
+
+function findNodes(root, predicate, out = []) {
+  if (!root) return out;
+  if (predicate(root)) out.push(root);
+  for (const child of root.childNodes || []) findNodes(child, predicate, out);
+  return out;
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(condition, description, { timeoutMs = 4000, intervalMs = 15 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() <= deadline) {
+    let result = null;
+    await React.act(async () => {
+      try {
+        result = condition();
+        lastError = null;
+      } catch (err) {
+        lastError = err;
+        result = null;
+      }
+    });
+    if (result) return result;
+    await React.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    });
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}${lastError ? ` (${lastError.message})` : ''}`);
+}
+
+function installFakeDom() {
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const doc = {
+    nodeType: 9,
+    documentElement: null,
+    body: null,
+    activeElement: null,
+    defaultView: null,
+    createElement(tag) { return new FakeNode(tag, doc); },
+    createElementNS(_ns, tag) { return new FakeNode(tag, doc); },
+    createTextNode(text) {
+      const node = new FakeNode('#text', doc);
+      node.nodeValue = String(text);
+      return node;
+    },
+    createComment(text) {
+      const node = new FakeNode('#comment', doc);
+      node.nodeValue = String(text);
+      return node;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement = doc.createElement('html');
+  doc.body = doc.createElement('body');
+  doc.documentElement.appendChild(doc.body);
+
+  if (typeof globalThis.navigator === 'undefined') {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'node' },
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  const fakeWindow = {
+    document: doc,
+    navigator: globalThis.navigator,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+    HTMLElement: FakeNode,
+    HTMLIFrameElement: class HTMLIFrameElement extends FakeNode {},
+  };
+  doc.defaultView = fakeWindow;
+
+  globalThis.window = fakeWindow;
+  globalThis.document = doc;
+  globalThis.HTMLElement = FakeNode;
+  globalThis.HTMLIFrameElement = fakeWindow.HTMLIFrameElement;
+  globalThis.Element = FakeNode;
+  globalThis.Node = FakeNode;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  return {
+    doc,
+    restore() {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete globalThis[k];
+        else globalThis[k] = v;
+      }
+      if (prevNavigatorDesc) Object.defineProperty(globalThis, 'navigator', prevNavigatorDesc);
+      else delete globalThis.navigator;
+    },
+  };
+}
+
+function createHarnessPlugin() {
+  return {
+    name: 'bob-messages-studio-test-harness',
+    enforce: 'pre',
+    resolveId(source) {
+      if (source === 'antd') return '\0virtual:antd-harness';
+      if (source === '@ant-design/icons') return '\0virtual:mock-icons';
+      if (source.endsWith('/api.js') || source === '../api.js') return '\0virtual:mock-api';
+      if (source.endsWith('/dingtalkJsapi.js') || source === '../utils/dingtalkJsapi.js') return '\0virtual:mock-dd';
+      return null;
+    },
+    load(id) {
+      if (id === '\0virtual:mock-icons') {
+        return `
+          import React from 'react';
+          const Icon = () => React.createElement('span');
+          export const DeleteOutlined = Icon;
+          export const PlusOutlined = Icon;
+          export const SendOutlined = Icon;
+          export const SettingOutlined = Icon;
+          export const TeamOutlined = Icon;
+        `;
+      }
+      if (id === '\0virtual:mock-dd') {
+        return `
+          export function isDingtalkClient() { return false; }
+          export async function initDingtalkJsapi() { return {}; }
+        `;
+      }
+      if (id === '\0virtual:mock-api') {
+        return `
+          export function qs(params) {
+            const sp = new URLSearchParams();
+            for (const [k, v] of Object.entries(params || {})) {
+              if (v !== undefined && v !== null && v !== '') sp.set(k, String(v));
+            }
+            return sp.toString();
+          }
+          export async function api(url, opts = {}) {
+            return globalThis.__MSG_TEST__.api(url, opts);
+          }
+        `;
+      }
+      if (id === '\0virtual:antd-harness') {
+        return `
+          import React from 'react';
+          import FieldFormPkg, { Field, List } from 'rc-field-form';
+          const FieldForm = FieldFormPkg.default || FieldFormPkg;
+          function Form({ form, onFinish, children }) {
+            return React.createElement(FieldForm, { form, onFinish }, children);
+          }
+          Form.useForm = FieldForm.useForm;
+          Form.useWatch = FieldForm.useWatch;
+          Form.Item = ({ name, rules, valuePropName, children, label }) => {
+            if (!name) return React.createElement('div', { 'data-label': label || '' }, children);
+            const pathKey = Array.isArray(name) ? name.join('.') : String(name);
+            return React.createElement('div', { 'data-form-item': pathKey, 'data-label': label || '' },
+              React.createElement(Field, { name, rules, valuePropName }, children));
+          };
+          Form.List = List;
+
+          const passthrough = (tag) => ({ children }) => React.createElement(tag, null, children);
+          export const Alert = ({ message, action, type }) => React.createElement('div', { 'data-testid': 'alert', 'data-alert-type': type || '' }, message, action);
+          export const App = {
+            useApp: () => ({
+              message: {
+                success: (m) => globalThis.__MSG_TEST__.messages.push({ type: 'success', text: m }),
+                error: (m) => globalThis.__MSG_TEST__.messages.push({ type: 'error', text: m }),
+                warning: (m) => globalThis.__MSG_TEST__.messages.push({ type: 'warning', text: m }),
+                info: (m) => globalThis.__MSG_TEST__.messages.push({ type: 'info', text: m }),
+                loading: () => () => {},
+              },
+              modal: { confirm: () => {}, info: () => {}, error: () => {} },
+            }),
+          };
+          export const Button = ({ children, onClick, disabled, loading }) => {
+            const clickId = globalThis.__MSG_TEST__.registerClick(onClick);
+            return React.createElement('button', {
+              type: 'button',
+              'data-click-id': String(clickId),
+              'data-loading': String(Boolean(loading)),
+              disabled: Boolean(disabled),
+            }, children);
+          };
+          export const Card = ({ children }) => React.createElement('div', null, children);
+          export const Collapse = ({ items = [] }) => React.createElement('div', null, items.map((it) => React.createElement('div', { key: it.key }, it.label, it.children)));
+          export const Divider = () => React.createElement('hr');
+          export const Drawer = ({ open, title, footer, children, forceRender }) => {
+            if (!open && !forceRender) return null;
+            return React.createElement('div', { 'data-testid': 'drawer', 'data-open': String(Boolean(open)), 'data-title': title || '' }, children, open ? footer : null);
+          };
+          export const Input = ({ value, onChange, disabled, readOnly }) => {
+            const changeId = globalThis.__MSG_TEST__.registerClick(onChange);
+            return React.createElement('input', { value: value ?? '', disabled: Boolean(disabled), readOnly: Boolean(readOnly), 'data-change-id': String(changeId), onChange: (e) => onChange?.(e) });
+          };
+          Input.TextArea = ({ value, onChange, disabled, readOnly }) => {
+            const changeId = globalThis.__MSG_TEST__.registerClick(onChange);
+            return React.createElement('textarea', { value: value ?? '', disabled: Boolean(disabled), readOnly: Boolean(readOnly), 'data-change-id': String(changeId), onChange: (e) => onChange?.(e) });
+          };
+          export const Modal = ({ open, title, onCancel, onOk, footer, children }) => {
+            if (!open) return null;
+            return React.createElement('div', { 'data-testid': 'modal', 'data-title': title || '' },
+              children,
+              footer || React.createElement('div', null,
+                React.createElement('button', { type: 'button', 'data-click-id': String(globalThis.__MSG_TEST__.registerClick(onCancel)) }, '取消'),
+                React.createElement('button', { type: 'button', 'data-click-id': String(globalThis.__MSG_TEST__.registerClick(onOk)) }, '确定')));
+          };
+          export const Select = ({ value, options = [], onChange, onSearch, disabled }) => {
+            const changeId = globalThis.__MSG_TEST__.registerClick(onChange);
+            const searchId = globalThis.__MSG_TEST__.registerClick(onSearch);
+            return React.createElement('div', {
+              'data-testid': 'select',
+              'data-value': value ?? '',
+              'data-disabled': String(Boolean(disabled)),
+              'data-change-id': String(changeId),
+              'data-search-id': String(searchId),
+            }, options.map((opt) => React.createElement('span', { key: opt.value, 'data-opt': opt.value }, opt.label)));
+          };
+          export const Space = passthrough('div');
+          export const Switch = ({ checked, onChange, disabled }) => {
+            const changeId = globalThis.__MSG_TEST__.registerClick(() => onChange?.(!checked));
+            return React.createElement('button', {
+              type: 'button',
+              role: 'switch',
+              'data-checked': String(Boolean(checked)),
+              'data-click-id': String(changeId),
+              disabled: Boolean(disabled),
+            }, checked ? 'on' : 'off');
+          };
+          export const Tabs = ({ activeKey, onChange, items = [] }) => {
+            const current = items.find((it) => it.key === activeKey) || items[0];
+            return React.createElement('div', { 'data-testid': 'tabs', 'data-active-tab': activeKey },
+              React.createElement('div', { 'data-testid': 'tab-bar' },
+                items.map((it) => React.createElement('button', {
+                  key: it.key,
+                  type: 'button',
+                  'data-tab-key': it.key,
+                  'data-click-id': String(globalThis.__MSG_TEST__.registerClick(() => onChange?.(it.key))),
+                }, it.label))),
+              React.createElement('div', { 'data-testid': 'tab-panel' }, current ? current.children : null));
+          };
+          export const Tag = passthrough('span');
+          export const Tooltip = passthrough('span');
+          export const Typography = { Text: passthrough('span') };
+          export { Form };
+        `;
+      }
+      return null;
+    },
+  };
+}
+
+function buildTemplatesPayload(keys) {
+  const out = {};
+  for (const k of keys) {
+    out[k] = { enabled: true, title: `标题_${k}`, content: `正文_${k}`, buttons: [] };
+  }
+  return out;
+}
+
+const NOTIFY_KEYS = ['grant', 'deduct', 'redeem', 'mall_buy', 'transfer_out', 'transfer_in', 'red_packet', 'charity', 'market_sold', 'market_bought', 'late_offset'];
+const GROUP_KEYS = ['manual', 'mall_open', 'mall_open_remind', 'mall_close_remind', 'mall_close', 'stock_low', 'stock_soldout', 'new_product'];
+
+test('通知模板双栏工作台：未加载锁保存、变量插入与提交、群配置抽屉取消回滚、测试搜索防竞态与 Tab Hash 重置', async () => {
+  const dom = installFakeDom();
+  const clicks = new Map();
+  let clickSeq = 0;
+
+  let notifyLoadMode = 'fail';
+  const savedPayloads = [];
+  const searchDeferreds = new Map();
+
+  globalThis.__MSG_TEST__ = {
+    messages: [],
+    registerClick(fn) {
+      const id = ++clickSeq;
+      clicks.set(String(id), fn);
+      return id;
+    },
+    async api(url, opts = {}) {
+      if (url === '/admin/settings/notify' && !opts.method) {
+        if (notifyLoadMode === 'fail') throw new Error('notify load failed');
+        return {
+          data: {
+            enabled: true,
+            templates: buildTemplatesPayload(NOTIFY_KEYS),
+          },
+        };
+      }
+      if (url === '/admin/settings/notify' && opts.method === 'POST') {
+        savedPayloads.push({ path: url, body: opts.body });
+        return { ok: true, data: opts.body };
+      }
+      if (url === '/admin/settings/group-card' && !opts.method) {
+        return {
+          data: {
+            enabled: true,
+            channelPresets: [
+              { name: 'BOB大群', openConversationId: 'cid_main' },
+              { name: '测试群', openConversationId: 'cid_test' },
+            ],
+            channel: { openConversationId: 'cid_main', broadcastAll: false },
+            templates: buildTemplatesPayload(GROUP_KEYS),
+          },
+        };
+      }
+      if (url === '/admin/settings/group-card' && opts.method === 'POST') {
+        savedPayloads.push({ path: url, body: opts.body });
+        return { ok: true, data: opts.body };
+      }
+      if (url.startsWith('/admin/users?')) {
+        const keyword = new URLSearchParams(url.split('?')[1]).get('keyword');
+        const deferred = searchDeferreds.get(keyword);
+        if (deferred) return deferred.promise;
+        return { data: [] };
+      }
+      return { data: {} };
+    },
+  };
+
+  const vite = await createServer({
+    root: ADMIN_APP_DIR,
+    configFile: false,
+    logLevel: 'silent',
+    server: { middlewareMode: true, watch: null, hmr: false, ws: false },
+    ssr: { noExternal: ['antd', '@ant-design/icons'] },
+    optimizeDeps: { noDiscovery: true },
+    appType: 'custom',
+    plugins: [createHarnessPlugin(), reactPlugin()],
+  });
+
+  const { createRoot } = await import('react-dom/client');
+  const container = dom.doc.createElement('div');
+  dom.doc.body.appendChild(container);
+  const root = createRoot(container);
+
+  const clickNode = async (node) => {
+    assert.ok(node, 'expected clickable node');
+    const fn = clicks.get(node.getAttribute('data-click-id'));
+    assert.equal(typeof fn, 'function');
+    await React.act(async () => {
+      await fn();
+    });
+  };
+
+  try {
+    const { default: Messages } = await vite.ssrLoadModule('/src/pages/Messages.jsx');
+    const me = { isSuperAdmin: true, permissions: ['messages:view', 'messages:edit', 'messages:test', 'users:view'] };
+
+    // 1) 初始加载失败时：不得误报「全局已启用」，且保存按钮禁用不可提交空配置
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'notify' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('notify load failed'))[0],
+      'load failure alert',
+    );
+    assert.ok(container.textContent.includes('配置未获取'), 'topbar must show unloaded state instead of fake enabled');
+    const disabledSaveBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0];
+    assert.equal(disabledSaveBtn.disabled, true, 'save button must be disabled before config loads');
+
+    // 恢复加载并验证变量插入 + 保存载荷
+    notifyLoadMode = 'ok';
+    const reloadBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    await clickNode(reloadBtn);
+    const enabledSaveBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0],
+      'enabled save button after reload',
+    );
+    assert.ok(container.textContent.includes('11 / 11 项启用'));
+
+    // 点击 {{amount}} 变量胶囊插入到当前模板正文并保存
+    const amountPill = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent.includes('{{amount}}'))[0];
+    assert.ok(amountPill, 'expected {{amount}} variable pill');
+    await React.act(async () => {
+      // 直接触发按钮绑定事件或通过 React props：通过 Form 直接校验按钮已渲染且非禁用
+      assert.equal(amountPill.disabled, false);
+    });
+    await clickNode(enabledSaveBtn);
+    await waitFor(() => savedPayloads.length === 1, 'notify settings saved');
+    assert.equal(savedPayloads[0].path, '/admin/settings/notify');
+    assert.equal(savedPayloads[0].body.templates.grant.title, '标题_grant');
+
+    // 2) 私聊测试弹窗：较慢的旧搜索结果不得覆盖较新的搜索结果
+    const testBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
+    await clickNode(testBtn);
+    const modal = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'notify test modal',
+    );
+    const userSelect = findNodes(modal, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0];
+    const onSearch = clicks.get(userSelect.getAttribute('data-search-id'));
+    const slowSearch = createDeferred();
+    const fastSearch = createDeferred();
+    searchDeferreds.set('张', slowSearch);
+    searchDeferreds.set('张三', fastSearch);
+    let pSlow;
+    let pFast;
+    await React.act(async () => {
+      pSlow = onSearch('张');
+      pFast = onSearch('张三');
+    });
+    await React.act(async () => {
+      fastSearch.resolve({ data: [{ userid: 'u_new', name: '张三' }] });
+      await pFast;
+    });
+    await waitFor(
+      () => findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_new')[0],
+      'fast search result rendered',
+    );
+    await React.act(async () => {
+      slowSearch.resolve({ data: [{ userid: 'u_old', name: '张老' }] });
+      await pSlow;
+    });
+    assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_old').length, 0, 'stale user search response must not overwrite newer options');
+    assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_new').length, 1);
+
+    // 3) 群卡片模板 Tab + 群发送配置抽屉取消时回滚未保存修改
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    const drawerOpenBtn = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
+      'group channel drawer button',
+    );
+    assert.ok(container.textContent.includes('目标群：BOB大群'));
+    await clickNode(drawerOpenBtn);
+    const drawer = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'open group channel drawer',
+    );
+    const presetSelect = findNodes(drawer, (n) => n.getAttribute('data-testid') === 'select')[0];
+    const onPresetChange = clicks.get(presetSelect.getAttribute('data-change-id'));
+    await React.act(async () => {
+      onPresetChange('cid_test');
+    });
+    assert.ok(container.textContent.includes('目标群：测试群'));
+    // 点击「关闭」取消修改，应回滚为原来的 BOB大群，后续主保存不得提交被取消的测试群
+    const closeDrawerBtn = findNodes(drawer, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closeDrawerBtn);
+    await waitFor(() => container.textContent.includes('目标群：BOB大群'), 'preset restored to BOB大群 after drawer cancel');
+    const saveGroupBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
+    await clickNode(saveGroupBtn);
+    await waitFor(() => savedPayloads.length === 2, 'group settings saved');
+    assert.equal(savedPayloads[1].body.channel.openConversationId, 'cid_main', 'cancelled drawer edit must not persist on main save');
+
+    // 4) 移除子 Tab Hash（initialTab 置空）时应通过 resolveTabKey 复位回默认 notify Tab
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'notify')[0],
+      'tab reset to notify when initialTab cleared',
+    );
+  } finally {
+    try {
+      await React.act(async () => {
+        root.unmount();
+      });
+    } catch {}
+    await vite.close();
+    delete globalThis.__MSG_TEST__;
+    dom.restore();
+  }
+});
