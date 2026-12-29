@@ -802,6 +802,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let skipCommitNextPresetPost = false;
   let skipCommitNextGroupPatch = false;
   let rejectNextPatchAsLegacy404 = false;
+  let rejectNextPresetPatchAsLegacy404 = false;
+  const presetPostPaths = [];
   let groupFallbackOpenConversationId = '';
   let dropBeforeNextGroupPost = false;
   let dropAfterNextGroupPost = false;
@@ -943,7 +945,14 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         }
         return { ok: true, data: toFrontendGroupCard(saved) };
       }
-      if (url === '/admin/settings/group-card/preset' && opts.method === 'POST') {
+      if ((url === '/admin/settings/group-card/preset' || url === '/admin/settings/group-card/preset/patch') && opts.method === 'POST') {
+        presetPostPaths.push(url);
+        if (url.endsWith('/patch') && rejectNextPresetPatchAsLegacy404) {
+          rejectNextPresetPatchAsLegacy404 = false;
+          const err = new Error('请求的资源不存在');
+          err.status = 404;
+          throw err;
+        }
         if (dropBeforeNextPresetPost) {
           dropBeforeNextPresetPost = false;
           throw new TypeError('Failed to fetch');
@@ -2810,6 +2819,153 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     });
     await waitFor(() => getGroupPanel().textContent.includes('目标群：群B'), 'second active delete confirmation succeeds and activates 群B');
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_b');
+
+    // 16) 本轮 3 项回归：
+    //     a) 钉钉直选激活必须走独立 /preset/patch 端点，滚动发布命中旧后端返回 404 时不得激活新群
+    await clickNode(findNodes(presetModalR20, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    dingtalkChatQueue.push({ openConversationId: 'cid_legacy_404_dd', title: '旧实例拒绝群', chatType: 'group' });
+    rejectNextPresetPatchAsLegacy404 = true;
+    const msgsBeforeLegacyPreset404 = globalThis.__MSG_TEST__.messages.length;
+    const confirmsBeforeLegacyPreset404 = globalThis.__MSG_TEST__.confirms.length;
+    let legacyPreset404Promise;
+    await React.act(async () => {
+      legacyPreset404Promise = clicks.get(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmLegacyPreset404 = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeLegacyPreset404],
+      'legacy 404 preset confirm opened',
+    );
+    await React.act(async () => {
+      confirmLegacyPreset404.onOk();
+      await legacyPreset404Promise;
+    });
+    assert.ok(
+      globalThis.__MSG_TEST__.messages.slice(msgsBeforeLegacyPreset404).some((m) => m.type === 'error' && m.text.includes('请求的资源不存在')),
+      'legacy 404 on /preset/patch must surface error',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_b', 'legacy 404 on /preset/patch must not change active group');
+    assert.ok(
+      presetPostPaths.length > 0 && presetPostPaths.every((p) => p === '/admin/settings/group-card/preset/patch'),
+      'all chooseDingtalkGroup writes must target the audience-checked /preset/patch endpoint',
+    );
+
+    //     b) 抽屉存在本地草稿 u_local 且另一位管理员并发修改服务端接收人为 u_remote：
+    //        1) 钉钉激活命中 409 恢复后仍保留本地草稿 u_local，再次确认时弹窗必须明确列出服务端生效 u_remote 并区分未生效本地草稿 u_local
+    const recInputR21 = findNodes(
+      findNodes(drawerR20, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    await React.act(async () => {
+      clicks.get(recInputR21.getAttribute('data-change-id'))({ target: { value: 'u_local' } });
+    });
+    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { recipients: ['u_remote'] } });
+    dingtalkChatQueue.push({ openConversationId: 'cid_r21_dd', title: 'R21钉钉群', chatType: 'group' });
+    const confirmsBeforeR21Pick1 = globalThis.__MSG_TEST__.confirms.length;
+    let r21PickPromise1;
+    await React.act(async () => {
+      r21PickPromise1 = clicks.get(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmR21Pick1 = await waitFor(() => globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Pick1], 'r21 first pick confirm opened');
+    await React.act(async () => {
+      confirmR21Pick1.onOk();
+      await r21PickPromise1;
+    });
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_b', '409 must block DingTalk activation when remote recipients changed');
+    const recStillLocalAfter409 = findNodes(
+      findNodes(drawerR20, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    assert.equal(recStillLocalAfter409.value, 'u_local', 'local draft u_local remains in drawer after 409 reconciliation');
+    // 重试激活：确认弹窗必须清晰展示服务端已生效的 u_remote 与未生效的本地草稿 u_local
+    dingtalkChatQueue.push({ openConversationId: 'cid_r21_dd', title: 'R21钉钉群', chatType: 'group' });
+    const confirmsBeforeR21Pick2 = globalThis.__MSG_TEST__.confirms.length;
+    let r21PickPromise2;
+    await React.act(async () => {
+      r21PickPromise2 = clicks.get(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmR21Pick2 = await waitFor(() => globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Pick2], 'r21 retry pick confirm opened');
+    assert.ok(String(confirmR21Pick2.content).includes('指定接收人：u_remote'), 'retry DingTalk confirm must show actual persisted recipients u_remote');
+    assert.ok(String(confirmR21Pick2.content).includes('抽屉内未保存草稿') && String(confirmR21Pick2.content).includes('u_local') && String(confirmR21Pick2.content).includes('尚未生效'), 'retry DingTalk confirm must separate local draft u_local as not yet effective');
+    await React.act(async () => {
+      confirmR21Pick2.onOk();
+      await r21PickPromise2;
+    });
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：R21钉钉群'), 'r21 retry pick succeeded');
+
+    //        2) 删除当前生效预设同样在确认框展示服务端已生效的 u_remote_2 并区分未生效本地草稿 u_local
+    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { recipients: ['u_remote_2'] } });
+    await clickNode(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0]);
+    const presetModalR21 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+      'preset modal opened for r21 active delete audience confirm check',
+    );
+    const confirmsBeforeR21Del1 = globalThis.__MSG_TEST__.confirms.length;
+    let r21DelPromise1;
+    await React.act(async () => {
+      r21DelPromise1 = clicks.get(findNodes(presetModalR21, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0].getAttribute('data-click-id'))();
+    });
+    await React.act(async () => {
+      globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Del1].onOk();
+      await r21DelPromise1;
+    });
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_r21_dd', '409 must block active preset deletion when remote recipients changed');
+    const confirmsBeforeR21Del2 = globalThis.__MSG_TEST__.confirms.length;
+    let r21DelPromise2;
+    await React.act(async () => {
+      r21DelPromise2 = clicks.get(findNodes(presetModalR21, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0].getAttribute('data-click-id'))();
+    });
+    const confirmR21Del2 = globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Del2];
+    assert.ok(String(confirmR21Del2.content).includes('指定接收人：u_remote_2'), 'active delete confirm must show actual persisted recipients u_remote_2');
+    assert.ok(String(confirmR21Del2.content).includes('抽屉内未保存草稿') && String(confirmR21Del2.content).includes('u_local') && String(confirmR21Del2.content).includes('尚未生效'), 'active delete confirm must separate local draft u_local as not yet effective');
+    await React.act(async () => {
+      confirmR21Del2.onCancel();
+      await r21DelPromise2;
+    });
+    await clickNode(findNodes(presetModalR21, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    await clickNode(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+
+    //     c) 私聊测试搜索成功后再搜索另一关键词失败：必须清空旧搜索结果，避免误选之前搜出的同事
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await clickNode(findNodes(getNotifyPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0]);
+    const notifyModalR21 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'notify test modal opened for search failure clear test',
+    );
+    const searchSelectR21 = findNodes(notifyModalR21, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0];
+    const okSearchDef = createDeferred();
+    searchDeferreds.set('alice_r21', okSearchDef);
+    await React.act(async () => {
+      clicks.get(searchSelectR21.getAttribute('data-search-id'))('alice_r21');
+    });
+    await React.act(async () => {
+      okSearchDef.resolve({ data: [{ userid: 'u_alice_r21', name: '爱丽丝' }] });
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => findNodes(notifyModalR21, (n) => n.getAttribute('data-opt') === 'u_alice_r21').length === 1,
+      'initial recipient search populated option',
+    );
+    const failSearchDef = createDeferred();
+    searchDeferreds.set('bob_fail_r21', failSearchDef);
+    const msgsBeforeSearchFail = globalThis.__MSG_TEST__.messages.length;
+    await React.act(async () => {
+      clicks.get(searchSelectR21.getAttribute('data-search-id'))('bob_fail_r21');
+    });
+    await React.act(async () => {
+      failSearchDef.reject(new Error('user search unavailable'));
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => globalThis.__MSG_TEST__.messages.slice(msgsBeforeSearchFail).some((m) => m.type === 'error' && m.text.includes('user search unavailable')),
+      'failed recipient search surfaced error',
+    );
+    assert.equal(
+      findNodes(notifyModalR21, (n) => n.getAttribute('data-opt') === 'u_alice_r21').length,
+      0,
+      'failed recipient search must clear stale options from prior search',
+    );
   } finally {
     try {
       await React.act(async () => {

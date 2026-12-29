@@ -416,6 +416,7 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
       })));
     } catch (err) {
       if (mountedRef.current && reqId === searchReqIdRef.current) {
+        setUserOptions([]);
         message.error(err?.message || '搜索接收人失败');
       }
     }
@@ -648,7 +649,7 @@ function serverSupportsMode(data, mode) {
 }
 
 function hasRequiredPartialModes(data, withChannel) {
-  const required = withChannel ? ['templates', 'channel', 'delete_preset'] : ['templates'];
+  const required = withChannel ? ['templates', 'channel', 'delete_preset', 'upsert_preset'] : ['templates'];
   return required.every((mode) => serverSupportsMode(data, mode));
 }
 
@@ -708,6 +709,35 @@ function normalizeChannelFieldForCompare(key, val) {
     return val === null || val === undefined ? '' : String(val).trim();
   }
   return val;
+}
+
+function formatAudienceSummary(audience) {
+  if (!audience || typeof audience !== 'object') return '未知';
+  const broadcastText = audience.broadcastAll ? '全员广播：开启' : '全员广播：关闭';
+  const list = normalizeRecipientsForCompare(audience.recipients);
+  const recipientsText = list.length ? `指定接收人：${list.join('、')}` : '指定接收人：默认（未指定）';
+  return `${broadcastText}；${recipientsText}`;
+}
+
+function buildAudienceConfirmDetail(expectedAudience, currentChannelDraft) {
+  const persistedAudienceNote = expectedAudience
+    ? `服务端当前已生效的推送范围：${formatAudienceSummary(expectedAudience)}。`
+    : '';
+  const draft = currentChannelDraft && typeof currentChannelDraft === 'object' ? currentChannelDraft : {};
+  const localAudienceDraft = {
+    broadcastAll: Boolean(draft.broadcastAll === true),
+    recipients: normalizeRecipientsForCompare(draft.recipients),
+  };
+  const hasUnsavedAudienceDraft = Boolean(
+    expectedAudience && (
+      localAudienceDraft.broadcastAll !== expectedAudience.broadcastAll
+      || !valuesEqual(localAudienceDraft.recipients, expectedAudience.recipients)
+    ),
+  );
+  const unsavedDraftNote = hasUnsavedAudienceDraft
+    ? `抽屉内未保存草稿（${formatAudienceSummary(localAudienceDraft)}）尚未生效，需点击“保存配置”才会应用。`
+    : '抽屉内未保存的接收人限制尚不会生效。';
+  return { persistedAudienceNote, unsavedDraftNote, hasUnsavedAudienceDraft };
 }
 
 function isTemplatesPatchConfirmed(patch, authoritativeData) {
@@ -1359,6 +1389,10 @@ function SettingsEditor({
     if (!activeRef.current || editorLocked || selectingGroupRef.current || savingRef.current) return;
     const baselineAtConfirm = lastSavedDataRef.current;
     const expectedAudience = buildExpectedAudience(baselineAtConfirm);
+    const { persistedAudienceNote, unsavedDraftNote } = buildAudienceConfirmDetail(
+      expectedAudience,
+      form.getFieldValue('channel'),
+    );
     const persistedTargetId = String(baselineAtConfirm?.channel?.openConversationId || '').trim();
     const isKnownActiveTarget = persistedTargetId === preset.openConversationId;
     const remainingPresets = channelPresets.filter((item) => item.openConversationId !== preset.openConversationId);
@@ -1366,9 +1400,9 @@ function SettingsEditor({
     const expectedReplacementId = nextPreset?.openConversationId || null;
     const confirmContent = isKnownActiveTarget
       ? (nextPreset
-        ? `“${preset.name}”是当前生效的目标群。删除后会立即生效（即使不保存抽屉配置），并将服务端实际推送目标切换为“${nextPreset.name}”（以服务端最新配置为准）；不会删除钉钉群本身。`
-        : `“${preset.name}”是当前生效的目标群且删除后无剩余预设。删除后会立即生效（即使不保存抽屉配置），可能导致群推送变为未配置状态（若服务端配置了环境变量默认群则会拦截删除）；不会删除钉钉群本身。`)
-      : `删除“${preset.name}”后会立即从服务端预设列表移除（不会删除钉钉群本身）。如果该预设在服务端最新配置中恰好为当前生效目标群，删除将立即把实际推送目标切换为剩余首个预设${nextPreset ? `（当前预期为“${nextPreset.name}”）` : '，或变为未配置状态'}。`;
+        ? `“${preset.name}”是当前生效的目标群。删除后会立即生效（即使不保存抽屉配置），并将服务端实际推送目标切换为“${nextPreset.name}”（以服务端最新配置为准）；新目标群将沿用${persistedAudienceNote}${unsavedDraftNote}不会删除钉钉群本身。`
+        : `“${preset.name}”是当前生效的目标群且删除后无剩余预设。删除后会立即生效（即使不保存抽屉配置），可能导致群推送变为未配置状态（若服务端配置了环境变量默认群则会拦截删除）；${persistedAudienceNote}${unsavedDraftNote}不会删除钉钉群本身。`)
+      : `删除“${preset.name}”后会立即从服务端预设列表移除（不会删除钉钉群本身）。如果该预设在服务端最新配置中恰好为当前生效目标群，删除将要求重新核对最新推送范围（当前已知：${persistedAudienceNote}）后执行。`;
     const ok = await new Promise((resolve) => {
       let settled = false;
       const entry = { destroy: null, cancel: null };
@@ -1459,6 +1493,16 @@ function SettingsEditor({
         return;
       }
       const presetName = String(conversation.name || '').trim() || '钉钉群聊';
+      const prevBaseline = lastSavedDataRef.current;
+      if (!serverSupportsMode(prevBaseline, 'upsert_preset')) {
+        message.error('当前服务端版本不支持带并发校验的群预设激活，请升级后端后刷新页面');
+        return;
+      }
+      const expectedAudience = buildExpectedAudience(prevBaseline);
+      const { persistedAudienceNote, unsavedDraftNote } = buildAudienceConfirmDetail(
+        expectedAudience,
+        form.getFieldValue('channel'),
+      );
       const confirmed = await new Promise((resolve) => {
         let settled = false;
         const entry = { destroy: null, cancel: null };
@@ -1471,7 +1515,7 @@ function SettingsEditor({
         entry.cancel = () => finish(false);
         const handle = modal.confirm({
           title: '确认立即启用该钉钉群？',
-          content: `选择“${presetName}”后会立即保存为预设并激活为当前生效的推送目标群（即使不点击“保存配置”也会立即生效）。在点击“保存配置”前，新目标群将沿用服务端当前已保存的全员广播与指定接收人设置，抽屉内未保存的接收人限制尚不会生效。`,
+          content: `选择“${presetName}”后会立即保存为预设并激活为当前生效的推送目标群（即使不点击“保存配置”也会立即生效）。新目标群将沿用${persistedAudienceNote}${unsavedDraftNote}`,
           okText: '确认启用',
           cancelText: '取消',
           onOk: () => finish(Boolean(pickGen === pickGenRef.current && activeRef.current && mountedRef.current)),
@@ -1482,13 +1526,11 @@ function SettingsEditor({
       });
       if (!confirmed || pickGen !== pickGenRef.current || !activeRef.current || !mountedRef.current) return;
       const conversationMeta = getRawConversation(selected);
-      const prevBaseline = lastSavedDataRef.current;
       let data;
       ownsWriteLock = true;
       postingGroupPickRef.current = true;
       try {
-        const expectedAudience = buildExpectedAudience(prevBaseline);
-        data = await api('/admin/settings/group-card/preset', {
+        data = await api('/admin/settings/group-card/preset/patch', {
           method: 'POST',
           body: {
             name: presetName,

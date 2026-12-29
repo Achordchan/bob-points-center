@@ -155,7 +155,7 @@ export function buildEffectiveGroupCardSettings(cfg, settings = {}) {
   return {
     ...(settings && typeof settings === 'object' ? settings : {}),
     channel: resolveGroupCardChannel(cfg, settings),
-    supportedModes: ['templates', 'channel', 'delete_preset'],
+    supportedModes: ['templates', 'channel', 'delete_preset', 'upsert_preset'],
   };
 }
 

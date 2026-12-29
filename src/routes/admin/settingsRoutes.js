@@ -236,7 +236,7 @@ export function registerAdminSettingsRoutes(router) {
     }
   });
 
-  router.post('/settings/group-card/preset', requireAdminSession(), async (req, res) => {
+  const handleGroupCardPresetUpsert = async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
     const rawOpenConversationId = req.body?.openConversationId ? String(req.body.openConversationId).trim() : '';
@@ -279,7 +279,10 @@ export function registerAdminSettingsRoutes(router) {
         : 500;
       return res.status(status).json({ error: String(err?.message || err) });
     }
-  });
+  };
+
+  router.post('/settings/group-card/preset', requireAdminSession(), handleGroupCardPresetUpsert);
+  router.post('/settings/group-card/preset/patch', requireAdminSession(), handleGroupCardPresetUpsert);
 
   router.get('/settings/group-card/check', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
