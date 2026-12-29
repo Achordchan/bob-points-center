@@ -508,6 +508,21 @@ function GroupTestModal({ open, onClose, defaultEvent }) {
   );
 }
 
+function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, { keepLocalConversationId = false } = {}) {
+  const next = { ...(savedChannel || {}) };
+  if (!backupChannel) return next;
+  const cur = currentChannel || {};
+  const keys = new Set([...Object.keys(cur), ...Object.keys(backupChannel)]);
+  for (const key of keys) {
+    if (key === 'openConversationId' && !keepLocalConversationId) continue;
+    if (!Object.is(cur[key], backupChannel[key])) {
+      if (Object.prototype.hasOwnProperty.call(cur, key)) next[key] = cur[key];
+      else delete next[key];
+    }
+  }
+  return next;
+}
+
 function SettingsEditor({
   title,
   loadPath,
@@ -518,6 +533,7 @@ function SettingsEditor({
   canEdit = true,
   canTest = false,
   canSearchUsers = false,
+  active = true,
 }) {
   const { message, modal } = App.useApp();
   const [form] = Form.useForm();
@@ -621,6 +637,16 @@ function SettingsEditor({
     channelBackupRef.current = null;
     setChannelDrawerOpen(false);
   };
+
+  useEffect(() => {
+    if (active) return;
+    setTestModalOpen(false);
+    if (savingRef.current || selectingGroupRef.current) return;
+    setPresetManagerOpen(false);
+    if (channelDrawerOpen) {
+      closeChannelDrawer(true);
+    }
+  }, [active, saving, selectingGroup, channelDrawerOpen]);
 
   const buildChannelPayload = () => {
     const currentChannel = { ...(form.getFieldValue('channel') || {}) };
@@ -761,21 +787,30 @@ function SettingsEditor({
     const savedData = (saved?.data && typeof saved.data === 'object') ? saved.data : basePayload;
     lastSavedDataRef.current = savedData;
     const savedChannelId = String(savedData?.channel?.openConversationId || '').trim();
+    const savedChannel = { ...(savedData?.channel || {}), openConversationId: savedChannelId || null };
     const presets = normalizeChannelPresets(savedData.channelPresets, savedChannelId, savedData.channelPresetsEmpty === true);
     const savedMatchedPreset = matchConversationPreset(savedChannelId, presets, true);
     setChannelPresets(presets);
 
-    const draftChannelId = String(form.getFieldValue(['channel', 'openConversationId']) || '').trim();
-    if (draftChannelId === deletedPresetId || selectedChannelPreset === deletedPresetId) {
-      setChannelOpenConversationId(savedChannelId || null);
+    const currentChannel = form.getFieldValue('channel') || {};
+    const draftChannelId = String(currentChannel.openConversationId || '').trim();
+    const deletedDraftTarget = draftChannelId === deletedPresetId || selectedChannelPreset === deletedPresetId;
+    const nextChannel = reconcileChannelWithSaved(savedChannel, currentChannel, channelBackupRef.current?.channel || null, {
+      keepLocalConversationId: !deletedDraftTarget,
+    });
+    form.setFieldValue('channel', nextChannel);
+
+    if (deletedDraftTarget) {
       setSelectedChannelPreset(savedMatchedPreset);
+    } else if (selectedChannelPreset === CUSTOM_CHANNEL_PRESET) {
+      setSelectedChannelPreset(CUSTOM_CHANNEL_PRESET);
     } else {
-      setSelectedChannelPreset(matchConversationPreset(draftChannelId, presets, false));
+      setSelectedChannelPreset(matchConversationPreset(String(nextChannel.openConversationId || '').trim(), presets, false));
     }
 
     if (channelBackupRef.current) {
       channelBackupRef.current = {
-        channel: { ...channelBackupRef.current.channel, openConversationId: savedChannelId || null },
+        channel: { ...savedChannel },
         selectedChannelPreset: savedMatchedPreset,
       };
     }
@@ -873,11 +908,21 @@ function SettingsEditor({
       });
       const savedPresetData = (data?.data && typeof data.data === 'object') ? data.data : null;
       const savedChannelId = savedPresetData?.channel?.openConversationId || conversation.openConversationId;
+      const savedChannel = {
+        ...(savedPresetData?.channel || lastSavedDataRef.current?.channel || {}),
+        openConversationId: savedChannelId || null,
+      };
       const nextPresets = normalizeChannelPresets(savedPresetData?.channelPresets, savedChannelId, savedPresetData?.channelPresetsEmpty === true);
       const matchedPreset = matchConversationPreset(savedChannelId, nextPresets, true);
+      const nextChannel = reconcileChannelWithSaved(
+        savedChannel,
+        form.getFieldValue('channel') || {},
+        channelBackupRef.current?.channel || null,
+        { keepLocalConversationId: false },
+      );
       setChannelPresets(nextPresets);
       setSelectedChannelPreset(matchedPreset);
-      setChannelOpenConversationId(savedChannelId);
+      form.setFieldValue('channel', nextChannel);
       if (savedPresetData) {
         lastSavedDataRef.current = savedPresetData;
       } else if (lastSavedDataRef.current) {
@@ -885,12 +930,12 @@ function SettingsEditor({
           ...lastSavedDataRef.current,
           channelPresets: nextPresets,
           channelPresetsEmpty: nextPresets.length === 0,
-          channel: { ...(lastSavedDataRef.current.channel || {}), openConversationId: savedChannelId },
+          channel: { ...savedChannel },
         };
       }
       if (channelBackupRef.current) {
         channelBackupRef.current = {
-          channel: { ...channelBackupRef.current.channel, openConversationId: savedChannelId },
+          channel: { ...savedChannel },
           selectedChannelPreset: matchedPreset,
         };
       }
@@ -1240,6 +1285,7 @@ export default function Messages({ me, onTabChange, initialTab }) {
               canEdit={canEdit}
               canTest={canTest}
               canSearchUsers={canSearchUsers}
+              active={activeTab === 'notify'}
             />
           ),
         },
@@ -1256,6 +1302,7 @@ export default function Messages({ me, onTabChange, initialTab }) {
               withButtons
               canEdit={canEdit}
               canTest={canTest}
+              active={activeTab === 'group'}
             />
           ),
         },

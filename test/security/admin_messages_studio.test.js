@@ -243,8 +243,18 @@ function createHarnessPlugin() {
       }
       if (id === '\0virtual:mock-dd') {
         return `
-          export function isDingtalkClient() { return false; }
-          export async function initDingtalkJsapi() { return {}; }
+          export function isDingtalkClient() { return Boolean(globalThis.__MSG_TEST__?.dingtalk?.isClient); }
+          export async function initDingtalkJsapi() {
+            return {
+              cfg: { corpId: 'corp_test' },
+              dd: {
+                chooseChat: (opts) => {
+                  const res = globalThis.__MSG_TEST__?.dingtalk?.nextChat?.();
+                  opts.success?.(res);
+                },
+              },
+            };
+          }
         `;
       }
       if (id === '\0virtual:mock-api') {
@@ -348,8 +358,11 @@ function createHarnessPlugin() {
             }, checked ? 'on' : 'off');
           };
           export const Tabs = ({ activeKey, onChange, items = [] }) => {
-            const current = items.find((it) => it.key === activeKey) || items[0];
-            const currentKey = current ? current.key : activeKey;
+            const [mountedKeys, setMountedKeys] = React.useState(() => (activeKey ? [activeKey] : []));
+            React.useEffect(() => {
+              if (!activeKey) return;
+              setMountedKeys((prev) => (prev.includes(activeKey) ? prev : [...prev, activeKey]));
+            }, [activeKey]);
             return React.createElement('div', { 'data-testid': 'tabs', 'data-active-tab': activeKey },
               React.createElement('div', { 'data-testid': 'tab-bar' },
                 items.map((it) => React.createElement('button', {
@@ -358,7 +371,14 @@ function createHarnessPlugin() {
                   'data-tab-key': it.key,
                   'data-click-id': String(globalThis.__MSG_TEST__.registerClick(() => onChange?.(it.key))),
                 }, it.label))),
-              React.createElement('div', { key: currentKey, 'data-testid': 'tab-panel' }, current ? current.children : null));
+              items
+                .filter((it) => it.key === activeKey || mountedKeys.includes(it.key))
+                .map((it) => React.createElement('div', {
+                  key: it.key,
+                  'data-testid': 'tab-panel',
+                  'data-tab-panel-key': it.key,
+                  style: { display: it.key === activeKey ? 'block' : 'none' },
+                }, it.children)));
           };
           export const Tag = passthrough('span');
           export const Tooltip = passthrough('span');
@@ -390,9 +410,15 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let notifyLoadMode = 'fail';
   const savedPayloads = [];
   const searchDeferreds = new Map();
+  let presetResponseQueue = [];
+  let dingtalkChatQueue = [];
 
   globalThis.__MSG_TEST__ = {
     messages: [],
+    dingtalk: {
+      isClient: true,
+      nextChat: () => dingtalkChatQueue.shift(),
+    },
     registerClick(fn) {
       const id = ++clickSeq;
       clicks.set(String(id), fn);
@@ -428,6 +454,9 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       if (url === '/admin/settings/group-card' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
         return { ok: true, data: opts.body };
+      }
+      if (url === '/admin/settings/group-card/preset' && opts.method === 'POST') {
+        return { ok: true, data: presetResponseQueue.shift() };
       }
       if (url.startsWith('/admin/users?')) {
         const keyword = new URLSearchParams(url.split('?')[1]).get('keyword');
@@ -546,18 +575,23 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_old').length, 0, 'stale user search response must not overwrite newer options');
     assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_new').length, 1);
 
-    // 3) 群卡片模板 Tab：抽屉修改可选字段 recipients 后取消，应彻底回滚而非残留在主保存中
+    // 3) 群卡片模板 Tab：切换后原私聊测试弹窗自动关闭；抽屉修改可选字段 recipients 后取消应彻底回滚
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: 'group' }));
     });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal').length === 0,
+      'notify test modal auto-closed on switching to group tab',
+    );
+    const getGroupPanel = () => findNodes(container, (n) => n.getAttribute('data-tab-panel-key') === 'group')[0];
     const drawerOpenBtn = await waitFor(
-      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
+      () => findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
       'group channel drawer button',
     );
-    assert.ok(container.textContent.includes('目标群：BOB大群'));
+    assert.ok(getGroupPanel().textContent.includes('目标群：BOB大群'));
     await clickNode(drawerOpenBtn);
     const drawer = await waitFor(
-      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
       'open group channel drawer',
     );
     const presetSelect = findNodes(drawer, (n) => n.getAttribute('data-testid') === 'select')[0];
@@ -569,19 +603,19 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       onPresetChange('cid_test');
       onRecipientsChange({ target: { value: 'u_cancelled_recipient' } });
     });
-    assert.ok(container.textContent.includes('目标群：测试群'));
+    assert.ok(getGroupPanel().textContent.includes('目标群：测试群'));
     // 点击「关闭」取消修改，应彻底替换回原 channel 对象（不包含被取消的 recipients）
     const closeDrawerBtn = findNodes(drawer, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closeDrawerBtn);
-    await waitFor(() => container.textContent.includes('目标群：BOB大群'), 'preset restored to BOB大群 after drawer cancel');
-    const saveGroupBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：BOB大群'), 'preset restored to BOB大群 after drawer cancel');
+    const saveGroupBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
     await clickNode(saveGroupBtn);
     await waitFor(() => savedPayloads.length === 2, 'group settings saved');
     assert.equal(savedPayloads[1].body.channel.openConversationId, 'cid_main', 'cancelled drawer edit must not persist on main save');
     assert.equal(savedPayloads[1].body.channel.recipients, undefined, 'cancelled optional recipients field must be removed on drawer cancel');
 
     // 3b) 群发送配置抽屉独立保存：先校验 manual 编辑器面板可见，再修改模板草稿并在抽屉点「保存配置」
-    const manualTitleField = findNodes(container, (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0];
+    const manualTitleField = findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0];
     let manualPaneVisible = true;
     for (let p = manualTitleField; p; p = p.parentNode) {
       if (p.style?.display === 'none') {
@@ -596,12 +630,12 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       onManualTitleChange({ target: { value: '未保存草稿标题' } });
     });
     const drawerOpenBtn2 = await waitFor(
-      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
+      () => findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
       're-open group channel drawer button',
     );
     await clickNode(drawerOpenBtn2);
     const drawer2 = await waitFor(
-      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
       're-opened group channel drawer',
     );
     const presetSelect2 = findNodes(drawer2, (n) => n.getAttribute('data-testid') === 'select')[0];
@@ -616,12 +650,102 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(savedPayloads[2].body.templates.manual.title, '标题_manual', 'drawer save must not publish unsaved template draft');
     // 主编辑器中未保存的模板草稿仍保留
     const manualTitleInputAfter = findNodes(
-      findNodes(container, (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
       (n) => n.tagName === 'INPUT',
     )[0];
     assert.equal(manualTitleInputAfter.value, '未保存草稿标题', 'unsaved template draft must remain intact after saving drawer config');
 
-    // 4) 移除子 Tab Hash（initialTab 置空）时应通过 resolveTabKey 复位回默认 notify Tab
+    // 3c) 钉钉选群后应合并服务端最新 channel 字段：保留抽屉内本地修改字段、同步其他管理员的新配置，取消抽屉则恢复服务端最新全量 channel
+    const drawerOpenBtn3 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
+      'open drawer for dingtalk group selection reconciliation',
+    );
+    await clickNode(drawerOpenBtn3);
+    const drawer3 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer open for dingtalk selection',
+    );
+    const titleKeyInput = findNodes(
+      findNodes(drawer3, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(titleKeyInput.getAttribute('data-change-id'))({ target: { value: 'local_title_key' } });
+    });
+    dingtalkChatQueue.push({ openConversationId: 'cid_picked', title: '新钉钉群', chatType: 'group' });
+    presetResponseQueue.push({
+      enabled: true,
+      channelPresets: [
+        { name: 'BOB大群', openConversationId: 'cid_main' },
+        { name: '测试群', openConversationId: 'cid_test' },
+        { name: '新钉钉群', openConversationId: 'cid_picked' },
+      ],
+      channel: { openConversationId: 'cid_picked', broadcastAll: true, recipients: 'u_admin2' },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    const pickGroupBtn = findNodes(drawer3, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
+    await clickNode(pickGroupBtn);
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：新钉钉群'),
+      'picked dingtalk group applied',
+    );
+    // 校验：未编辑字段已同步服务端最新值，本地编辑字段仍保留
+    const recipientsAfterPick = findNodes(
+      findNodes(drawer3, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    const titleKeyAfterPick = findNodes(
+      findNodes(drawer3, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(recipientsAfterPick.value, 'u_admin2', 'untouched recipients must adopt newer server channel value after group selection');
+    assert.equal(titleKeyAfterPick.value, 'local_title_key', 'locally edited titleKey must be preserved after group selection');
+    // 选群后点击「保存配置」，必须保留其他管理员的 broadcastAll/recipients 与本地 titleKey
+    const saveChannelBtn3 = findNodes(drawer3, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveChannelBtn3);
+    await waitFor(() => savedPayloads.length === 4, 'reconciled drawer channel config saved');
+    assert.equal(savedPayloads[3].body.channel.openConversationId, 'cid_picked');
+    assert.equal(savedPayloads[3].body.channel.broadcastAll, true, 'must not overwrite newer broadcastAll from server');
+    assert.equal(savedPayloads[3].body.channel.recipients, 'u_admin2', 'must not overwrite newer recipients from server');
+    assert.equal(savedPayloads[3].body.channel.titleKey, 'local_title_key', 'must keep locally edited titleKey');
+
+    // 再测选群后取消抽屉：应回滚本地 titleKey，同时保留服务端返回的最新 recipients
+    const drawerOpenBtn4 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
+      'open drawer for cancel-after-pick check',
+    );
+    await clickNode(drawerOpenBtn4);
+    const drawer4 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer open for cancel-after-pick check',
+    );
+    const titleKeyInput4 = findNodes(
+      findNodes(drawer4, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    await React.act(async () => {
+      clicks.get(titleKeyInput4.getAttribute('data-change-id'))({ target: { value: 'cancel_me_key' } });
+    });
+    dingtalkChatQueue.push({ openConversationId: 'cid_picked_2', title: '二号钉钉群', chatType: 'group' });
+    presetResponseQueue.push({
+      enabled: true,
+      channelPresets: [
+        { name: 'BOB大群', openConversationId: 'cid_main' },
+        { name: '二号钉钉群', openConversationId: 'cid_picked_2' },
+      ],
+      channel: { openConversationId: 'cid_picked_2', broadcastAll: false, recipients: 'u_admin3', titleKey: 'local_title_key' },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    const pickGroupBtn4 = findNodes(drawer4, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
+    await clickNode(pickGroupBtn4);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：二号钉钉群'), 'second picked dingtalk group applied');
+    // 4) 同时打开群测试弹窗/保留抽屉打开，通过 initialTab 置空切回 notify Tab：应自动关闭浮层、回滚抽屉草稿且保留模板草稿
+    const groupTestBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0];
+    await clickNode(groupTestBtn);
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0],
+      'group test modal opened',
+    );
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: '' }));
     });
@@ -629,6 +753,30 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'notify')[0],
       'tab reset to notify when initialTab cleared',
     );
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal').length === 0
+        && findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+      'group modal and drawer closed when group tab becomes inactive',
+    );
+    // 切回 group Tab：未保存的模板草稿仍保留，抽屉未提交修改已回滚为最新服务端基线（recipients=u_admin3, titleKey=local_title_key）
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'group')[0],
+      'switched back to group tab',
+    );
+    const manualTitleRetained = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(manualTitleRetained.value, '未保存草稿标题', 'template draft must survive tab switch');
+    const saveGroupAfterBack = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
+    await clickNode(saveGroupAfterBack);
+    await waitFor(() => savedPayloads.length === 5, 'group saved after switching back');
+    assert.equal(savedPayloads[4].body.channel.openConversationId, 'cid_picked_2');
+    assert.equal(savedPayloads[4].body.channel.recipients, 'u_admin3', 'rollback after pick must restore latest server recipients');
+    assert.equal(savedPayloads[4].body.channel.titleKey, 'local_title_key', 'rollback after pick must discard unconfirmed drawer titleKey edit');
   } finally {
     try {
       await React.act(async () => {
