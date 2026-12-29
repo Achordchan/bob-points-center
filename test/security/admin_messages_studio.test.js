@@ -258,7 +258,11 @@ function createHarnessPlugin() {
               dd: {
                 chooseChat: (opts) => {
                   const res = globalThis.__MSG_TEST__?.dingtalk?.nextChat?.();
-                  opts.success?.(res);
+                  if (res && typeof res.then === 'function') {
+                    res.then((val) => opts.success?.(val), (err) => opts.fail?.(err));
+                  } else {
+                    opts.success?.(res);
+                  }
                 },
               },
             };
@@ -653,6 +657,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let notifyLoadMode = 'fail';
   let notifyTitlePrefix = '标题';
   let failNextGroupGet = false;
+  let dropBeforeNextGroupPost = false;
   let dropAfterNextGroupPost = false;
   let customNextGroupGetData = null;
   let customNextGroupPostData = null;
@@ -733,6 +738,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       }
       if (url === '/admin/settings/group-card' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
+        if (dropBeforeNextGroupPost) {
+          dropBeforeNextGroupPost = false;
+          throw new TypeError('Failed to fetch');
+        }
         const saved = await saveGroupCardSettings(groupDb, opts.body);
         if (dropAfterNextGroupPost) {
           dropAfterNextGroupPost = false;
@@ -1369,15 +1378,21 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await React.act(async () => {
       clicks.get(presetSelect7.getAttribute('data-change-id'))('cid_concurrent');
     });
-    // 另一位管理员并发删除 cid_concurrent，本地直接点「保存配置」应因 409 失败且服务端目标仍是 cid_temp_x
+    // 另一位管理员并发删除 cid_concurrent 并激活新目标群 cid_new_c，本地直接点「保存配置」因 409 失败后必须自动刷新最新服务端配置：
+    // 抽屉保留无关本地草稿但自动同步服务端最新目标群，关闭抽屉后显示 cid_new_c 而非旧的 cid_temp_x
     await saveGroupCardSettings(groupDb, { mode: 'delete_preset', openConversationId: 'cid_concurrent' });
+    await upsertGroupCardPreset(groupDb, { name: '新激活群C', openConversationId: 'cid_new_c' });
     const saveChannelBtn7 = findNodes(drawer7, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
     await clickNode(saveChannelBtn7);
-    await waitFor(() => savedPayloads.length === 7, 'stale preset drawer save attempted');
+    await waitFor(
+      () => savedPayloads.length === 7 && getGroupPanel().textContent.includes('目标群：新激活群C'),
+      '409 stale preset conflict must refresh authoritative delivery settings',
+    );
     assert.equal(savedPayloads[6].body.selectedPresetId, 'cid_concurrent', 'drawer save for named preset must pass selectedPresetId');
-    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_temp_x', 'rejected stale drawer save must not restore deleted group');
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_new_c', 'rejected stale drawer save must not restore deleted group');
     const closeDrawer7Btn = findNodes(drawer7, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closeDrawer7Btn);
+    assert.ok(getGroupPanel().textContent.includes('目标群：新激活群C'), 'closing drawer after 409 must retain refreshed server target');
 
     // 6) 局部写入（抽屉保存、删除预设、钉钉选群）返回不完整响应时：
     //    a) 抽屉保存返回不完整对象，首次恢复 GET 失败后通过「重新加载」重试，仍必须保留未保存模板草稿
@@ -1452,8 +1467,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     });
     const confirmDelete9 = globalThis.__MSG_TEST__.confirms[confirmsBeforeDelete9];
     assert.ok(
-      String(confirmDelete9.content).includes('立即生效') && String(confirmDelete9.content).includes('未配置状态'),
-      'deleting last active preset confirmation must warn about immediate unconfigured delivery risk',
+      String(confirmDelete9.content).includes('立即生效') && String(confirmDelete9.content).includes('推送目标'),
+      'deleting active preset confirmation must warn about immediate delivery target change',
     );
     await React.act(async () => {
       confirmDelete9.onOk();
@@ -1528,14 +1543,29 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(recipientsAfterPickRecovery.value, 'u_local_restricted', 'drawer recipients draft must survive incomplete dingtalk pick recovery retry');
     assert.equal(manualTitleAfterPickRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete dingtalk pick recovery retry');
 
-    // 7) 传输层模糊错误（服务端已提交但连接中断抛 TypeError: Failed to fetch）：
-    //    必须失效基线并触发恢复同步到服务端最新接收人，不得残留旧基线误放行测试
-    dropAfterNextGroupPost = true;
-    const saveChannelDropBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
-    await clickNode(saveChannelDropBtn);
+    // 7) 传输层模糊错误：
+    //    a) 请求尚未到达服务端即连接中断：保持抽屉打开与未提交本地草稿可供重试
+    dropBeforeNextGroupPost = true;
+    const saveChannelDropBeforeBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveChannelDropBeforeBtn);
     await waitFor(
       () => savedPayloads.length === 10 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
-      'ambiguous transport failure recovered via authoritative GET',
+      'pre-commit transport drop recovered via authoritative GET',
+    );
+    assert.equal(drawer9.getAttribute('data-open'), 'true', 'drawer must remain open with uncommitted draft after pre-commit transport failure');
+    const recipientsStillDraft = findNodes(
+      findNodes(drawer9, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    assert.equal(recipientsStillDraft.value, 'u_local_restricted', 'uncommitted recipients draft must be preserved for retry after transport failure');
+
+    //    b) 重试保存时服务端已提交但响应丢失：自动恢复同步到服务端已提交接收人
+    dropAfterNextGroupPost = true;
+    const saveChannelDropAfterBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveChannelDropAfterBtn);
+    await waitFor(
+      () => savedPayloads.length === 11 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'post-commit transport failure recovered via authoritative GET',
     );
     const persistedAfterDrop = await getGroupCardSettings(groupDb);
     assert.deepEqual(persistedAfterDrop.channel.recipients, ['u_local_restricted']);
@@ -1544,6 +1574,53 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       (n) => n.tagName === 'TEXTAREA',
     )[0];
     assert.equal(recipientsSyncedAfterDrop.value, 'u_local_restricted', 'UI must reflect committed recipients after transport drop recovery');
+
+    //    c) 钉钉选群回调延迟返回且期间管理员切走再切回 Tab：过期选群结果必须作废，不得弹出延迟确认框
+    const delayedChat = createDeferred();
+    dingtalkChatQueue.push(delayedChat.promise);
+    const confirmsBeforeDelayedPick = globalThis.__MSG_TEST__.confirms.length;
+    const pickGroupDelayedBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
+    let delayedPickPromise;
+    await React.act(async () => {
+      delayedPickPromise = clicks.get(pickGroupDelayedBtn.getAttribute('data-click-id'))();
+    });
+    // 选群尚未返回时切走 Tab 再切回
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await React.act(async () => {
+      delayedChat.resolve({ openConversationId: 'cid_stale_delayed', title: '过期延迟群', chatType: 'group' });
+      await delayedPickPromise;
+    });
+    assert.equal(
+      globalThis.__MSG_TEST__.confirms.length,
+      confirmsBeforeDelayedPick,
+      'delayed DingTalk picker result must not open activation confirmation after leaving tab',
+    );
+    const closeDrawer9Btn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    if (drawer9.getAttribute('data-open') === 'true' && closeDrawer9Btn) await clickNode(closeDrawer9Btn);
+
+    //    d) 恢复默认（reset）在服务端提交后连接中断：必须失效基线并恢复同步到默认配置（若恢复 GET 失败则保持锁定）
+    dropAfterNextGroupPost = true;
+    const resetGroupDropBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '恢复默认' && !n.disabled)[0];
+    const confirmsBeforeResetDrop = globalThis.__MSG_TEST__.confirms.length;
+    await clickNode(resetGroupDropBtn);
+    const resetDropConfirm = globalThis.__MSG_TEST__.confirms[confirmsBeforeResetDrop];
+    await React.act(async () => {
+      await resetDropConfirm.onOk();
+    });
+    await waitFor(
+      () => savedPayloads.length === 12 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'ambiguous reset recovered via authoritative GET',
+    );
+    const recipientsAfterResetDrop = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    assert.equal(recipientsAfterResetDrop.value, '', 'UI must reflect reset default channel after ambiguous reset recovery');
 
     // 8) 服务端目标群为空但存在命名预设时：必须展示「未配置」，不得自动伪造选中首个预设；
     //    显式选中命名预设后保存应产生真实的 openConversationId 补丁并写入服务端
@@ -1572,10 +1649,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     });
     const saveUnsetBtn = findNodes(drawerUnset, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
     await clickNode(saveUnsetBtn);
-    await waitFor(() => savedPayloads.length === 11, 'explicitly selected preset saved from unset baseline');
-    assert.equal(savedPayloads[10].body.mode, 'channel');
-    assert.equal(savedPayloads[10].body.selectedPresetId, 'cid_main');
-    assert.deepEqual(savedPayloads[10].body.channel, { openConversationId: 'cid_main' });
+    await waitFor(() => savedPayloads.length === 13, 'explicitly selected preset saved from unset baseline');
+    assert.equal(savedPayloads[12].body.mode, 'channel');
+    assert.equal(savedPayloads[12].body.selectedPresetId, 'cid_main');
+    assert.deepEqual(savedPayloads[12].body.channel, { openConversationId: 'cid_main' });
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_main');
   } finally {
     try {

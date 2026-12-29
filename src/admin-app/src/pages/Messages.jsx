@@ -677,6 +677,7 @@ function SettingsEditor({
   const loadReqIdRef = useRef(0);
   const savingRef = useRef(false);
   const selectingGroupRef = useRef(false);
+  const pickGenRef = useRef(0);
   const lastSavedDataRef = useRef(null);
   const channelBackupRef = useRef(null);
   const pendingRecoveryRef = useRef(null);
@@ -698,6 +699,7 @@ function SettingsEditor({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      pickGenRef.current += 1;
       dismissPendingConfirms();
     };
   }, []);
@@ -844,7 +846,7 @@ function SettingsEditor({
         clearActiveFieldIfReplaced(replacedFields);
         lastSavedDataRef.current = nextData;
         if (withChannel) {
-          if (pendingRecovery.kind === 'preset_delete') {
+          if (pendingRecovery.kind === 'preset_delete' || pendingRecovery.kind === 'channel_reconcile') {
             applyReconciledPresetDelete(nextData, pendingRecovery.deletedPresetId);
           } else if (pendingRecovery.kind === 'group_pick') {
             applyReconciledGroupPick(nextData);
@@ -897,6 +899,7 @@ function SettingsEditor({
 
   useEffect(() => {
     if (active) return;
+    pickGenRef.current += 1;
     dismissPendingConfirms();
     setTestModalOpen(false);
     if (savingRef.current || selectingGroupRef.current) return;
@@ -1011,8 +1014,9 @@ function SettingsEditor({
       return true;
     } catch (err) {
       message.error(err?.message || '群发送配置保存失败');
-      if (isAmbiguousWriteError(err)) {
-        await startPartialWriteRecovery({ prevBaseline, kind: 'channel_save' });
+      const status = Number(err?.status ?? err?.statusCode);
+      if (status === 409 || isAmbiguousWriteError(err)) {
+        await startPartialWriteRecovery({ prevBaseline, kind: 'channel_reconcile' });
       }
       return false;
     } finally {
@@ -1059,7 +1063,14 @@ function SettingsEditor({
           message.success('已恢复默认');
           await load({ allowDuringWrite: true });
         } catch (err) {
-          if (mountedRef.current) message.error(err?.message || '恢复默认失败');
+          if (!mountedRef.current) return;
+          message.error(err?.message || '恢复默认失败');
+          if (isAmbiguousWriteError(err)) {
+            lastSavedDataRef.current = null;
+            setLoaded(false);
+            pendingRecoveryRef.current = null;
+            await load({ allowDuringWrite: true });
+          }
         } finally {
           if (mountedRef.current) setResetting(false);
         }
@@ -1165,8 +1176,10 @@ function SettingsEditor({
     }
     selectingGroupRef.current = true;
     setSelectingGroup(true);
+    const pickGen = ++pickGenRef.current;
     try {
       const { dd, cfg } = await initDingtalkJsapi(['chooseChat', 'biz.chat.chooseChat']);
+      if (pickGen !== pickGenRef.current || !activeRef.current || !mountedRef.current) return;
       const chooseChat = dd?.chooseChat
         ? dd.chooseChat.bind(dd)
         : (dd?.biz?.chat?.chooseChat ? dd.biz.chat.chooseChat.bind(dd.biz.chat) : null);
@@ -1189,6 +1202,7 @@ function SettingsEditor({
           onFail: handleFail,
         });
       }), 20000, '钉钉选择群聊超时，请重新选择');
+      if (pickGen !== pickGenRef.current || !activeRef.current || !mountedRef.current) return;
       assertGroupConversation(selected);
       const conversation = extractDingtalkConversation(selected);
       if (!conversation.openConversationId) {
@@ -1219,13 +1233,13 @@ function SettingsEditor({
           content: `选择“${presetName}”后会立即保存为预设并激活为当前生效的推送目标群（即使不点击“保存配置”也会立即生效）。在点击“保存配置”前，新目标群将沿用服务端当前已保存的全员广播与指定接收人设置，抽屉内未保存的接收人限制尚不会生效。`,
           okText: '确认启用',
           cancelText: '取消',
-          onOk: () => finish(Boolean(activeRef.current && mountedRef.current)),
+          onOk: () => finish(Boolean(pickGen === pickGenRef.current && activeRef.current && mountedRef.current)),
           onCancel: () => finish(false),
         });
         entry.destroy = () => handle?.destroy?.();
         if (!settled) pendingConfirmsRef.current.add(entry);
       });
-      if (!confirmed || !activeRef.current || !mountedRef.current) return;
+      if (!confirmed || pickGen !== pickGenRef.current || !activeRef.current || !mountedRef.current) return;
       const conversationMeta = getRawConversation(selected);
       const prevBaseline = lastSavedDataRef.current;
       let data;
