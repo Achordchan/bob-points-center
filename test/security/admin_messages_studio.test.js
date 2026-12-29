@@ -659,6 +659,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let failNextGroupGet = false;
   let deferredNextGroupGet = null;
   let deferredNextPresetPost = null;
+  let deferredNextNotifyTestPost = null;
+  let skipCommitNextPresetPost = false;
   let groupFallbackOpenConversationId = '';
   let dropBeforeNextGroupPost = false;
   let dropAfterNextGroupPost = false;
@@ -719,14 +721,22 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         if (notifyTitlePrefix !== '标题') {
           const nextTpls = { ...cur.templates };
           for (const k of NOTIFY_KEYS) nextTpls[k] = { ...nextTpls[k], title: `${notifyTitlePrefix}_${k}` };
-          return { data: { ...cur, templates: nextTpls } };
+          return { data: { ...cur, templates: nextTpls, supportedModes: ['templates'] } };
         }
-        return { data: cur };
+        return { data: { ...cur, supportedModes: ['templates'] } };
       }
       if (url === '/admin/settings/notify' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
         const saved = await saveNotifySettings(notifyDb, opts.body);
-        return { ok: true, data: saved };
+        return { ok: true, data: { ...saved, supportedModes: ['templates'] } };
+      }
+      if (url === '/admin/settings/notify/test' && opts.method === 'POST') {
+        if (deferredNextNotifyTestPost) {
+          const d = deferredNextNotifyTestPost;
+          deferredNextNotifyTestPost = null;
+          await d.promise;
+        }
+        return { ok: true };
       }
       if (url === '/admin/settings/group-card' && !opts.method) {
         if (deferredNextGroupGet) {
@@ -775,11 +785,15 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
           deferredNextPresetPost = null;
           await d.promise;
         }
-        const queued = presetResponseQueue.shift();
-        if (queued) {
-          await saveGroupCardSettings(groupDb, queued);
+        if (skipCommitNextPresetPost) {
+          skipCommitNextPresetPost = false;
         } else {
-          await upsertGroupCardPreset(groupDb, opts.body);
+          const queued = presetResponseQueue.shift();
+          if (queued) {
+            await saveGroupCardSettings(groupDb, queued);
+          } else {
+            await upsertGroupCardPreset(groupDb, opts.body);
+          }
         }
         if (customNextPresetPostData !== null) {
           const payload = customNextPresetPostData;
@@ -2005,6 +2019,110 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       getGroupPanel().textContent.includes('目标群：群B'),
       'uncommitted DingTalk group pick failure must preserve valid local draft target B',
     );
+
+    // 12) 本轮 3 项回归：
+    //     a) 钉钉选群返回不完整响应，恢复 GET 显示服务端生效目标仍是 A 而非 C：不得提示「已启用」，应发警告并保留草稿 B
+    dingtalkChatQueue.push({ openConversationId: 'cid_unconfirmed_c', title: '未确认群C', chatType: 'group' });
+    skipCommitNextPresetPost = true;
+    customNextPresetPostData = {};
+    const messagesBeforeUnconfirmedPick = globalThis.__MSG_TEST__.messages.length;
+    const confirmsBeforeUnconfirmedPick = globalThis.__MSG_TEST__.confirms.length;
+    let unconfirmedPickPromise;
+    await React.act(async () => {
+      unconfirmedPickPromise = clicks.get(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmUnconfirmedPick = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeUnconfirmedPick],
+      'confirm opened for unconfirmed pick C',
+    );
+    await React.act(async () => {
+      confirmUnconfirmedPick.onOk();
+      await unconfirmedPickPromise;
+    });
+    const newMsgsAfterUnconfirmedPick = globalThis.__MSG_TEST__.messages.slice(messagesBeforeUnconfirmedPick);
+    assert.equal(
+      newMsgsAfterUnconfirmedPick.some((m) => m.type === 'success' && m.text.includes('立即启用为当前目标群')),
+      false,
+      'must not report activation success when recovery GET shows a different active target',
+    );
+    assert.ok(
+      newMsgsAfterUnconfirmedPick.some((m) => m.type === 'warning' && m.text.includes('未能确认新群已生效')),
+      'must warn when activation cannot be confirmed after recovery',
+    );
+    assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'reconciled draft B must remain intact');
+
+    //     b) 旧后端未声明 supportedModes 时，必须禁止稀疏局部写入（保存、保存配置、管理群预设均禁用）
+    await clickNode(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    const legacyGroupSnap = { ...toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
+    delete legacyGroupSnap.supportedModes;
+    customNextGroupGetData = legacyGroupSnap;
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('不支持局部增量保存'))[0],
+      'older backend capability warning displayed',
+    );
+    assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true, 'main save must be disabled against older backend');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const legacyDrawer = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened on legacy backend',
+    );
+    assert.equal(findNodes(legacyDrawer, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0].disabled, true, 'drawer channel save must be disabled against older backend');
+    assert.equal(findNodes(legacyDrawer, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0].disabled, true, 'preset management must be disabled against older backend');
+
+    //     c) 私聊测试弹窗请求进行中切走 Tab 再切回重开弹窗：旧请求的完成回调不得关闭新会话弹窗
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    const getNotifyPanel = () => findNodes(container, (n) => n.getAttribute('data-tab-panel-key') === 'notify')[0];
+    await waitFor(
+      () => findNodes(getNotifyPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0],
+      'notify test button ready',
+    );
+    await clickNode(findNodes(getNotifyPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0]);
+    const testModalS1 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'private test modal session 1 opened',
+    );
+    const userSelectS1 = findNodes(testModalS1, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0];
+    await React.act(async () => {
+      clicks.get(userSelectS1.getAttribute('data-change-id'))('u_session_1');
+    });
+    const deferredNotifyTest = createDeferred();
+    deferredNextNotifyTestPost = deferredNotifyTest;
+    const okBtnS1 = findNodes(testModalS1, (n) => n.tagName === 'BUTTON' && n.textContent === '确定')[0];
+    await React.act(async () => {
+      clicks.get(okBtnS1.getAttribute('data-click-id'))();
+    });
+    // 请求挂起时切去 group Tab（关闭弹窗）再切回 notify Tab 并重新打开测试弹窗（Session 2）
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal').length === 0,
+      'session 1 modal closed on tab switch',
+    );
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await clickNode(findNodes(getNotifyPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0]);
+    const testModalS2 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0],
+      'private test modal session 2 reopened',
+    );
+    const userSelectS2 = findNodes(testModalS2, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0];
+    await React.act(async () => {
+      clicks.get(userSelectS2.getAttribute('data-change-id'))('u_session_2');
+    });
+    // 此时 Session 1 的请求完成，不得关闭 Session 2 弹窗或清空 u_session_2
+    await React.act(async () => {
+      deferredNotifyTest.resolve();
+      await Promise.resolve();
+    });
+    const stillOpenModalS2 = findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送私聊测试')[0];
+    assert.ok(stillOpenModalS2, 'completing an earlier test request must not close a newly reopened modal session');
+    const stillSelectedUserS2 = findNodes(stillOpenModalS2, (n) => n.getAttribute('data-testid') === 'select' && clicks.get(n.getAttribute('data-search-id')))[0];
+    assert.equal(stillSelectedUserS2.getAttribute('data-value'), 'u_session_2', 'new session recipient selection must stay intact');
   } finally {
     try {
       await React.act(async () => {

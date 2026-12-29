@@ -372,8 +372,11 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
   const [loading, setLoading] = useState(false);
   const [userOptions, setUserOptions] = useState([]);
   const searchReqIdRef = useRef(0);
+  const sessionGenRef = useRef(0);
+  const inFlightCountRef = useRef(0);
 
   useEffect(() => {
+    sessionGenRef.current += 1;
     if (open) {
       form.resetFields();
       form.setFieldsValue({ event: defaultEvent || notifyTemplates[0].key });
@@ -409,15 +412,20 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
 
   const submit = async (values) => {
     if (loading) return;
+    const reqSession = sessionGenRef.current;
+    inFlightCountRef.current += 1;
     setLoading(true);
     try {
       await api('/admin/settings/notify/test', { method: 'POST', body: values });
       message.success('私聊测试已发送');
-      onClose();
+      if (reqSession === sessionGenRef.current) {
+        onClose();
+      }
     } catch (err) {
       message.error(err?.message || '私聊测试失败');
     } finally {
-      setLoading(false);
+      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+      if (inFlightCountRef.current === 0) setLoading(false);
     }
   };
 
@@ -464,20 +472,28 @@ function GroupTestModal({ open, onClose, defaultEvent }) {
   const { message, modal } = App.useApp();
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+  const sessionGenRef = useRef(0);
+  const inFlightCountRef = useRef(0);
 
   useEffect(() => {
+    sessionGenRef.current += 1;
     if (open) {
+      form.resetFields();
       form.setFieldsValue({ event: defaultEvent || groupTemplates[0].key });
     }
   }, [defaultEvent, form, open]);
 
   const submit = async (values) => {
     if (loading) return;
+    const reqSession = sessionGenRef.current;
+    inFlightCountRef.current += 1;
     setLoading(true);
     try {
       await api('/admin/settings/group-card/test', { method: 'POST', body: { event: values.event || 'manual' } });
       message.success('群卡测试已发送');
-      onClose();
+      if (reqSession === sessionGenRef.current) {
+        onClose();
+      }
     } catch (err) {
       modal.error({
         title: '群卡测试失败',
@@ -485,7 +501,8 @@ function GroupTestModal({ open, onClose, defaultEvent }) {
         content: err.message || '请检查群会话、机器人编码、卡片模板和操作人配置。',
       });
     } finally {
-      setLoading(false);
+      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+      if (inFlightCountRef.current === 0) setLoading(false);
     }
   };
 
@@ -597,6 +614,15 @@ function isCompleteSettingsPayload(data, { templates = [], withChannel = false, 
   return true;
 }
 
+function serverSupportsMode(data, mode) {
+  return Array.isArray(data?.supportedModes) && data.supportedModes.includes(mode);
+}
+
+function hasRequiredPartialModes(data, withChannel) {
+  const required = withChannel ? ['templates', 'channel', 'delete_preset'] : ['templates'];
+  return required.every((mode) => serverSupportsMode(data, mode));
+}
+
 function isAmbiguousWriteError(err) {
   const status = Number(err?.status ?? err?.statusCode);
   if (Number.isInteger(status) && status >= 400 && status < 500) {
@@ -685,6 +711,7 @@ function SettingsEditor({
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [partialSupported, setPartialSupported] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -734,7 +761,7 @@ function SettingsEditor({
   const watchedChannel = Form.useWatch('channel', form);
   const channelPresetOptions = useMemo(() => buildConversationPresetOptions(channelPresets), [channelPresets]);
   const formBusy = !loaded || loading || saving || resetting || selectingGroup;
-  const editorLocked = !canEdit || formBusy;
+  const editorLocked = !canEdit || formBusy || !partialSupported;
 
   const setChannelOpenConversationId = (value) => {
     const currentChannel = form.getFieldValue('channel') || {};
@@ -755,6 +782,7 @@ function SettingsEditor({
 
   const applyLoadedConfig = (nextData) => {
     lastSavedDataRef.current = nextData;
+    setPartialSupported(hasRequiredPartialModes(nextData, withChannel));
     setActiveField(null);
     form.resetFields();
     form.setFieldsValue(nextData);
@@ -875,6 +903,7 @@ function SettingsEditor({
         const replacedFields = reconcileTemplatesAndEnabled(form, nextData, pendingRecovery.prevBaseline);
         clearActiveFieldIfReplaced(replacedFields);
         lastSavedDataRef.current = nextData;
+        setPartialSupported(hasRequiredPartialModes(nextData, withChannel));
         if (withChannel) {
           if (pendingRecovery.kind === 'preset_delete' || pendingRecovery.kind === 'channel_reconcile') {
             applyReconciledPresetDelete(nextData, pendingRecovery.deletedPresetId);
@@ -896,6 +925,7 @@ function SettingsEditor({
         const replacedFields = reconcileTemplatesAndEnabled(form, nextData, preLoadBaseline);
         clearActiveFieldIfReplaced(replacedFields);
         lastSavedDataRef.current = nextData;
+        setPartialSupported(hasRequiredPartialModes(nextData, withChannel));
         if (channelBackupRef.current) {
           applyReconciledPresetDelete(nextData, '');
         } else {
@@ -974,6 +1004,10 @@ function SettingsEditor({
 
   const save = async () => {
     if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return false;
+    if (!serverSupportsMode(lastSavedDataRef.current, 'templates')) {
+      message.error('当前服务端版本不支持局部增量保存，请升级后端后刷新页面');
+      return false;
+    }
     try {
       await form.validateFields();
     } catch (err) {
@@ -1036,6 +1070,10 @@ function SettingsEditor({
     if (!withChannel || !canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return false;
     if (!lastSavedDataRef.current || typeof lastSavedDataRef.current !== 'object') {
       message.warning('配置基线未就绪，请先刷新页面');
+      return false;
+    }
+    if (!serverSupportsMode(lastSavedDataRef.current, 'channel')) {
+      message.error('当前服务端版本不支持群配置局部保存，请升级后端后刷新页面');
       return false;
     }
     savingRef.current = true;
@@ -1150,6 +1188,9 @@ function SettingsEditor({
   const deleteChannelPresetById = async (deletedPresetId) => {
     if (!lastSavedDataRef.current || typeof lastSavedDataRef.current !== 'object') {
       throw new Error('配置基线未就绪，请先刷新后重试');
+    }
+    if (!serverSupportsMode(lastSavedDataRef.current, 'delete_preset')) {
+      throw new Error('当前服务端版本不支持按预设 ID 删除，请升级后端后刷新页面');
     }
     const prevBaseline = lastSavedDataRef.current;
     let saved;
@@ -1341,7 +1382,14 @@ function SettingsEditor({
           kind: 'group_pick',
           pickedConversationId: conversation.openConversationId,
         });
-        if (recovered) message.success('已保存群预设并立即启用为当前目标群（未保存的接收人等配置需点击“保存配置”生效）');
+        if (recovered) {
+          const authoritativeId = String(lastSavedDataRef.current?.channel?.openConversationId || '').trim();
+          if (authoritativeId === String(conversation.openConversationId || '').trim()) {
+            message.success('已保存群预设并立即启用为当前目标群（未保存的接收人等配置需点击“保存配置”生效）');
+          } else {
+            message.warning('未能确认新群已生效，已保留当前草稿并同步服务端最新配置，请核对目标群后重试');
+          }
+        }
         return;
       }
       const savedPresetData = data.data;
@@ -1450,6 +1498,14 @@ function SettingsEditor({
           action={<Button size="small" loading={loading} disabled={saving || resetting || selectingGroup} onClick={() => load()}>重新加载</Button>}
         />
       )}
+      {loaded && !partialSupported && canEdit && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="当前服务端版本较旧，不支持局部增量保存；为防止覆盖配置，已暂停保存编辑，请升级后端后刷新。"
+        />
+      )}
       <div className="msg-studio-topbar">
         <Space size={14} wrap>
           <Space size={8}>
@@ -1478,7 +1534,7 @@ function SettingsEditor({
           )}
           <Button onClick={() => load()} loading={loading} disabled={saving || resetting || selectingGroup}>刷新</Button>
           {canEdit && <Button danger loading={resetting} disabled={formBusy} onClick={reset}>恢复默认</Button>}
-          {canEdit && <Button type="primary" loading={saving} disabled={formBusy} onClick={save}>保存</Button>}
+          {canEdit && <Button type="primary" loading={saving} disabled={editorLocked} onClick={save}>保存</Button>}
         </Space>
       </div>
 
@@ -1537,7 +1593,7 @@ function SettingsEditor({
                   <Button
                     type="primary"
                     loading={saving}
-                    disabled={formBusy}
+                    disabled={editorLocked}
                     onClick={saveChannelConfig}
                   >
                     保存配置

@@ -83,7 +83,7 @@ export function registerAdminSettingsRoutes(router) {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const data = await getNotifySettings(db);
-      return res.json({ ok: true, data });
+      return res.json({ ok: true, data: { ...data, supportedModes: ['templates'] } });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
     }
@@ -94,7 +94,7 @@ export function registerAdminSettingsRoutes(router) {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const data = await saveNotifySettings(db, req.body || {});
-      return res.json({ ok: true, data });
+      return res.json({ ok: true, data: { ...data, supportedModes: ['templates'] } });
     } catch (err) {
       return res.status(500).json({ error: String(err?.message || err) });
     }
