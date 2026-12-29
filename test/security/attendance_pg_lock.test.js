@@ -129,34 +129,42 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
     const seedPromise = seedAttendanceRewardRecordsFromAudit(gatedDb, { date: '2026-12-26' });
     seedPromise.catch(() => {});
     let livePromise = Promise.resolve();
+    let settled = null;
     try {
-    await Promise.race([
-      seedHasLock,
-      sleep(5000).then(() => { throw new Error('historical restoration did not acquire slot lock'); }),
-    ]);
+      await Promise.race([
+        seedHasLock,
+        sleep(5000).then(() => { throw new Error('historical restoration did not acquire slot lock'); }),
+      ]);
 
-    livePromise = handleAttendanceRecord(
-      db,
-      {},
-      settings,
-      {
-        userId: userid,
-        userCheckTime: livePunch,
-        checkType: 'OnDuty',
-        sourceType: 'USER',
-        timeResult: 'Normal',
-      },
-      { eventSource: 'reconcile', notifyOnReward: false },
-    );
+      livePromise = handleAttendanceRecord(
+        db,
+        {},
+        settings,
+        {
+          userId: userid,
+          userCheckTime: livePunch,
+          checkType: 'OnDuty',
+          sourceType: 'USER',
+          timeResult: 'Normal',
+        },
+        { eventSource: 'reconcile', notifyOnReward: false },
+      );
+      livePromise.catch(() => {});
 
       const waitDeadline = Date.now() + 4000;
       let liveWaiting = false;
       while (Date.now() < waitDeadline) {
         const waiting = await admin.query(
           `SELECT COUNT(*)::int AS cnt
-             FROM pg_locks
-            WHERE locktype = 'advisory'
-              AND NOT granted`,
+             FROM pg_locks l
+             JOIN pg_database d ON d.oid = l.database
+            WHERE l.locktype = 'advisory'
+              AND NOT l.granted
+              AND d.datname = $1
+              AND l.objsubid = 2
+              AND l.classid = (((hashtext($2)::bigint % 4294967296) + 4294967296) % 4294967296)::oid
+              AND l.objid = (((hashtext($3)::bigint % 4294967296) + 4294967296) % 4294967296)::oid`,
+          [dbName, userid, '2026-12-26'],
         );
         if (Number(waiting.rows[0]?.cnt || 0) > 0) {
           liveWaiting = true;
@@ -167,16 +175,14 @@ test('PostgreSQL 并发：历史奖励回填占住日槽位后，另一笔在线
       assert.equal(liveWaiting, true, '历史回填持锁期间，在线发奖必须等待同一日槽位锁');
     } finally {
       releaseSeed();
+      settled = await Promise.race([
+        Promise.allSettled([seedPromise, livePromise]).then((value) => ({ ok: true, value })),
+        sleep(8000).then(() => ({ ok: false })),
+      ]);
     }
-
-    const raced = await Promise.race([
-      Promise.allSettled([seedPromise, livePromise]).then((value) => ({ ok: true, value })),
-      sleep(8000).then(() => ({ ok: false })),
-    ]);
-    assert.equal(raced.ok, true, '历史奖励回填与在线发奖并发时不得死锁');
-    assert.equal(raced.value[0].status, 'fulfilled', '历史回填必须完成');
-    assert.equal(raced.value[1].status, 'fulfilled', '在线发奖必须完成');
-    await Promise.allSettled([seedPromise, livePromise]);
+    assert.equal(settled?.ok, true, '历史奖励回填与在线发奖并发时不得死锁');
+    assert.equal(settled.value[0].status, 'fulfilled', '历史回填必须完成');
+    assert.equal(settled.value[1].status, 'fulfilled', '在线发奖必须完成');
 
     const paid = await db.get(
       'SELECT status FROM attendance_reward_records WHERE userid = ? AND work_date = ? AND check_time_ms = ?',

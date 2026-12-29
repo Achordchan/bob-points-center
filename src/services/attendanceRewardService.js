@@ -408,6 +408,11 @@ function punchTimestampLikePatterns(checkTimeMs) {
   ];
 }
 
+function punchAuditLookbackTs(checkTimeMs) {
+  const workDate = getCstParts(Number(checkTimeMs)).workDate;
+  return getDateRange(workDate).fromTs - 86400;
+}
+
 async function findPaidAttendanceAudit(db, userid, checkTimeMs) {
   if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return null;
   const cacheKey = `${userid}:${Number(checkTimeMs)}`;
@@ -419,8 +424,9 @@ async function findPaidAttendanceAudit(db, userid, checkTimeMs) {
       WHERE event_type = 'attendance_reward'
         AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
         AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)
+        AND created_at >= ?
       ORDER BY id ASC`,
-    [userid, ...patterns],
+    [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
   );
   let paid = null;
   for (const row of rows || []) {
@@ -445,17 +451,86 @@ async function findLatestPunchVerification(db, userid, checkTimeMs) {
       WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
         AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
         AND (payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ? OR payload LIKE ?)
+        AND created_at >= ?
       ORDER BY id ASC`,
-    [userid, ...patterns],
+    [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
   );
-  let latest = null;
+  let merged = null;
   for (const row of rows || []) {
     const parsed = parseSeedAuditRow(row);
     if (!parsed || parsed.userid !== userid || Number(parsed.checkTimeMs) !== Number(checkTimeMs)) continue;
     if (!parsed.incoming.source_type && !parsed.incoming.time_result && !parsed.incoming.check_type) continue;
-    latest = parsed.incoming;
+    merged = merged
+      ? { ...merged, ...mergeSeedMetadata(merged, parsed.incoming) }
+      : { ...parsed.incoming, ...mergeSeedMetadata({
+        check_type: '',
+        source_type: '',
+        time_result: '',
+        audit_created_at: 0,
+        audit_id: 0,
+      }, parsed.incoming) };
   }
-  return latest;
+  return merged;
+}
+
+async function applyPunchVerification(tx, existing, normalized) {
+  if (!existing || typeof tx?.run !== 'function') return;
+  const verification = await findLatestPunchVerification(tx, existing.userid, existing.check_time_ms);
+  if (!verification) return;
+  const historical = String(existing.notify_status || '') === 'historical';
+  const rowUpdatedAt = Number(existing.updated_at || 0);
+  const next = {};
+  for (const field of ['source_type', 'time_result', 'check_type']) {
+    if (String(normalized?.[field] || '').trim()) continue;
+    const audited = String(verification[field] || '').trim();
+    if (!audited || audited === 'unknown') continue;
+    const stored = String(existing[field] || '').trim();
+    if (stored === audited) continue;
+    const auditTs = Number(verification[`${field}_audit_created_at`] || 0);
+    const mayReplace = !stored || stored === 'unknown' || historical || auditTs > rowUpdatedAt;
+    if (!mayReplace) continue;
+    next[field] = audited;
+  }
+  const fields = Object.keys(next);
+  if (!fields.length) return;
+  const sets = fields.map((field) => `${field} = ?`).join(', ');
+  await tx.run(
+    `UPDATE attendance_reward_records SET ${sets}, updated_at = unixepoch() WHERE id = ?`,
+    [...fields.map((field) => next[field]), existing.id],
+  );
+  Object.assign(existing, next);
+}
+
+async function countUnrestoredPaidPunches(tx, normalized) {
+  if (!normalized?.userid || !normalized?.work_date || typeof tx?.all !== 'function') return 0;
+  const rows = await tx.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type = 'attendance_reward'
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND created_at >= ?
+      ORDER BY id ASC`,
+    [normalized.userid, getDateRange(normalized.work_date).fromTs - 86400],
+  );
+  const paidTimes = new Set();
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== normalized.userid || parsed.derivedWorkDate !== normalized.work_date) continue;
+    if (Number(parsed.checkTimeMs) === Number(normalized.check_time_ms)) continue;
+    paidTimes.add(Number(parsed.checkTimeMs));
+  }
+  if (!paidTimes.size) return 0;
+  const rewardedRows = await tx.all(
+    `SELECT check_time_ms FROM attendance_reward_records
+      WHERE userid = ? AND work_date = ? AND status = 'rewarded'`,
+    [normalized.userid, normalized.work_date],
+  );
+  const restored = new Set((rewardedRows || []).map((row) => Number(row.check_time_ms)));
+  let unrestored = 0;
+  for (const checkTimeMs of paidTimes) {
+    if (!restored.has(checkTimeMs)) unrestored += 1;
+  }
+  return unrestored;
 }
 
 async function finalizeAttendanceRecord(tx, recordId, fields) {
@@ -607,23 +682,7 @@ export async function handleAttendanceRecord(
     // 与历史回填保持同一锁序：先拿工作日 advisory lock，再锁打卡行，避免和 seed 并发时死锁。
     await lockAttendanceRewardSlot(tx, normalized);
     const existing = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
-    if (existing && !normalized.source_type) {
-      const verification = await findLatestPunchVerification(tx, existing.userid, existing.check_time_ms);
-      if (verification?.source_type && verification.source_type !== String(existing.source_type || '')) {
-        await tx.run(
-          `UPDATE attendance_reward_records
-              SET source_type = ?,
-                  time_result = COALESCE(NULLIF(?, ''), time_result),
-                  check_type = COALESCE(NULLIF(?, ''), check_type),
-                  updated_at = unixepoch()
-            WHERE id = ?`,
-          [verification.source_type, verification.time_result || '', verification.check_type || '', existing.id],
-        );
-        existing.source_type = verification.source_type;
-        if (verification.time_result) existing.time_result = verification.time_result;
-        if (verification.check_type) existing.check_type = verification.check_type;
-      }
-    }
+    await applyPunchVerification(tx, existing, normalized);
     if (existing && String(existing.status || '') !== 'rewarded') {
       const paid = await findPaidAttendanceAudit(tx, existing.userid, existing.check_time_ms);
       if (paid) {
@@ -954,7 +1013,8 @@ export async function handleAttendanceRecord(
 
     const isTestMode = settings.testMode === true;
     if (!isTestMode) {
-      const todayCount = await countRewardedToday(tx, effectiveNormalized);
+      const todayCount = await countRewardedToday(tx, effectiveNormalized)
+        + await countUnrestoredPaidPunches(tx, effectiveNormalized);
       if (todayCount >= Number(settings.maxPerDay || 1)) {
         await finalizeAttendanceRecord(tx, existing.id, {
           status: 'skipped',
@@ -1834,11 +1894,21 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
   }
   let reopenCandidates = [...reopenSlots.values()];
   if (typeof db?.all === 'function' && reopenCandidates.length) {
-    const limitRows = await db.all(
-      `SELECT userid, work_date FROM attendance_reward_records
-        WHERE status = 'skipped' AND skip_reason = 'max_per_day'`,
-    );
-    const limited = new Set((limitRows || []).map((row) => `${row.userid}:${row.work_date}`));
+    const limited = new Set();
+    const slotBatchSize = 40;
+    for (let offset = 0; offset < reopenCandidates.length; offset += slotBatchSize) {
+      const batch = reopenCandidates.slice(offset, offset + slotBatchSize);
+      const predicates = batch.map(() => '(userid = ? AND work_date = ?)').join(' OR ');
+      const params = batch.flatMap((slot) => [slot.userid, slot.workDate]);
+      // eslint-disable-next-line no-await-in-loop
+      const limitRows = await db.all(
+        `SELECT DISTINCT userid, work_date FROM attendance_reward_records
+          WHERE status = 'skipped' AND skip_reason = 'max_per_day'
+            AND (${predicates})`,
+        params,
+      );
+      for (const row of limitRows || []) limited.add(`${row.userid}:${row.work_date}`);
+    }
     reopenCandidates = reopenCandidates.filter((slot) => limited.has(`${slot.userid}:${slot.workDate}`));
   }
   for (const slot of reopenCandidates) {
