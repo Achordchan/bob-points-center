@@ -322,6 +322,92 @@ test('手工补卡/HR 改考勤经 Stream 推送时不误发币，reconcile 按�
     assert.equal(missingSourceDb.state.balance, 5);
     assert.equal(missingSourceDb.state.records[0].status, 'rewarded');
     assert.equal(missingSourceDb.state.records[0].source_type, 'USER');
+
+    // 场景 D：APPROVE 打卡先因部门不符被记为 department_not_allowed（同时落库 source_type=APPROVE），
+    // 随后部门放开且再次重判时未携带 sourceType -> 必须保留已核验的 APPROVE 来源并拦截，绝不发币
+    let currentSettings = {
+      enabled: true,
+      testMode: false,
+      onlyCheckin: true,
+      workStartTime: '08:30',
+      lateGraceMinutes: 0,
+      maxPerDay: 1,
+      rewardMin: 5,
+      rewardMax: 5,
+      reason: '打卡奖励',
+      departmentMode: 'selected',
+      departmentIds: ['999'],
+      departmentExpandedIds: ['999'],
+    };
+    const deptReevalDb = createAttendanceMemoryDb(currentSettings);
+    const origGet = deptReevalDb.get.bind(deptReevalDb);
+    deptReevalDb.get = async (sql, params) => {
+      if (String(sql).includes('FROM system_settings')) {
+        return { value: JSON.stringify(currentSettings) };
+      }
+      return await origGet(sql, params);
+    };
+
+    // 第 1 轮：reconcile 返回 APPROVE，但员工部门不在白名单 -> 记录 department_not_allowed 且保留 source_type=APPROVE
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      if (u.includes('/user/get')) {
+        const body = { errcode: 0, result: { userid: 'u1', name: '测试员工', dept_id_list: [111] } };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{
+          userId: 'u1',
+          userCheckTime: cstMs('2026-12-29T08:30:00'),
+          checkType: 'OnDuty',
+          sourceType: 'APPROVE',
+          timeResult: 'Normal',
+        }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      deptReevalDb,
+      { dingtalk: { appKey: 'stream-guard-dept-1', appSecret: 's' } },
+      { date: '2026-12-29', userids: ['u1'] },
+    );
+    assert.equal(deptReevalDb.state.balance, 0);
+    assert.equal(deptReevalDb.state.records[0].skip_reason, 'department_not_allowed');
+    assert.equal(deptReevalDb.state.records[0].source_type, 'APPROVE');
+
+    // 第 2 轮：员工进入白名单部门（改为全员模式），reconcile 重放同一打卡但缺少 sourceType -> 必须沿用库内 APPROVE 拦截
+    currentSettings = { ...currentSettings, departmentMode: 'all' };
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{
+          userId: 'u1',
+          userCheckTime: cstMs('2026-12-29T08:30:00'),
+          checkType: 'OnDuty',
+          sourceType: '',
+          timeResult: 'Normal',
+        }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      deptReevalDb,
+      { dingtalk: { appKey: 'stream-guard-dept-2', appSecret: 's' } },
+      { date: '2026-12-29', userids: ['u1'] },
+    );
+    assert.equal(deptReevalDb.state.balance, 0, '重判缺少 sourceType 时必须保留已核验的 APPROVE 来源，绝不发币');
+    assert.equal(deptReevalDb.state.records[0].status, 'skipped');
+    assert.equal(deptReevalDb.state.records[0].skip_reason, 'skipped_approve_source');
+    assert.equal(deptReevalDb.state.records[0].source_type, 'APPROVE');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -355,10 +441,11 @@ test('同批次 dataList 内包含修正卡与原迟到卡时，无论先后顺�
   assert.equal(recSecond?.skip_reason, 'deferred_stream_source_check');
 });
 
-test('seedAttendanceRewardRecordsFromAudit 按真实打卡工作日回填跨天审计日志，不写入日志产生当天且回填目标日可恢复', async () => {
+test('seedAttendanceRewardRecordsFromAudit 按主键分页扫描并按真实打卡工作日回填跨天审计日志', async () => {
   const auditLogs = [
     // 12-27 产生的日志，但打卡时间是 12-21（迟到券抵扣）
     {
+      id: 101,
       actor_id: 'u1',
       actor_name: '员工甲',
       event_type: 'attendance_skip',
@@ -372,22 +459,9 @@ test('seedAttendanceRewardRecordsFromAudit 按真实打卡工作日回填跨天�
         reason: 'skipped_late_offset',
       }),
     },
-    // 12-27 产生的跨天奖励日志，没有显式 workDate，但 checkTimeMs 属于 12-26
-    {
-      actor_id: 'u1',
-      actor_name: '员工甲',
-      event_type: 'attendance_reward',
-      message: 'rewarded',
-      created_at: Math.floor(cstMs('2026-12-27T10:00:00') / 1000),
-      payload: JSON.stringify({
-        userid: 'u1',
-        checkTimeMs: cstMs('2026-12-26T08:20:00'),
-        amount: 5,
-        reason: '打卡奖励',
-      }),
-    },
     // 打卡时间确实属于 12-27
     {
+      id: 102,
       actor_id: 'u2',
       actor_name: '员工乙',
       event_type: 'attendance_reward',
@@ -400,6 +474,51 @@ test('seedAttendanceRewardRecordsFromAudit 按真实打卡工作日回填跨天�
         reason: '打卡奖励',
       }),
     },
+    // 12-27 产生的跨天奖励日志（放在后续分页），没有显式 workDate，但 checkTimeMs 属于 12-26
+    {
+      id: 103,
+      actor_id: 'u1',
+      actor_name: '员工甲',
+      event_type: 'attendance_reward',
+      message: 'rewarded',
+      created_at: Math.floor(cstMs('2026-12-27T10:00:00') / 1000),
+      payload: JSON.stringify({
+        userid: 'u1',
+        checkTimeMs: cstMs('2026-12-26T08:20:00'),
+        amount: 5,
+        reason: '打卡奖励',
+      }),
+    },
+    // 12-28 产生的常规日志，用于验证分页边界不会把 12-28 混入 12-26 / 12-27
+    {
+      id: 104,
+      actor_id: 'u3',
+      actor_name: '员工丙',
+      event_type: 'attendance_reward',
+      message: 'rewarded',
+      created_at: Math.floor(cstMs('2026-12-28T08:10:05') / 1000),
+      payload: JSON.stringify({
+        userid: 'u3',
+        checkTimeMs: cstMs('2026-12-28T08:10:00'),
+        amount: 6,
+        reason: '打卡奖励',
+      }),
+    },
+    // 12-29 产生的跨天日志（第 3 页），验证跨多页仍能恢复 12-26
+    {
+      id: 105,
+      actor_id: 'u4',
+      actor_name: '员工丁',
+      event_type: 'attendance_skip',
+      message: 'skipped_late_offset',
+      created_at: Math.floor(cstMs('2026-12-29T09:00:00') / 1000),
+      payload: JSON.stringify({
+        userid: 'u4',
+        workDate: '2026-12-26',
+        checkTimeMs: cstMs('2026-12-26T08:30:00'),
+        reason: 'skipped_late_offset',
+      }),
+    },
   ];
 
   const makeSeedDb = () => {
@@ -409,9 +528,15 @@ test('seedAttendanceRewardRecordsFromAudit 按真实打卡工作日回填跨天�
       inserted,
       queries,
       async all(sql, params = []) {
-        queries.push({ sql: String(sql), params });
         const lowerTs = Number(params[0] || 0);
-        return auditLogs.filter((row) => row.created_at >= lowerTs);
+        const afterId = Number(params[1] || 0);
+        const limit = Number(params[2] || 500);
+        const page = auditLogs
+          .filter((row) => row.created_at >= lowerTs && row.id > afterId)
+          .sort((a, b) => a.id - b.id)
+          .slice(0, limit);
+        queries.push({ sql: String(sql), params, returnedCount: page.length });
+        return page;
       },
       async run(_sql, params) {
         inserted.push({ userid: params[0], workDate: params[2], checkTimeMs: params[3], status: params[9] });
@@ -420,24 +545,29 @@ test('seedAttendanceRewardRecordsFromAudit 按真实打卡工作日回填跨天�
     };
   };
 
-  // 回填 12-27：仅写入 12-27 真实打卡，不写入 12-21 / 12-26 的跨天日志
+  // 回填 12-27（每页上限 2 行）：验证走有界 keyset 分页且仅写入 12-27 真实打卡
   const db27 = makeSeedDb();
-  await seedAttendanceRewardRecordsFromAudit(db27, { date: '2026-12-27' });
+  await seedAttendanceRewardRecordsFromAudit(db27, { date: '2026-12-27', pageSize: 2 });
   assert.doesNotMatch(db27.queries[0].sql, /created_at\s*<=/);
+  assert.match(db27.queries[0].sql, /id\s*>\s*\?[\s\S]*LIMIT\s*\?/i);
+  assert.equal(db27.queries.length, 3, '5 条候选日志按 pageSize=2 应分 3 页读取');
+  assert.ok(db27.queries.every((q) => q.returnedCount <= 2), '每页返回行数不得超过 pageSize');
   assert.deepEqual(db27.inserted, [
     { userid: 'u2', workDate: '2026-12-27', checkTimeMs: cstMs('2026-12-27T08:15:00'), status: 'rewarded' },
   ]);
 
-  // 回填 12-26：必须能捞回 12-27 产生的跨天奖励日志并恢复到 12-26
+  // 回填 12-26（每页上限 2 行）：必须跨多页捞回 12-27 和 12-29 产生的跨天日志并恢复到 12-26
   const db26 = makeSeedDb();
-  await seedAttendanceRewardRecordsFromAudit(db26, { date: '2026-12-26' });
+  await seedAttendanceRewardRecordsFromAudit(db26, { date: '2026-12-26', pageSize: 2 });
+  assert.equal(db26.queries.length, 3);
   assert.deepEqual(db26.inserted, [
     { userid: 'u1', workDate: '2026-12-26', checkTimeMs: cstMs('2026-12-26T08:20:00'), status: 'rewarded' },
+    { userid: 'u4', workDate: '2026-12-26', checkTimeMs: cstMs('2026-12-26T08:30:00'), status: 'skipped' },
   ]);
 
   // 回填 12-21：必须能捞回 12-27 产生的跨天迟到抵扣日志并恢复到 12-21
   const db21 = makeSeedDb();
-  await seedAttendanceRewardRecordsFromAudit(db21, { date: '2026-12-21' });
+  await seedAttendanceRewardRecordsFromAudit(db21, { date: '2026-12-21', pageSize: 2 });
   assert.deepEqual(db21.inserted, [
     { userid: 'u1', workDate: '2026-12-21', checkTimeMs: cstMs('2026-12-21T08:30:00'), status: 'skipped' },
   ]);

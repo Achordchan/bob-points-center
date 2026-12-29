@@ -6,6 +6,7 @@ import { getAccessToken, getUserProfile, listSubDepartments } from './dingtalkSe
 import { beginUserSnapshot, isUserSnapshotSuperseded, persistDingtalkUserDetail } from './dingtalkUserSyncService.js';
 
 const RECONCILE_BATCH_SIZE = 20;
+const AUDIT_SEED_PAGE_SIZE = 500;
 const DEFAULT_WORK_START_MIN = 8 * 60 + 30; // 默认 08:30 前算有效
 const DEPARTMENT_EXPANSION_CACHE_MS = 5 * 60 * 1000;
 // 正常实时 Stream 打卡 99.7%+ 在 10 秒内到达、极少数 ≤60 秒；超过阈值且无 sourceType 的事件
@@ -469,7 +470,7 @@ async function handleAttendanceRecord(
   // 已有终态记录时直接复用，不再为它查询用户信息或部门（补偿任务每轮都会重放当天全部打卡记录）。
   if (preliminary.check_time_ms > 0) {
     const prior = await db.get(
-      `SELECT id, status, skip_reason, notify_status, reward_reason, reward_amount
+      `SELECT id, status, skip_reason, source_type, notify_status, reward_reason, reward_amount
          FROM attendance_reward_records
         WHERE userid = ? AND work_date = ? AND check_time_ms = ?
         LIMIT 1`,
@@ -477,8 +478,9 @@ async function handleAttendanceRecord(
     );
     const priorStatus = String(prior?.status || '');
     if (prior && priorStatus && priorStatus !== 'pending') {
+      const priorSourceType = prior?.source_type ? String(prior.source_type).trim() : '';
       const needsReevaluate = isReevaluatablePrior(priorStatus, String(prior.skip_reason || ''), {
-        hasSourceType: Boolean(preliminary.source_type),
+        hasSourceType: Boolean(preliminary.source_type || priorSourceType),
       });
       const needsNotifyRetry = notifyOnReward && priorStatus === 'rewarded' && String(prior.notify_status || '') !== 'sent';
       if (!needsReevaluate && !needsNotifyRetry) {
@@ -505,11 +507,20 @@ async function handleAttendanceRecord(
 
   const result = await db.transaction(async (tx) => {
     const existing = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
+    // 重判已有记录时保留先前已核验落库的 source_type / time_result（如 APPROVE / NotSigned），
+    // 防止后续不带来源元数据的事件覆盖或绕过已确认的审批/缺卡拦截。
+    const persistedSourceType = existing?.source_type ? String(existing.source_type).trim() : '';
+    const persistedTimeResult = existing?.time_result ? String(existing.time_result).trim() : '';
+    const effectiveNormalized = {
+      ...normalized,
+      source_type: normalized.source_type || persistedSourceType,
+      time_result: normalized.time_result || persistedTimeResult,
+    };
     if (existing && String(existing.status || '') !== 'pending') {
       const existingStatus = String(existing.status || '');
       const existingSkipReason = String(existing.skip_reason || '');
       const shouldReevaluate = isReevaluatablePrior(existingStatus, existingSkipReason, {
-        hasSourceType: Boolean(normalized.source_type),
+        hasSourceType: Boolean(effectiveNormalized.source_type),
       });
       if (!shouldReevaluate) {
         return {
@@ -525,8 +536,8 @@ async function handleAttendanceRecord(
     }
 
     const enrichedMetaFields = {};
-    if (normalized.source_type) enrichedMetaFields.source_type = normalized.source_type;
-    if (normalized.time_result) enrichedMetaFields.time_result = normalized.time_result;
+    if (effectiveNormalized.source_type) enrichedMetaFields.source_type = effectiveNormalized.source_type;
+    if (effectiveNormalized.time_result) enrichedMetaFields.time_result = effectiveNormalized.time_result;
 
     const deptEligibility = isAttendanceDepartmentAllowed(userProfile, departmentAwareSettings);
     if (!deptEligibility.ok) {
@@ -536,19 +547,20 @@ async function handleAttendanceRecord(
         event_source: eventSource,
         ...enrichedMetaFields,
       });
-      const message = humanizeSkipMessage(deptEligibility.skipReason, normalized, settings);
+      const message = humanizeSkipMessage(deptEligibility.skipReason, effectiveNormalized, settings);
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_skip',
         userid,
-        actorName: normalized.user_name_snapshot,
+        actorName: effectiveNormalized.user_name_snapshot,
         message,
         payload: {
           reason: deptEligibility.skipReason,
           userid,
-          name: normalized.user_name_snapshot,
-          workDate: normalized.work_date,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          sourceType: effectiveNormalized.source_type,
           userDeptIds: userProfile.deptIds,
           selectedDepartmentIds: settings.departmentIds,
           allowedDepartmentIds: departmentAwareSettings.departmentExpandedIds || settings.departmentIds,
@@ -558,7 +570,7 @@ async function handleAttendanceRecord(
       return { ok: true, skipped: true, reason: deptEligibility.skipReason };
     }
 
-    const eligibility = isOnDutyEligible(normalized, settings);
+    const eligibility = isOnDutyEligible(effectiveNormalized, settings);
     if (!eligibility.ok) {
       await finalizeAttendanceRecord(tx, existing.id, {
         status: 'skipped',
@@ -566,25 +578,25 @@ async function handleAttendanceRecord(
         event_source: eventSource,
         ...enrichedMetaFields,
       });
-      const message = humanizeSkipMessage(eligibility.skipReason, normalized, settings);
+      const message = humanizeSkipMessage(eligibility.skipReason, effectiveNormalized, settings);
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_skip',
         userid,
-        actorName: normalized.user_name_snapshot,
+        actorName: effectiveNormalized.user_name_snapshot,
         message,
         payload: {
           reason: eligibility.skipReason,
           userid,
-          name: normalized.user_name_snapshot,
-          workDate: normalized.work_date,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
-          checkHourCST: normalized.check_hour_cst,
-          checkMinuteCST: normalized.check_minute_cst,
-          checkType: normalized.check_type,
-          checkTypeSource: normalized.check_type_source,
-          checkTypeRaw: normalized.check_type_raw,
-          sourceType: normalized.source_type,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          checkHourCST: effectiveNormalized.check_hour_cst,
+          checkMinuteCST: effectiveNormalized.check_minute_cst,
+          checkType: effectiveNormalized.check_type,
+          checkTypeSource: effectiveNormalized.check_type_source,
+          checkTypeRaw: effectiveNormalized.check_type_raw,
+          sourceType: effectiveNormalized.source_type,
           eventSource,
         },
       });
@@ -592,14 +604,14 @@ async function handleAttendanceRecord(
     }
 
     // 在检查迟到券抵扣与每日上限前先持有 (userid, work_date) 槽位锁，与迟到券预占/落盘严格串行。
-    await lockAttendanceRewardSlot(tx, normalized);
+    await lockAttendanceRewardSlot(tx, effectiveNormalized);
 
     const activeOffset = await tx.get(
       `SELECT id, status FROM attendance_late_offsets
         WHERE userid = ? AND work_date = ? AND status IN ('pending', 'succeeded')
         ORDER BY CASE WHEN status = 'succeeded' THEN 0 ELSE 1 END
         LIMIT 1`,
-      [userid, normalized.work_date],
+      [userid, effectiveNormalized.work_date],
     );
     if (activeOffset?.id) {
       const isPending = String(activeOffset.status || '') === 'pending';
@@ -610,21 +622,21 @@ async function handleAttendanceRecord(
         event_source: eventSource,
         ...enrichedMetaFields,
       });
-      const message = humanizeSkipMessage(skipReason, normalized, settings);
+      const message = humanizeSkipMessage(skipReason, effectiveNormalized, settings);
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_skip',
         userid,
-        actorName: normalized.user_name_snapshot,
+        actorName: effectiveNormalized.user_name_snapshot,
         message,
         payload: {
           reason: skipReason,
           userid,
-          name: normalized.user_name_snapshot,
-          workDate: normalized.work_date,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
           offsetId: activeOffset.id,
           offsetStatus: activeOffset.status,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
           eventSource,
         },
       });
@@ -633,20 +645,20 @@ async function handleAttendanceRecord(
 
     // 钉钉 Stream 实时事件不带 sourceType，手工补卡/HR 修改考勤也会触发该事件；
     // 命中跨天、延迟、或早于同批次/当日已有上班打卡（如先迟到后补卡）时暂缓发奖，等 reconcile 用 attendance/list 复核。
-    if (eventSource === 'stream' && !normalized.source_type) {
-      let streamCheck = shouldDeferStreamSourceCheck(normalized, {
+    if (eventSource === 'stream' && !effectiveNormalized.source_type) {
+      let streamCheck = shouldDeferStreamSourceCheck(effectiveNormalized, {
         nowMs,
-        hasLaterOnDutyRecord: Boolean(batchHasLaterOnDuty && normalized.check_type === 'on_duty'),
+        hasLaterOnDutyRecord: Boolean(batchHasLaterOnDuty && effectiveNormalized.check_type === 'on_duty'),
       });
-      if (!streamCheck.defer && normalized.check_type === 'on_duty') {
+      if (!streamCheck.defer && effectiveNormalized.check_type === 'on_duty') {
         const laterOnDuty = await tx.get(
           `SELECT id, check_time_ms FROM attendance_reward_records
             WHERE userid = ? AND work_date = ? AND check_type = 'on_duty' AND check_time_ms > ?
             LIMIT 1`,
-          [userid, normalized.work_date, normalized.check_time_ms],
+          [userid, effectiveNormalized.work_date, effectiveNormalized.check_time_ms],
         );
         if (laterOnDuty?.id) {
-          streamCheck = shouldDeferStreamSourceCheck(normalized, { nowMs, hasLaterOnDutyRecord: true });
+          streamCheck = shouldDeferStreamSourceCheck(effectiveNormalized, { nowMs, hasLaterOnDutyRecord: true });
         }
       }
       if (streamCheck.defer) {
@@ -655,22 +667,22 @@ async function handleAttendanceRecord(
           skip_reason: 'deferred_stream_source_check',
           event_source: eventSource,
         });
-        const message = humanizeSkipMessage('deferred_stream_source_check', normalized, settings);
+        const message = humanizeSkipMessage('deferred_stream_source_check', effectiveNormalized, settings);
         await writeAttendanceAudit(tx, {
           eventType: 'attendance_skip',
           userid,
-          actorName: normalized.user_name_snapshot,
+          actorName: effectiveNormalized.user_name_snapshot,
           message,
           payload: {
             reason: 'deferred_stream_source_check',
             deferDetail: streamCheck.reason,
             userid,
-            name: normalized.user_name_snapshot,
-            workDate: normalized.work_date,
-            checkTimeMs: normalized.check_time_ms,
-            checkTimeText: normalized.check_time_text,
-            lagMs: Math.round(nowMs - normalized.check_time_ms),
-            sourceType: normalized.source_type,
+            name: effectiveNormalized.user_name_snapshot,
+            workDate: effectiveNormalized.work_date,
+            checkTimeMs: effectiveNormalized.check_time_ms,
+            checkTimeText: effectiveNormalized.check_time_text,
+            lagMs: Math.round(nowMs - effectiveNormalized.check_time_ms),
+            sourceType: effectiveNormalized.source_type,
             eventSource,
           },
         });
@@ -680,7 +692,7 @@ async function handleAttendanceRecord(
 
     const isTestMode = settings.testMode === true;
     if (!isTestMode) {
-      const todayCount = await countRewardedToday(tx, normalized);
+      const todayCount = await countRewardedToday(tx, effectiveNormalized);
       if (todayCount >= Number(settings.maxPerDay || 1)) {
         await finalizeAttendanceRecord(tx, existing.id, {
           status: 'skipped',
@@ -691,18 +703,18 @@ async function handleAttendanceRecord(
         await writeAttendanceAudit(tx, {
           eventType: 'attendance_skip',
           userid,
-          actorName: normalized.user_name_snapshot,
-          message: humanizeSkipMessage('max_per_day', normalized, settings),
+          actorName: effectiveNormalized.user_name_snapshot,
+          message: humanizeSkipMessage('max_per_day', effectiveNormalized, settings),
           payload: {
             reason: 'max_per_day',
             userid,
-            name: normalized.user_name_snapshot,
-            workDate: normalized.work_date,
-            checkTimeMs: normalized.check_time_ms,
-            checkTimeText: normalized.check_time_text,
+            name: effectiveNormalized.user_name_snapshot,
+            workDate: effectiveNormalized.work_date,
+            checkTimeMs: effectiveNormalized.check_time_ms,
+            checkTimeText: effectiveNormalized.check_time_text,
             todayCount,
             maxPerDay: settings.maxPerDay,
-            sourceType: normalized.source_type,
+            sourceType: effectiveNormalized.source_type,
             eventSource,
           },
         });
@@ -722,15 +734,15 @@ async function handleAttendanceRecord(
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_test_passed',
         userid,
-        actorName: normalized.user_name_snapshot,
-        message: `打卡奖励测试通过，未发放 BOB 币，未发送通知${normalized.check_time_text ? `（${normalized.check_time_text}）` : ''}`,
+        actorName: effectiveNormalized.user_name_snapshot,
+        message: `打卡奖励测试通过，未发放 BOB 币，未发送通知${effectiveNormalized.check_time_text ? `（${effectiveNormalized.check_time_text}）` : ''}`,
         payload: {
           userid,
-          name: normalized.user_name_snapshot,
-          workDate: normalized.work_date,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
-          sourceType: normalized.source_type,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          sourceType: effectiveNormalized.source_type,
           eventSource,
         },
       });
@@ -741,7 +753,7 @@ async function handleAttendanceRecord(
       Math.max(1, Number(settings.rewardMin) || 1),
       Math.max(Number(settings.rewardMin) || 1, Number(settings.rewardMax) || 1),
     );
-    const rewardReason = renderReason(settings.reason, { name: normalized.user_name_snapshot || userid, userid });
+    const rewardReason = renderReason(settings.reason, { name: effectiveNormalized.user_name_snapshot || userid, userid });
 
     try {
       const grant = await grantBob(tx, { userid, amount, reason: rewardReason });
@@ -758,17 +770,17 @@ async function handleAttendanceRecord(
       await writeAttendanceAudit(tx, {
         eventType: 'attendance_reward',
         userid,
-        actorName: normalized.user_name_snapshot,
-        message: `打卡奖励 ${amount} BOB 币（${rewardReason}）${normalized.check_time_text ? `（${normalized.check_time_text}）` : ''}`,
+        actorName: effectiveNormalized.user_name_snapshot,
+        message: `打卡奖励 ${amount} BOB 币（${rewardReason}）${effectiveNormalized.check_time_text ? `（${effectiveNormalized.check_time_text}）` : ''}`,
         payload: {
           userid,
-          name: normalized.user_name_snapshot,
-          workDate: normalized.work_date,
+          name: effectiveNormalized.user_name_snapshot,
+          workDate: effectiveNormalized.work_date,
           amount,
           reason: rewardReason,
-          checkTimeMs: normalized.check_time_ms,
-          checkTimeText: normalized.check_time_text,
-          sourceType: normalized.source_type,
+          checkTimeMs: effectiveNormalized.check_time_ms,
+          checkTimeText: effectiveNormalized.check_time_text,
+          sourceType: effectiveNormalized.source_type,
           eventSource,
         },
       });
@@ -992,70 +1004,85 @@ export async function reconcileAttendanceRewards(db, cfg, { date, userids, notif
   return { ok: true, date: range.date, count: attendanceRows.length, results, summary };
 }
 
-export async function seedAttendanceRewardRecordsFromAudit(db, { date } = {}) {
+export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize = AUDIT_SEED_PAGE_SIZE } = {}) {
   const range = getDateRange(date);
-  // 不再用 created_at <= range.toTs 截断上限，确保跨天补发/迟到抵扣产生的审计日志
-  // 在回填其真实打卡工作日（payload.workDate 或 checkTimeMs 的 CST 日期）时也能被检索并恢复。
+  // 不再用 created_at <= range.toTs 截断上限，同时按主键 id 分页读取，
+  // 既确保跨天补发/迟到抵扣产生的审计日志在回填真实打卡工作日时能被完整恢复，又避免历史日期一次性加载过多行。
   const lowerBoundTs = range.fromTs - 86400;
-  const auditRows = await db.all(
-    `SELECT actor_id, actor_name, event_type, message, payload
-       FROM audit_logs
-      WHERE event_type IN ('attendance_reward', 'attendance_skip')
-        AND created_at >= ?
-      ORDER BY created_at ASC`,
-    [lowerBoundTs],
-  );
+  const limit = Math.max(1, Math.min(2000, Math.floor(Number(pageSize) || AUDIT_SEED_PAGE_SIZE)));
+  let lastId = 0;
 
-  for (const row of auditRows) {
-    let payload = null;
-    try { payload = row?.payload ? JSON.parse(String(row.payload)) : null; } catch { payload = null; }
-    const userid = String(row?.actor_id || payload?.userid || '').trim();
-    const checkTimeMs = Number(payload?.checkTimeMs || 0);
-    if (!userid || !Number.isFinite(checkTimeMs) || checkTimeMs <= 0) continue;
-
-    // 按打卡时间本身对应的工作日归属，绝不把跨天补发/迟到抵扣的日志回填到日志产生当天。
-    const payloadWorkDate = typeof payload?.workDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(payload.workDate.trim())
-      ? payload.workDate.trim()
-      : '';
-    const derivedWorkDate = payloadWorkDate || getCstParts(checkTimeMs).workDate;
-    if (!derivedWorkDate || derivedWorkDate !== range.date) continue;
-
-    const normalized = {
-      userid,
-      user_name_snapshot: String(row?.actor_name || payload?.name || userid),
-      work_date: derivedWorkDate,
-      check_time_ms: checkTimeMs,
-      check_time_text: payload?.checkTimeText ? String(payload.checkTimeText) : formatCstTime(checkTimeMs),
-      check_type: payload?.checkType ? String(payload.checkType) : '',
-      source_type: payload?.sourceType ? String(payload.sourceType) : '',
-      time_result: payload?.timeResult ? String(payload.timeResult) : '',
-    };
-
-    await db.run(
-      `INSERT INTO attendance_reward_records(
-        userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
-        check_type, source_type, time_result, event_source, status,
-        skip_reason, reward_amount, reward_reason, notify_status, error_message, created_at, updated_at
-      ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
-      ON CONFLICT(userid, work_date, check_time_ms) DO NOTHING`,
-      [
-        normalized.userid,
-        normalized.user_name_snapshot,
-        normalized.work_date,
-        normalized.check_time_ms,
-        normalized.check_time_text,
-        normalized.check_type || null,
-        normalized.source_type || null,
-        normalized.time_result || null,
-        payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
-        String(row?.event_type || '') === 'attendance_reward' ? 'rewarded' : 'skipped',
-        payload?.reason ? String(payload.reason) : null,
-        String(row?.event_type || '') === 'attendance_reward' ? Number(payload?.amount || 0) : null,
-        payload?.reason ? String(payload.reason) : null,
-        'historical',
-        null,
-      ],
+  for (;;) {
+    // eslint-disable-next-line no-await-in-loop
+    const auditRows = await db.all(
+      `SELECT id, actor_id, actor_name, event_type, message, payload
+         FROM audit_logs
+        WHERE event_type IN ('attendance_reward', 'attendance_skip')
+          AND created_at >= ?
+          AND id > ?
+        ORDER BY id ASC
+        LIMIT ?`,
+      [lowerBoundTs, lastId, limit],
     );
+    if (!Array.isArray(auditRows) || auditRows.length === 0) break;
+
+    for (const row of auditRows) {
+      let payload = null;
+      try { payload = row?.payload ? JSON.parse(String(row.payload)) : null; } catch { payload = null; }
+      const userid = String(row?.actor_id || payload?.userid || '').trim();
+      const checkTimeMs = Number(payload?.checkTimeMs || 0);
+      if (!userid || !Number.isFinite(checkTimeMs) || checkTimeMs <= 0) continue;
+
+      // 按打卡时间本身对应的工作日归属，绝不把跨天补发/迟到抵扣的日志回填到日志产生当天。
+      const payloadWorkDate = typeof payload?.workDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(payload.workDate.trim())
+        ? payload.workDate.trim()
+        : '';
+      const derivedWorkDate = payloadWorkDate || getCstParts(checkTimeMs).workDate;
+      if (!derivedWorkDate || derivedWorkDate !== range.date) continue;
+
+      const normalized = {
+        userid,
+        user_name_snapshot: String(row?.actor_name || payload?.name || userid),
+        work_date: derivedWorkDate,
+        check_time_ms: checkTimeMs,
+        check_time_text: payload?.checkTimeText ? String(payload.checkTimeText) : formatCstTime(checkTimeMs),
+        check_type: payload?.checkType ? String(payload.checkType) : '',
+        source_type: payload?.sourceType ? String(payload.sourceType).trim() : '',
+        time_result: payload?.timeResult ? String(payload.timeResult).trim() : '',
+      };
+
+      // eslint-disable-next-line no-await-in-loop
+      await db.run(
+        `INSERT INTO attendance_reward_records(
+          userid, user_name_snapshot, work_date, check_time_ms, check_time_text,
+          check_type, source_type, time_result, event_source, status,
+          skip_reason, reward_amount, reward_reason, notify_status, error_message, created_at, updated_at
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
+        ON CONFLICT(userid, work_date, check_time_ms) DO NOTHING`,
+        [
+          normalized.userid,
+          normalized.user_name_snapshot,
+          normalized.work_date,
+          normalized.check_time_ms,
+          normalized.check_time_text,
+          normalized.check_type || null,
+          normalized.source_type || null,
+          normalized.time_result || null,
+          payload?.eventSource ? String(payload.eventSource) : 'audit_seed',
+          String(row?.event_type || '') === 'attendance_reward' ? 'rewarded' : 'skipped',
+          payload?.reason ? String(payload.reason) : null,
+          String(row?.event_type || '') === 'attendance_reward' ? Number(payload?.amount || 0) : null,
+          payload?.reason ? String(payload.reason) : null,
+          'historical',
+          null,
+        ],
+      );
+    }
+
+    if (auditRows.length < limit) break;
+    const nextLastId = Number(auditRows[auditRows.length - 1]?.id);
+    if (!Number.isFinite(nextLastId) || nextLastId <= lastId) break;
+    lastId = nextLastId;
   }
 }
 
