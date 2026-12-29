@@ -260,15 +260,43 @@ test('手工补卡/HR 改考勤经 Stream 推送时不误发币，reconcile 按�
     assert.equal(patchDb.state.records[1].skip_reason, 'skipped_approve_source');
     assert.equal(patchDb.state.records[1].source_type, 'APPROVE');
 
-    // 场景 C：真实延迟打卡（如离线打卡 08:25 在 09:06 才上报）-> Stream 暂缓 -> reconcile 查到 sourceType=USER 正常发币
-    const delayedRealDb = createAttendanceMemoryDb();
-    await handleCheckinEvent(delayedRealDb, {}, {
+    // 场景 C：reconcile 返回空/空白 sourceType 时不得提前解除暂缓；待后续明确返回 APPROVE 或 USER 才收口
+    const missingSourceDb = createAttendanceMemoryDb();
+    await handleCheckinEvent(missingSourceDb, {}, {
       data: { userId: 'u1', checkTime: cstMs('2026-12-29T08:25:12') },
       nowMs: cstMs('2026-12-29T09:06:31'),
     });
-    assert.equal(delayedRealDb.state.balance, 0);
-    assert.equal(delayedRealDb.state.records[0].skip_reason, 'deferred_stream_source_check');
+    assert.equal(missingSourceDb.state.balance, 0);
+    assert.equal(missingSourceDb.state.records[0].skip_reason, 'deferred_stream_source_check');
 
+    // reconcile 缺少 sourceType（空白字符串）：必须保持暂缓、不发币
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{
+          userId: 'u1',
+          userCheckTime: cstMs('2026-12-29T08:25:12'),
+          checkType: 'OnDuty',
+          sourceType: '   ',
+          timeResult: 'Normal',
+        }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      missingSourceDb,
+      { dingtalk: { appKey: 'stream-guard-k-empty', appSecret: 's' } },
+      { date: '2026-12-29', userids: ['u1'] },
+    );
+    assert.equal(missingSourceDb.state.balance, 0, 'reconcile 缺少 sourceType 时不得绕过暂缓发币');
+    assert.equal(missingSourceDb.state.records[0].status, 'skipped');
+    assert.equal(missingSourceDb.state.records[0].skip_reason, 'deferred_stream_source_check');
+
+    // 后续 reconcile 明确返回 sourceType=USER（真实延迟打卡）：解除暂缓并正常发币
     globalThis.fetch = async (url) => {
       if (String(url).includes('/gettoken')) {
         const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
@@ -287,74 +315,131 @@ test('手工补卡/HR 改考勤经 Stream 推送时不误发币，reconcile 按�
       return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
     };
     await reconcileAttendanceRewards(
-      delayedRealDb,
+      missingSourceDb,
       { dingtalk: { appKey: 'stream-guard-k2', appSecret: 's' } },
       { date: '2026-12-29', userids: ['u1'] },
     );
-    assert.equal(delayedRealDb.state.balance, 5);
-    assert.equal(delayedRealDb.state.records[0].status, 'rewarded');
-    assert.equal(delayedRealDb.state.records[0].source_type, 'USER');
+    assert.equal(missingSourceDb.state.balance, 5);
+    assert.equal(missingSourceDb.state.records[0].status, 'rewarded');
+    assert.equal(missingSourceDb.state.records[0].source_type, 'USER');
   } finally {
     globalThis.fetch = origFetch;
   }
 });
 
-test('seedAttendanceRewardRecordsFromAudit 仅回填打卡时间属于当日的审计日志，不把跨天日志写入当天', async () => {
-  const inserted = [];
-  const db = {
-    async all() {
-      return [
-        // 12-27 产生的日志，但打卡时间是 12-21（迟到券抵扣）-> 不应写入 12-27
-        {
-          actor_id: 'u1',
-          actor_name: '员工甲',
-          event_type: 'attendance_skip',
-          message: 'skipped_late_offset',
-          payload: JSON.stringify({
-            userid: 'u1',
-            workDate: '2026-12-21',
-            checkTimeMs: cstMs('2026-12-21T08:30:00'),
-            checkTimeText: '2026-12-21 08:30',
-            reason: 'skipped_late_offset',
-          }),
-        },
-        // 没有显式 workDate、但 checkTimeMs 属于 12-26 -> 也不应写入 12-27
-        {
-          actor_id: 'u1',
-          actor_name: '员工甲',
-          event_type: 'attendance_reward',
-          message: 'rewarded',
-          payload: JSON.stringify({
-            userid: 'u1',
-            checkTimeMs: cstMs('2026-12-26T08:20:00'),
-            amount: 5,
-            reason: '打卡奖励',
-          }),
-        },
-        // 打卡时间确实属于 12-27 -> 正常回填
-        {
-          actor_id: 'u2',
-          actor_name: '员工乙',
-          event_type: 'attendance_reward',
-          message: 'rewarded',
-          payload: JSON.stringify({
-            userid: 'u2',
-            checkTimeMs: cstMs('2026-12-27T08:15:00'),
-            amount: 4,
-            reason: '打卡奖励',
-          }),
-        },
-      ];
+test('同批次 dataList 内包含修正卡与原迟到卡时，无论先后顺序都拦截不误发币', async () => {
+  const corrected = { userId: 'u1', checkTime: cstMs('2026-12-29T08:29:43') };
+  const originalLate = { userId: 'u1', checkTime: cstMs('2026-12-29T08:31:10') };
+  const arrivedAt = cstMs('2026-12-29T08:31:25');
+
+  // 顺序 1：修正卡在前、原迟到卡在后
+  const dbCorrectedFirst = createAttendanceMemoryDb();
+  await handleCheckinEvent(dbCorrectedFirst, {}, {
+    data: { dataList: [corrected, originalLate] },
+    nowMs: arrivedAt,
+  });
+  assert.equal(dbCorrectedFirst.state.balance, 0);
+  const recFirst = dbCorrectedFirst.state.records.find((r) => r.check_time_ms === corrected.checkTime);
+  assert.equal(recFirst?.status, 'skipped');
+  assert.equal(recFirst?.skip_reason, 'deferred_stream_source_check');
+
+  // 顺序 2：原迟到卡在前、修正卡在后
+  const dbLateFirst = createAttendanceMemoryDb();
+  await handleCheckinEvent(dbLateFirst, {}, {
+    data: { dataList: [originalLate, corrected] },
+    nowMs: arrivedAt,
+  });
+  assert.equal(dbLateFirst.state.balance, 0);
+  const recSecond = dbLateFirst.state.records.find((r) => r.check_time_ms === corrected.checkTime);
+  assert.equal(recSecond?.status, 'skipped');
+  assert.equal(recSecond?.skip_reason, 'deferred_stream_source_check');
+});
+
+test('seedAttendanceRewardRecordsFromAudit 按真实打卡工作日回填跨天审计日志，不写入日志产生当天且回填目标日可恢复', async () => {
+  const auditLogs = [
+    // 12-27 产生的日志，但打卡时间是 12-21（迟到券抵扣）
+    {
+      actor_id: 'u1',
+      actor_name: '员工甲',
+      event_type: 'attendance_skip',
+      message: 'skipped_late_offset',
+      created_at: Math.floor(cstMs('2026-12-27T02:15:39') / 1000),
+      payload: JSON.stringify({
+        userid: 'u1',
+        workDate: '2026-12-21',
+        checkTimeMs: cstMs('2026-12-21T08:30:00'),
+        checkTimeText: '2026-12-21 08:30',
+        reason: 'skipped_late_offset',
+      }),
     },
-    async run(_sql, params) {
-      inserted.push({ userid: params[0], workDate: params[2], checkTimeMs: params[3] });
-      return { changes: 1 };
+    // 12-27 产生的跨天奖励日志，没有显式 workDate，但 checkTimeMs 属于 12-26
+    {
+      actor_id: 'u1',
+      actor_name: '员工甲',
+      event_type: 'attendance_reward',
+      message: 'rewarded',
+      created_at: Math.floor(cstMs('2026-12-27T10:00:00') / 1000),
+      payload: JSON.stringify({
+        userid: 'u1',
+        checkTimeMs: cstMs('2026-12-26T08:20:00'),
+        amount: 5,
+        reason: '打卡奖励',
+      }),
     },
+    // 打卡时间确实属于 12-27
+    {
+      actor_id: 'u2',
+      actor_name: '员工乙',
+      event_type: 'attendance_reward',
+      message: 'rewarded',
+      created_at: Math.floor(cstMs('2026-12-27T08:15:05') / 1000),
+      payload: JSON.stringify({
+        userid: 'u2',
+        checkTimeMs: cstMs('2026-12-27T08:15:00'),
+        amount: 4,
+        reason: '打卡奖励',
+      }),
+    },
+  ];
+
+  const makeSeedDb = () => {
+    const inserted = [];
+    const queries = [];
+    return {
+      inserted,
+      queries,
+      async all(sql, params = []) {
+        queries.push({ sql: String(sql), params });
+        const lowerTs = Number(params[0] || 0);
+        return auditLogs.filter((row) => row.created_at >= lowerTs);
+      },
+      async run(_sql, params) {
+        inserted.push({ userid: params[0], workDate: params[2], checkTimeMs: params[3], status: params[9] });
+        return { changes: 1 };
+      },
+    };
   };
 
-  await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-27' });
-  assert.deepEqual(inserted, [
-    { userid: 'u2', workDate: '2026-12-27', checkTimeMs: cstMs('2026-12-27T08:15:00') },
+  // 回填 12-27：仅写入 12-27 真实打卡，不写入 12-21 / 12-26 的跨天日志
+  const db27 = makeSeedDb();
+  await seedAttendanceRewardRecordsFromAudit(db27, { date: '2026-12-27' });
+  assert.doesNotMatch(db27.queries[0].sql, /created_at\s*<=/);
+  assert.deepEqual(db27.inserted, [
+    { userid: 'u2', workDate: '2026-12-27', checkTimeMs: cstMs('2026-12-27T08:15:00'), status: 'rewarded' },
+  ]);
+
+  // 回填 12-26：必须能捞回 12-27 产生的跨天奖励日志并恢复到 12-26
+  const db26 = makeSeedDb();
+  await seedAttendanceRewardRecordsFromAudit(db26, { date: '2026-12-26' });
+  assert.deepEqual(db26.inserted, [
+    { userid: 'u1', workDate: '2026-12-26', checkTimeMs: cstMs('2026-12-26T08:20:00'), status: 'rewarded' },
+  ]);
+
+  // 回填 12-21：必须能捞回 12-27 产生的跨天迟到抵扣日志并恢复到 12-21
+  const db21 = makeSeedDb();
+  await seedAttendanceRewardRecordsFromAudit(db21, { date: '2026-12-21' });
+  assert.deepEqual(db21.inserted, [
+    { userid: 'u1', workDate: '2026-12-21', checkTimeMs: cstMs('2026-12-21T08:30:00'), status: 'skipped' },
   ]);
 });
 
@@ -441,6 +526,57 @@ test('钉钉 Stream 心跳看门狗：服务端无响应（半开假死）自动
     assert.ok(pingsReceived >= 2, `客户端应持续发送心跳 ping 探测，实际收到=${pingsReceived}`);
   } finally {
     streamHealthy.stop();
+    await new Promise((resolve) => wss.close(resolve));
+  }
+});
+
+test('钉钉 Stream 建连总超时覆盖 Token 获取阶段：Token 卡死后在超时内自动重试并建连成功', async () => {
+  let tokenAttempts = 0;
+  let wsConnected = 0;
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  wss.on('connection', () => { wsConnected += 1; });
+  await new Promise((resolve) => wss.once('listening', resolve));
+  const port = wss.address().port;
+
+  const origFetch = globalThis.fetch;
+  let stream;
+  try {
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ endpoint: `ws://127.0.0.1:${port}`, ticket: 'tk-retry' }),
+    });
+
+    stream = startDingtalkStream(
+      { dingtalk: { appKey: 'stream-token-timeout-k', appSecret: 's' } },
+      {},
+      {
+        openTimeoutMs: 70,
+        reconnectInitialMs: 50,
+        reconnectMaxMs: 100,
+        heartbeatCheckIntervalMs: 500,
+        heartbeatPingAfterMs: 500,
+        heartbeatTimeoutMs: 2000,
+        getV1AccessTokenFn: () => {
+          tokenAttempts += 1;
+          if (tokenAttempts === 1) {
+            return new Promise(() => {}); // 首次获取 token 永久卡死
+          }
+          return Promise.resolve('valid-v1-token');
+        },
+      },
+    );
+
+    const deadline = Date.now() + 1500;
+    while (wsConnected < 1 && Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(tokenAttempts >= 2, `首次获取 token 卡死应在超时后重试，实际尝试=${tokenAttempts}`);
+    assert.equal(wsConnected, 1, '重试后应成功建立 WebSocket 连接');
+  } finally {
+    stream?.stop();
+    globalThis.fetch = origFetch;
     await new Promise((resolve) => wss.close(resolve));
   }
 });

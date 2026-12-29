@@ -145,8 +145,8 @@ export function normalizeAttendanceRecord(record, fallbackUserName = '') {
     check_type: checkTypeMeta.checkType,
     check_type_source: checkTypeMeta.source,
     check_type_raw: checkTypeMeta.raw,
-    source_type: record?.sourceType ? String(record.sourceType) : '',
-    time_result: record?.timeResult ? String(record.timeResult) : '',
+    source_type: record?.sourceType ? String(record.sourceType).trim() : '',
+    time_result: record?.timeResult ? String(record.timeResult).trim() : '',
   };
 }
 
@@ -316,13 +316,14 @@ export function shouldDeferStreamSourceCheck(normalized, { nowMs = Date.now(), h
   return { defer: false, reason: '' };
 }
 
-function isReevaluatablePrior(status, skipReason, { eventSource, hasSourceType }) {
+function isReevaluatablePrior(status, skipReason, { hasSourceType }) {
   if (status === 'test_passed') return true; // 试运行结果不是终态：关闭测试模式后需按正式规则重新判定
   if (status !== 'skipped') return false;
   if (skipReason === 'department_not_allowed' || skipReason === 'deferred_late_offset_pending') return true;
   if (skipReason === 'deferred_stream_source_check') {
-    // 只有非 Stream 渠道（如 reconcile 查到权威 sourceType）或显式携带 sourceType 时才重判
-    return eventSource !== 'stream' || Boolean(hasSourceType);
+    // 只有明确拿到非空 source_type（如 reconcile 从 attendance/list 查到权威来源）时才解除暂缓重判；
+    // 若仍缺少 source_type，则保持 deferred_stream_source_check，避免未经来源核验就发币。
+    return Boolean(hasSourceType);
   }
   return false;
 }
@@ -450,7 +451,13 @@ async function resolveAttendanceDisplayName(db, cfg, userid) {
   return profile.name || '';
 }
 
-async function handleAttendanceRecord(db, cfg, settings, record, { eventSource = 'stream', notifyOnReward = false, nowMs = Date.now() } = {}) {
+async function handleAttendanceRecord(
+  db,
+  cfg,
+  settings,
+  record,
+  { eventSource = 'stream', notifyOnReward = false, nowMs = Date.now(), batchHasLaterOnDuty = false } = {},
+) {
   if (settings?.testMode === true) notifyOnReward = false;
   const userid = record?.userId ? String(record.userId).trim() : '';
   if (!userid) return { ok: false, skipped: true, reason: 'missing_userid' };
@@ -471,7 +478,6 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
     const priorStatus = String(prior?.status || '');
     if (prior && priorStatus && priorStatus !== 'pending') {
       const needsReevaluate = isReevaluatablePrior(priorStatus, String(prior.skip_reason || ''), {
-        eventSource,
         hasSourceType: Boolean(preliminary.source_type),
       });
       const needsNotifyRetry = notifyOnReward && priorStatus === 'rewarded' && String(prior.notify_status || '') !== 'sent';
@@ -503,7 +509,6 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
       const existingStatus = String(existing.status || '');
       const existingSkipReason = String(existing.skip_reason || '');
       const shouldReevaluate = isReevaluatablePrior(existingStatus, existingSkipReason, {
-        eventSource,
         hasSourceType: Boolean(normalized.source_type),
       });
       if (!shouldReevaluate) {
@@ -627,9 +632,12 @@ async function handleAttendanceRecord(db, cfg, settings, record, { eventSource =
     }
 
     // 钉钉 Stream 实时事件不带 sourceType，手工补卡/HR 修改考勤也会触发该事件；
-    // 命中跨天、延迟、或早于当日已有上班打卡（如先迟到后补卡）时暂缓发奖，等 reconcile 用 attendance/list 复核。
+    // 命中跨天、延迟、或早于同批次/当日已有上班打卡（如先迟到后补卡）时暂缓发奖，等 reconcile 用 attendance/list 复核。
     if (eventSource === 'stream' && !normalized.source_type) {
-      let streamCheck = shouldDeferStreamSourceCheck(normalized, { nowMs });
+      let streamCheck = shouldDeferStreamSourceCheck(normalized, {
+        nowMs,
+        hasLaterOnDutyRecord: Boolean(batchHasLaterOnDuty && normalized.check_type === 'on_duty'),
+      });
       if (!streamCheck.defer && normalized.check_type === 'on_duty') {
         const laterOnDuty = await tx.get(
           `SELECT id, check_time_ms FROM attendance_reward_records
@@ -835,9 +843,35 @@ export async function handleCheckinEvent(db, cfg, { data, nowMs = Date.now() } =
   if (!parsed || typeof parsed !== 'object') return;
   const records = Array.isArray(parsed?.dataList) && parsed.dataList.length > 0 ? parsed.dataList : [parsed];
   const notifyOnReward = shouldNotifyAttendanceReward(getCurrentCstInfo(nowMs));
+
+  // 预扫描同批次 dataList 中同一员工同一天最晚的上班打卡时间，避免批次内“修正卡在前、原迟到卡在后”绕过倒序校验。
+  const maxOnDutyCheckTimeBySlot = new Map();
   for (const record of records) {
+    const pre = normalizeAttendanceRecord(record);
+    if (!pre.userid || !pre.work_date || pre.check_type !== 'on_duty' || !(pre.check_time_ms > 0)) continue;
+    const slotKey = `${pre.userid}:${pre.work_date}`;
+    const prevMax = maxOnDutyCheckTimeBySlot.get(slotKey) || 0;
+    if (pre.check_time_ms > prevMax) {
+      maxOnDutyCheckTimeBySlot.set(slotKey, pre.check_time_ms);
+    }
+  }
+
+  for (const record of records) {
+    const pre = normalizeAttendanceRecord(record);
+    const slotKey = pre.userid && pre.work_date ? `${pre.userid}:${pre.work_date}` : '';
+    const batchHasLaterOnDuty = Boolean(
+      slotKey
+      && pre.check_type === 'on_duty'
+      && pre.check_time_ms > 0
+      && (maxOnDutyCheckTimeBySlot.get(slotKey) || 0) > pre.check_time_ms,
+    );
     // eslint-disable-next-line no-await-in-loop
-    await handleAttendanceRecord(db, cfg, settings, record, { eventSource: 'stream', notifyOnReward, nowMs });
+    await handleAttendanceRecord(db, cfg, settings, record, {
+      eventSource: 'stream',
+      notifyOnReward,
+      nowMs,
+      batchHasLaterOnDuty,
+    });
   }
 }
 
@@ -960,13 +994,16 @@ export async function reconcileAttendanceRewards(db, cfg, { date, userids, notif
 
 export async function seedAttendanceRewardRecordsFromAudit(db, { date } = {}) {
   const range = getDateRange(date);
+  // 不再用 created_at <= range.toTs 截断上限，确保跨天补发/迟到抵扣产生的审计日志
+  // 在回填其真实打卡工作日（payload.workDate 或 checkTimeMs 的 CST 日期）时也能被检索并恢复。
+  const lowerBoundTs = range.fromTs - 86400;
   const auditRows = await db.all(
     `SELECT actor_id, actor_name, event_type, message, payload
        FROM audit_logs
       WHERE event_type IN ('attendance_reward', 'attendance_skip')
-        AND created_at >= ? AND created_at <= ?
+        AND created_at >= ?
       ORDER BY created_at ASC`,
-    [range.fromTs, range.toTs],
+    [lowerBoundTs],
   );
 
   for (const row of auditRows) {

@@ -64,36 +64,82 @@ function sendProtocolMessage(ws, { messageId, data }) {
   }));
 }
 
-async function openConnection(cfg, { openTimeoutMs = OPEN_CONNECTION_TIMEOUT_MS } = {}) {
+async function raceWithDeadline(promise, deadlineMs, errorMessage) {
+  if (!Number.isFinite(deadlineMs)) return await promise;
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) {
+    promise.catch(() => {});
+    throw new Error(errorMessage);
+  }
+  let timer = null;
+  let timedOut = false;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(errorMessage));
+        }, remaining);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (timedOut) promise.catch(() => {});
+  }
+}
+
+async function openConnection(cfg, { openTimeoutMs = OPEN_CONNECTION_TIMEOUT_MS, getTokenFn = getV1AccessToken } = {}) {
   const appKey = cfg?.dingtalk?.appKey;
   const appSecret = cfg?.dingtalk?.appSecret;
   if (!appKey || !appSecret) {
     throw new Error('DINGTALK_APP_KEY or DINGTALK_APP_SECRET missing');
   }
 
-  const token = await getV1AccessToken(cfg);
-  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && Number(openTimeoutMs) > 0
-    ? AbortSignal.timeout(Number(openTimeoutMs))
-    : undefined;
-  const resp = await fetch(GATEWAY_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-acs-dingtalk-access-token': token,
-    },
-    signal,
-    body: JSON.stringify({
-      clientId: appKey,
-      clientSecret: appSecret,
-      subscriptions: [
-        { type: 'EVENT', topic: '*' },
-        { type: 'CALLBACK', topic: '/v1.0/im/bot/messages/get' },
-      ],
-      ua: 'bob-server/1.0',
-    }),
-  });
+  const timeoutMs = Number(openTimeoutMs) > 0 ? Number(openTimeoutMs) : Infinity;
+  const deadlineMs = Number.isFinite(timeoutMs) ? Date.now() + timeoutMs : Infinity;
 
-  const text = await resp.text();
+  const token = await raceWithDeadline(
+    Promise.resolve().then(() => getTokenFn(cfg)),
+    deadlineMs,
+    `dingtalk stream open timeout (${openTimeoutMs}ms) during token acquisition`,
+  );
+
+  const remainingMs = Number.isFinite(deadlineMs) ? deadlineMs - Date.now() : Infinity;
+  if (remainingMs <= 0) {
+    throw new Error(`dingtalk stream open timeout (${openTimeoutMs}ms) before gateway request`);
+  }
+  const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && Number.isFinite(remainingMs)
+    ? AbortSignal.timeout(Math.max(1, Math.ceil(remainingMs)))
+    : undefined;
+  const resp = await raceWithDeadline(
+    fetch(GATEWAY_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-acs-dingtalk-access-token': token,
+      },
+      signal,
+      body: JSON.stringify({
+        clientId: appKey,
+        clientSecret: appSecret,
+        subscriptions: [
+          { type: 'EVENT', topic: '*' },
+          { type: 'CALLBACK', topic: '/v1.0/im/bot/messages/get' },
+        ],
+        ua: 'bob-server/1.0',
+      }),
+    }),
+    deadlineMs,
+    `dingtalk stream open timeout (${openTimeoutMs}ms) during gateway request`,
+  );
+
+  const text = await raceWithDeadline(
+    resp.text(),
+    deadlineMs,
+    `dingtalk stream open timeout (${openTimeoutMs}ms) reading gateway response`,
+  );
   let data;
   try {
     data = JSON.parse(text);
@@ -290,9 +336,15 @@ export function startDingtalkStream(cfg, handlers = {}, options = {}) {
   const initialDelay = Math.max(50, Number(options.reconnectInitialMs) || RECONNECT_INITIAL_MS);
   const maxDelay = Math.max(initialDelay, Number(options.reconnectMaxMs) || RECONNECT_MAX_MS);
   const stableMs = Math.max(0, Number(options.stableConnectionMs ?? STABLE_CONNECTION_MS));
+  const openTimeoutMs = options.openTimeoutMs ?? OPEN_CONNECTION_TIMEOUT_MS;
+  const getTokenFn = typeof options.getV1AccessTokenFn === 'function' ? options.getV1AccessTokenFn : getV1AccessToken;
   const openFn = typeof options.openConnectionFn === 'function'
-    ? options.openConnectionFn
-    : (c) => openConnection(c, { openTimeoutMs: options.openTimeoutMs ?? OPEN_CONNECTION_TIMEOUT_MS });
+    ? (c) => raceWithDeadline(
+        Promise.resolve().then(() => options.openConnectionFn(c)),
+        Number(openTimeoutMs) > 0 ? Date.now() + Number(openTimeoutMs) : Infinity,
+        `dingtalk stream open timeout (${openTimeoutMs}ms)`,
+      )
+    : (c) => openConnection(c, { openTimeoutMs, getTokenFn });
   let reconnectDelay = initialDelay;
 
   async function connect() {
