@@ -1892,10 +1892,17 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
 
     // 6) 局部写入（抽屉保存、删除预设、钉钉选群）返回不完整响应时：
     //    a) 抽屉保存返回不完整对象，首次恢复 GET 失败后通过「重新加载」重试，仍必须保留未保存模板草稿
-    const manualTitleForRecovery = findNodes(
-      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
-      (n) => n.tagName === 'INPUT',
-    )[0];
+    const manualNavForRecovery = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent.includes('手动群通知'))[0];
+    await clickNativeButton(manualNavForRecovery);
+    const manualTitleFieldForRecovery = await waitFor(() => {
+      const field = findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0];
+      if (!field) return null;
+      for (let p = field; p; p = p.parentNode) {
+        if (p.style?.display === 'none') return null;
+      }
+      return field;
+    }, 'manual template editor visible before recovery draft');
+    const manualTitleForRecovery = findNodes(manualTitleFieldForRecovery, (n) => n.tagName === 'INPUT')[0];
     await React.act(async () => {
       clicks.get(manualTitleForRecovery.getAttribute('data-change-id'))({ target: { value: '恢复期间必须保留的草稿' } });
     });
@@ -1921,7 +1928,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'drawer save stays locked when initial recovery GET fails',
     );
     assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0].disabled, true);
-    const retryGroupReloadBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    const retryGroupReloadBtn = findNodes(drawer8, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    assert.equal(retryGroupReloadBtn.disabled, false, 'in-drawer recovery retry must be enabled');
     await clickNode(retryGroupReloadBtn);
     await waitFor(
       () => !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
@@ -1943,10 +1951,17 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => getGroupPanel().textContent.includes('目标群：待删恢复群'),
       'editor must show the newly activated preset before deletion recovery',
     );
-    const manualTitleForDeleteRecovery = findNodes(
-      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
-      (n) => n.tagName === 'INPUT',
-    )[0];
+    const manualNavForDeleteRecovery = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent.includes('手动群通知'))[0];
+    await clickNativeButton(manualNavForDeleteRecovery);
+    const manualTitleFieldForDeleteRecovery = await waitFor(() => {
+      const field = findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0];
+      if (!field) return null;
+      for (let p = field; p; p = p.parentNode) {
+        if (p.style?.display === 'none') return null;
+      }
+      return field;
+    }, 'manual template editor visible before deletion recovery draft');
+    const manualTitleForDeleteRecovery = findNodes(manualTitleFieldForDeleteRecovery, (n) => n.tagName === 'INPUT')[0];
     await React.act(async () => {
       clicks.get(manualTitleForDeleteRecovery.getAttribute('data-change-id'))({ target: { value: '恢复期间必须保留的草稿' } });
     });
