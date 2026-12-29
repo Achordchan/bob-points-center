@@ -1657,6 +1657,12 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       await pickGroupPromise4;
     });
     await waitFor(() => getGroupPanel().textContent.includes('目标群：二号钉钉群'), 'second picked dingtalk group applied');
+    // 抽屉遮罩会挡住页面上的变量胶囊；关闭抽屉后再走管理员可点击的路径
+    await clickNode(findNodes(drawer4, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+      'drawer closed before variable insertion',
+    );
     // 校验：reconcile 替换了 mall_open.title 后已清空过期选区，点击 mall_open 的变量胶囊应追加到正文而不删改新标题
     const mallOpenVarPill = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent.includes('{{open_time}}'))[0];
     await clickNativeButton(mallOpenVarPill);
@@ -1670,13 +1676,50 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     )[0];
     assert.equal(mallOpenTitleAfterReconcile.value, '其他管理员更新的开市标题', 'reconciled title must not be overwritten by stale selection');
     assert.equal(mallOpenContentAfterReconcile.value, '正文_mall_open{{open_time}}', 'variable pill after reconciliation must append to body');
-    // 4) 同时打开群测试弹窗、恢复默认确认弹窗并保留抽屉打开，通过 initialTab 置空切回 notify Tab：
-    //    应自动关闭浮层、销毁未决确认弹窗、回滚抽屉草稿，且保留未保存模板草稿与服务端最新未编辑模板/全局开关
+    // 4) 抽屉、测试弹窗和恢复默认确认分别在可点击状态下打开，再切走 Tab：
+    //    应自动关闭浮层、销毁未决确认弹窗，且保留未保存模板草稿与服务端最新未编辑模板/全局开关
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer reopened for tab-switch cleanup',
+    );
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'notify')[0],
+      'tab reset to notify while drawer open',
+    );
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+      'group drawer closed when group tab becomes inactive',
+    );
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'group')[0],
+      'switched back to group tab after drawer cleanup',
+    );
     const groupTestBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0];
     await clickNode(groupTestBtn);
     await waitFor(
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0],
       'group test modal opened',
+    );
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal').length === 0,
+      'group test modal closed when group tab becomes inactive',
+    );
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'group')[0],
+      'switched back to group tab after test modal cleanup',
     );
     const groupResetBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '恢复默认' && !n.disabled)[0];
     const confirmsBeforeReset = globalThis.__MSG_TEST__.confirms.length;
@@ -1691,11 +1734,6 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await waitFor(
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'notify')[0],
       'tab reset to notify when initialTab cleared',
-    );
-    await waitFor(
-      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal').length === 0
-        && findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
-      'group modal and drawer closed when group tab becomes inactive',
     );
     assert.equal(resetConfirm.destroyed, true, 'reset confirm dialog must be destroyed when group tab becomes inactive');
     // 即使残留的 reset confirm 回调被误触，也不得对非激活 Tab 执行恢复默认
@@ -1778,6 +1816,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(savedPayloads[4].body.enabled, undefined, 'untouched global enabled must be omitted from delta template save');
     assert.equal(savedPayloads[4].body.templates.manual.title, '未保存草稿标题', 'locally edited template draft must be submitted');
     assert.equal(savedPayloads[4].body.templates.mall_open?.title, undefined, 'untouched mall_open.title must be omitted from delta save');
+    assert.equal(savedPayloads[4].body.templates.mall_open.content, '正文_mall_open{{open_time}}', 'edited mall_open.content must survive tab switch and delta save');
     await waitFor(
       () => getGroupPanel().textContent.includes('目标群：BOB大群'),
       'saved POST response must update displayed target group even when post-save GET fails',
@@ -1785,6 +1824,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     const persistedAfterTemplateSave = await getGroupCardSettings(groupDb);
     assert.equal(persistedAfterTemplateSave.enabled, false, 'untouched global enabled must preserve newer server value');
     assert.equal(persistedAfterTemplateSave.templates.mall_open.title, '其他管理员更新的开市标题', 'untouched template must preserve newer server value');
+    assert.equal(persistedAfterTemplateSave.templates.mall_open.content, '正文_mall_open{{open_time}}', 'saved mall_open.content must keep the inserted variable');
     assert.equal(persistedAfterTemplateSave.templates.manual.title, '未保存草稿标题');
     assert.equal(persistedAfterTemplateSave.channel.openConversationId, 'cid_main', 'template save must not overwrite concurrent drawer target change');
     assert.deepEqual(persistedAfterTemplateSave.channel.recipients, ['u_admin3']);
@@ -2847,12 +2887,9 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await React.act(async () => {
       clicks.get(presetSelectR19.getAttribute('data-change-id'))('__custom__');
     });
-    // 手动折叠高级配置，再输入纯空白后点「保存配置」：必须拦截、不发请求、自动展开高级配置并提示警告
+    // 先在展开的高级配置中输入纯空白，再折叠后点「保存配置」：必须拦截、不发请求、自动展开高级配置并提示警告
     const advCollapseR19 = findNodes(drawerR19, (n) => n.getAttribute('data-testid') === 'collapse')[0];
     assert.equal(advCollapseR19.getAttribute('data-active-keys'), 'advanced', 'switching to custom mode must expand advanced section');
-    await React.act(async () => {
-      clicks.get(advCollapseR19.getAttribute('data-change-id'))([]);
-    });
     const customConvInputR19 = findNodes(
       findNodes(drawerR19, (n) => n.getAttribute('data-form-item') === 'channel.openConversationId')[0],
       (n) => n.tagName === 'INPUT',
@@ -2860,6 +2897,14 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await React.act(async () => {
       clicks.get(customConvInputR19.getAttribute('data-change-id'))({ target: { value: '   ' } });
     });
+    await React.act(async () => {
+      clicks.get(advCollapseR19.getAttribute('data-change-id'))([]);
+    });
+    assert.equal(
+      findNodes(drawerR19, (n) => n.getAttribute('data-testid') === 'collapse')[0].getAttribute('data-active-keys'),
+      '',
+      'advanced section must be collapsed before saving the whitespace custom ID',
+    );
     const payloadsBeforeEmptyCustom = savedPayloads.length;
     const msgsBeforeEmptyCustom = globalThis.__MSG_TEST__.messages.length;
     await clickNode(findNodes(drawerR19, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
