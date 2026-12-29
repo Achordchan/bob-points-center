@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -562,8 +564,10 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
     },
   };
 
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bob-vite-orders-'));
   const vite = await createServer({
     root: ADMIN_APP_DIR,
+    cacheDir,
     configFile: false,
     logLevel: 'silent',
     server: { middlewareMode: true, watch: null, hmr: false, ws: false },
@@ -954,6 +958,7 @@ test('核销台并发扫码取消、防重复确认与待领多页完整导出/�
       });
     } catch {}
     await vite.close();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
     delete globalThis.__ORDERS_TEST__;
     dom.restore();
   }

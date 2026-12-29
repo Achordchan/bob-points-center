@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -451,8 +453,10 @@ test('运行时受控富文本表单：公益编辑回显/提交/切换项目不
     },
   };
 
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bob-vite-richtext-'));
   const vite = await createServer({
     root: ADMIN_APP_DIR,
+    cacheDir,
     configFile: false,
     logLevel: 'silent',
     server: { middlewareMode: true, watch: null, hmr: false, ws: false },
@@ -607,6 +611,7 @@ test('运行时受控富文本表单：公益编辑回显/提交/切换项目不
       });
     } catch {}
     await vite.close();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
     delete globalThis.__BOB_TEST_HARNESS__;
     dom.restore();
   }

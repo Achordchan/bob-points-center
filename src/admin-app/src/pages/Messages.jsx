@@ -538,23 +538,38 @@ function SettingsEditor({
   const [activeField, setActiveField] = useState(null);
   const loadReqIdRef = useRef(0);
   const savingRef = useRef(false);
+  const selectingGroupRef = useRef(false);
   const lastSavedDataRef = useRef(null);
   const channelBackupRef = useRef(null);
 
   const watchedTemplates = Form.useWatch('templates', form);
   const watchedEnabled = Form.useWatch('enabled', form);
   const channelPresetOptions = useMemo(() => buildConversationPresetOptions(channelPresets), [channelPresets]);
-  const formBusy = !loaded || loading || saving || resetting;
+  const formBusy = !loaded || loading || saving || resetting || selectingGroup;
   const editorLocked = !canEdit || formBusy;
 
   const setChannelOpenConversationId = (value) => {
     const currentChannel = form.getFieldValue('channel') || {};
-    form.setFieldsValue({
-      channel: {
-        ...currentChannel,
-        openConversationId: value || null,
-      },
+    form.setFieldValue('channel', {
+      ...currentChannel,
+      openConversationId: value || null,
     });
+  };
+
+  const applyLoadedConfig = (nextData) => {
+    lastSavedDataRef.current = nextData;
+    form.resetFields();
+    form.setFieldsValue(nextData);
+    if (withChannel) {
+      const currentChannelId = nextData?.channel?.openConversationId;
+      const presets = normalizeChannelPresets(nextData.channelPresets, currentChannelId, nextData.channelPresetsEmpty === true);
+      const selectedPreset = matchConversationPreset(currentChannelId, presets, true);
+      setChannelPresets(presets);
+      setSelectedChannelPreset(selectedPreset);
+      if (selectedPreset !== CUSTOM_CHANNEL_PRESET) {
+        setChannelOpenConversationId(selectedPreset);
+      }
+    }
   };
 
   const load = async () => {
@@ -565,18 +580,7 @@ function SettingsEditor({
       const data = await api(loadPath);
       if (reqId !== loadReqIdRef.current) return false;
       const nextData = data.data || {};
-      lastSavedDataRef.current = nextData;
-      form.setFieldsValue(nextData);
-      if (withChannel) {
-        const currentChannelId = nextData?.channel?.openConversationId;
-        const presets = normalizeChannelPresets(nextData.channelPresets, currentChannelId, nextData.channelPresetsEmpty === true);
-        const selectedPreset = matchConversationPreset(currentChannelId, presets, true);
-        setChannelPresets(presets);
-        setSelectedChannelPreset(selectedPreset);
-        if (selectedPreset !== CUSTOM_CHANNEL_PRESET) {
-          setChannelOpenConversationId(selectedPreset);
-        }
-      }
+      applyLoadedConfig(nextData);
       setLoaded(true);
       return true;
     } catch (err) {
@@ -598,6 +602,7 @@ function SettingsEditor({
   useEffect(() => { setInDingtalk(isDingtalkClient()); }, []);
 
   const openChannelDrawer = () => {
+    if (!loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return;
     const currentChannel = form.getFieldValue('channel') || {};
     channelBackupRef.current = {
       channel: { ...currentChannel },
@@ -607,17 +612,27 @@ function SettingsEditor({
   };
 
   const closeChannelDrawer = (restoreDraft = true) => {
-    if (saving || selectingGroup) return;
+    if (savingRef.current || selectingGroupRef.current) return;
     if (restoreDraft && channelBackupRef.current) {
-      form.setFieldsValue({ channel: { ...channelBackupRef.current.channel } });
+      form.setFieldValue('channel', { ...channelBackupRef.current.channel });
       setSelectedChannelPreset(channelBackupRef.current.selectedChannelPreset);
     }
     channelBackupRef.current = null;
     setChannelDrawerOpen(false);
   };
 
+  const buildChannelPayload = () => {
+    const currentChannel = { ...(form.getFieldValue('channel') || {}) };
+    if (selectedChannelPreset !== CUSTOM_CHANNEL_PRESET) {
+      currentChannel.openConversationId = selectedChannelPreset;
+    } else {
+      currentChannel.openConversationId = String(currentChannel.openConversationId || '').trim() || null;
+    }
+    return currentChannel;
+  };
+
   const save = async () => {
-    if (!canEdit || !loaded || loading || savingRef.current || resetting) return false;
+    if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return false;
     try {
       await form.validateFields();
     } catch (err) {
@@ -635,14 +650,11 @@ function SettingsEditor({
       if (withChannel) {
         payload.channelPresets = channelPresets;
         payload.channelPresetsEmpty = channelPresets.length === 0;
-        payload.channel = { ...(payload.channel || {}) };
-        if (selectedChannelPreset !== CUSTOM_CHANNEL_PRESET) {
-          payload.channel.openConversationId = selectedChannelPreset;
-        } else {
-          payload.channel.openConversationId = String(payload.channel.openConversationId || '').trim() || null;
-        }
+        payload.channel = buildChannelPayload();
       }
-      await api(savePath, { method: 'POST', body: payload });
+      const saved = await api(savePath, { method: 'POST', body: payload });
+      const nextBaseline = (saved?.data && typeof saved.data === 'object') ? saved.data : payload;
+      lastSavedDataRef.current = nextBaseline;
       message.success(`${title}已保存`);
       channelBackupRef.current = null;
       await load();
@@ -656,8 +668,46 @@ function SettingsEditor({
     }
   };
 
+  const saveChannelConfig = async () => {
+    if (!withChannel || !canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return false;
+    if (!lastSavedDataRef.current || typeof lastSavedDataRef.current !== 'object') {
+      message.warning('配置基线未就绪，请先刷新页面');
+      return false;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const nextChannel = buildChannelPayload();
+      const payload = {
+        ...lastSavedDataRef.current,
+        channelPresets,
+        channelPresetsEmpty: channelPresets.length === 0,
+        channel: nextChannel,
+      };
+      const saved = await api(savePath, { method: 'POST', body: payload });
+      const savedData = (saved?.data && typeof saved.data === 'object') ? saved.data : payload;
+      lastSavedDataRef.current = savedData;
+      const savedChannel = { ...(savedData.channel || nextChannel) };
+      const presets = normalizeChannelPresets(savedData.channelPresets, savedChannel.openConversationId, savedData.channelPresetsEmpty === true);
+      const matchedPreset = matchConversationPreset(savedChannel.openConversationId, presets, true);
+      setChannelPresets(presets);
+      setSelectedChannelPreset(matchedPreset);
+      form.setFieldValue('channel', savedChannel);
+      channelBackupRef.current = null;
+      message.success('群发送配置已保存');
+      setChannelDrawerOpen(false);
+      return true;
+    } catch (err) {
+      message.error(err?.message || '群发送配置保存失败');
+      return false;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
   const reset = () => {
-    if (!canEdit || !loaded || loading || savingRef.current || resetting) return;
+    if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return;
     modal.confirm({
       title: `恢复「${title}」默认配置？`,
       content: '将还原所有模板文案为系统默认版本。',
@@ -667,7 +717,13 @@ function SettingsEditor({
       onOk: async () => {
         setResetting(true);
         try {
-          await api(savePath, { method: 'POST', body: { reset: true } });
+          const resp = await api(savePath, { method: 'POST', body: { reset: true } });
+          if (resp?.data && typeof resp.data === 'object') {
+            applyLoadedConfig(resp.data);
+          } else {
+            lastSavedDataRef.current = null;
+            setLoaded(false);
+          }
           message.success('已恢复默认');
           await load();
         } catch (err) {
@@ -687,34 +743,45 @@ function SettingsEditor({
     }
   };
 
-  const persistChannelPresets = async (nextPresets, nextChannelId) => {
-    const basePayload = lastSavedDataRef.current
-      ? { ...lastSavedDataRef.current, channel: { ...(lastSavedDataRef.current.channel || {}) } }
-      : { ...form.getFieldsValue(true) };
+  const persistChannelPresets = async (nextPresets, nextPersistedChannelId, deletedPresetId) => {
+    if (!lastSavedDataRef.current || typeof lastSavedDataRef.current !== 'object') {
+      throw new Error('配置基线未就绪，请先刷新后重试');
+    }
+    const basePayload = {
+      ...lastSavedDataRef.current,
+      channel: { ...(lastSavedDataRef.current.channel || {}) },
+    };
     basePayload.channelPresets = nextPresets;
     basePayload.channelPresetsEmpty = nextPresets.length === 0;
-    if (nextChannelId !== undefined) {
-      basePayload.channel = { ...(basePayload.channel || {}), openConversationId: nextChannelId || null };
-      setChannelOpenConversationId(nextChannelId || null);
+    if (nextPersistedChannelId !== undefined) {
+      basePayload.channel.openConversationId = nextPersistedChannelId || null;
     }
     const saved = await api(savePath, { method: 'POST', body: basePayload });
-    const savedData = saved.data || basePayload;
+    const savedData = (saved?.data && typeof saved.data === 'object') ? saved.data : basePayload;
     lastSavedDataRef.current = savedData;
-    const nextChannelValue = savedData?.channel?.openConversationId ?? (nextChannelId !== undefined ? nextChannelId : form.getFieldValue(['channel', 'openConversationId']));
-    const presets = normalizeChannelPresets(savedData.channelPresets, nextChannelValue, savedData.channelPresetsEmpty === true);
-    const matchedPreset = matchConversationPreset(nextChannelValue, presets, true);
+    const savedChannelId = String(savedData?.channel?.openConversationId || '').trim();
+    const presets = normalizeChannelPresets(savedData.channelPresets, savedChannelId, savedData.channelPresetsEmpty === true);
+    const savedMatchedPreset = matchConversationPreset(savedChannelId, presets, true);
     setChannelPresets(presets);
-    setSelectedChannelPreset(matchedPreset);
+
+    const draftChannelId = String(form.getFieldValue(['channel', 'openConversationId']) || '').trim();
+    if (draftChannelId === deletedPresetId || selectedChannelPreset === deletedPresetId) {
+      setChannelOpenConversationId(savedChannelId || null);
+      setSelectedChannelPreset(savedMatchedPreset);
+    } else {
+      setSelectedChannelPreset(matchConversationPreset(draftChannelId, presets, false));
+    }
+
     if (channelBackupRef.current) {
       channelBackupRef.current = {
-        channel: { ...channelBackupRef.current.channel, openConversationId: nextChannelValue || null },
-        selectedChannelPreset: matchedPreset,
+        channel: { ...channelBackupRef.current.channel, openConversationId: savedChannelId || null },
+        selectedChannelPreset: savedMatchedPreset,
       };
     }
   };
 
   const removeChannelPreset = async (preset) => {
-    if (editorLocked) return;
+    if (editorLocked || selectingGroupRef.current || savingRef.current) return;
     const ok = await new Promise((resolve) => {
       modal.confirm({
         title: '删除群预设？',
@@ -726,14 +793,16 @@ function SettingsEditor({
         onCancel: () => resolve(false),
       });
     });
-    if (!ok) return;
+    if (!ok || editorLocked || selectingGroupRef.current || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     try {
       const nextPresets = channelPresets.filter((item) => item.openConversationId !== preset.openConversationId);
-      const currentId = form.getFieldValue(['channel', 'openConversationId']);
-      const nextChannelId = currentId === preset.openConversationId ? (nextPresets[0]?.openConversationId || '') : undefined;
-      await persistChannelPresets(nextPresets, nextChannelId);
+      const persistedChannelId = String(lastSavedDataRef.current?.channel?.openConversationId || '').trim();
+      const nextPersistedChannelId = persistedChannelId === preset.openConversationId
+        ? (nextPresets[0]?.openConversationId || '')
+        : undefined;
+      await persistChannelPresets(nextPresets, nextPersistedChannelId, preset.openConversationId);
       message.success('群预设已删除');
     } catch (err) {
       message.error(err?.message || '删除群预设失败');
@@ -744,11 +813,12 @@ function SettingsEditor({
   };
 
   const chooseDingtalkGroup = async () => {
-    if (editorLocked || selectingGroup) return;
+    if (editorLocked || selectingGroupRef.current || savingRef.current) return;
     if (!isDingtalkClient()) {
       message.info('请在钉钉客户端内打开后台后再选择群聊');
       return;
     }
+    selectingGroupRef.current = true;
     setSelectingGroup(true);
     try {
       const { dd, cfg } = await initDingtalkJsapi(['chooseChat', 'biz.chat.chooseChat']);
@@ -822,6 +892,7 @@ function SettingsEditor({
     } catch (err) {
       if (String(err?.message || '') !== 'cancel') message.error(err?.message || '选择群聊失败');
     } finally {
+      selectingGroupRef.current = false;
       setSelectingGroup(false);
     }
   };
@@ -923,18 +994,18 @@ function SettingsEditor({
         </Space>
         <Space wrap>
           {withChannel && (
-            <Button icon={<SettingOutlined />} disabled={!loaded || loading} onClick={openChannelDrawer}>
+            <Button icon={<SettingOutlined />} disabled={formBusy} onClick={openChannelDrawer}>
               群发送配置
             </Button>
           )}
           {canTest && (
-            <Button icon={<SendOutlined />} disabled={loading} onClick={() => setTestModalOpen(true)}>
+            <Button icon={<SendOutlined />} disabled={formBusy} onClick={() => setTestModalOpen(true)}>
               发送测试
             </Button>
           )}
-          <Button onClick={load} loading={loading} disabled={saving || resetting}>刷新</Button>
-          {canEdit && <Button danger loading={resetting} disabled={!loaded || loading || saving} onClick={reset}>恢复默认</Button>}
-          {canEdit && <Button type="primary" loading={saving} disabled={!loaded || loading || resetting} onClick={save}>保存</Button>}
+          <Button onClick={load} loading={loading} disabled={saving || resetting || selectingGroup}>刷新</Button>
+          {canEdit && <Button danger loading={resetting} disabled={formBusy} onClick={reset}>恢复默认</Button>}
+          {canEdit && <Button type="primary" loading={saving} disabled={formBusy} onClick={save}>保存</Button>}
         </Space>
       </div>
 
@@ -993,11 +1064,8 @@ function SettingsEditor({
                   <Button
                     type="primary"
                     loading={saving}
-                    disabled={!loaded || loading || resetting || selectingGroup}
-                    onClick={async () => {
-                      const ok = await save();
-                      if (ok) closeChannelDrawer(false);
-                    }}
+                    disabled={formBusy}
+                    onClick={saveChannelConfig}
                   >
                     保存配置
                   </Button>

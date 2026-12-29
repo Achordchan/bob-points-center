@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -436,8 +438,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     },
   };
 
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bob-vite-msg-'));
   const vite = await createServer({
     root: ADMIN_APP_DIR,
+    cacheDir,
     configFile: false,
     logLevel: 'silent',
     server: { middlewareMode: true, watch: null, hmr: false, ws: false },
@@ -461,11 +465,20 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     });
   };
 
+  const clickNativeButton = async (btnNode) => {
+    assert.ok(btnNode, 'expected native button node');
+    const propsKey = Object.keys(btnNode).find((k) => k.startsWith('__reactProps$'));
+    assert.ok(propsKey && typeof btnNode[propsKey]?.onClick === 'function', 'expected React onClick handler on native button');
+    await React.act(async () => {
+      await btnNode[propsKey].onClick({ preventDefault() {}, stopPropagation() {} });
+    });
+  };
+
   try {
     const { default: Messages } = await vite.ssrLoadModule('/src/pages/Messages.jsx');
     const me = { isSuperAdmin: true, permissions: ['messages:view', 'messages:edit', 'messages:test', 'users:view'] };
 
-    // 1) 初始加载失败时：不得误报「全局已启用」，且保存按钮禁用不可提交空配置
+    // 1) 初始加载失败时：不得误报「全局已启用」，保存与测试按钮均禁用不可提交空配置
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: 'notify' }));
     });
@@ -475,9 +488,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.ok(container.textContent.includes('配置未获取'), 'topbar must show unloaded state instead of fake enabled');
     const disabledSaveBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0];
+    const disabledTestBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
     assert.equal(disabledSaveBtn.disabled, true, 'save button must be disabled before config loads');
+    assert.equal(disabledTestBtn.disabled, true, 'test button must be disabled before config loads');
 
-    // 恢复加载并验证变量插入 + 保存载荷
+    // 恢复加载并真实点击 {{amount}} 变量胶囊插入到正文，验证提交载荷
     notifyLoadMode = 'ok';
     const reloadBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
     await clickNode(reloadBtn);
@@ -487,17 +502,14 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.ok(container.textContent.includes('11 / 11 项启用'));
 
-    // 点击 {{amount}} 变量胶囊插入到当前模板正文并保存
     const amountPill = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent.includes('{{amount}}'))[0];
-    assert.ok(amountPill, 'expected {{amount}} variable pill');
-    await React.act(async () => {
-      // 直接触发按钮绑定事件或通过 React props：通过 Form 直接校验按钮已渲染且非禁用
-      assert.equal(amountPill.disabled, false);
-    });
+    assert.ok(amountPill && !amountPill.disabled, 'expected enabled {{amount}} variable pill');
+    await clickNativeButton(amountPill);
     await clickNode(enabledSaveBtn);
     await waitFor(() => savedPayloads.length === 1, 'notify settings saved');
     assert.equal(savedPayloads[0].path, '/admin/settings/notify');
-    assert.equal(savedPayloads[0].body.templates.grant.title, '标题_grant');
+    assert.equal(savedPayloads[0].body.templates.grant.title, '标题_grant', 'default variable insertion must not alter title');
+    assert.equal(savedPayloads[0].body.templates.grant.content, '正文_grant{{amount}}', 'clicking {{amount}} pill must insert token into grant content');
 
     // 2) 私聊测试弹窗：较慢的旧搜索结果不得覆盖较新的搜索结果
     const testBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
@@ -533,7 +545,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_old').length, 0, 'stale user search response must not overwrite newer options');
     assert.equal(findNodes(modal, (n) => n.getAttribute('data-opt') === 'u_new').length, 1);
 
-    // 3) 群卡片模板 Tab + 群发送配置抽屉取消时回滚未保存修改
+    // 3) 群卡片模板 Tab：抽屉修改可选字段 recipients 后取消，应彻底回滚而非残留在主保存中
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: 'group' }));
     });
@@ -549,11 +561,15 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     const presetSelect = findNodes(drawer, (n) => n.getAttribute('data-testid') === 'select')[0];
     const onPresetChange = clicks.get(presetSelect.getAttribute('data-change-id'));
+    const recipientsField = findNodes(drawer, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0];
+    const recipientsTextarea = findNodes(recipientsField, (n) => n.tagName === 'TEXTAREA')[0];
+    const onRecipientsChange = clicks.get(recipientsTextarea.getAttribute('data-change-id'));
     await React.act(async () => {
       onPresetChange('cid_test');
+      onRecipientsChange({ target: { value: 'u_cancelled_recipient' } });
     });
     assert.ok(container.textContent.includes('目标群：测试群'));
-    // 点击「关闭」取消修改，应回滚为原来的 BOB大群，后续主保存不得提交被取消的测试群
+    // 点击「关闭」取消修改，应彻底替换回原 channel 对象（不包含被取消的 recipients）
     const closeDrawerBtn = findNodes(drawer, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closeDrawerBtn);
     await waitFor(() => container.textContent.includes('目标群：BOB大群'), 'preset restored to BOB大群 after drawer cancel');
@@ -561,6 +577,40 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await clickNode(saveGroupBtn);
     await waitFor(() => savedPayloads.length === 2, 'group settings saved');
     assert.equal(savedPayloads[1].body.channel.openConversationId, 'cid_main', 'cancelled drawer edit must not persist on main save');
+    assert.equal(savedPayloads[1].body.channel.recipients, undefined, 'cancelled optional recipients field must be removed on drawer cancel');
+
+    // 3b) 群发送配置抽屉独立保存：修改未保存的模板草稿后，在抽屉点「保存配置」只提交群配置而不发布模板草稿
+    const manualTitleField = findNodes(container, (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0];
+    const manualTitleInput = findNodes(manualTitleField, (n) => n.tagName === 'INPUT')[0];
+    const onManualTitleChange = clicks.get(manualTitleInput.getAttribute('data-change-id'));
+    await React.act(async () => {
+      onManualTitleChange({ target: { value: '未保存草稿标题' } });
+    });
+    const drawerOpenBtn2 = await waitFor(
+      () => findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0],
+      're-open group channel drawer button',
+    );
+    await clickNode(drawerOpenBtn2);
+    const drawer2 = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      're-opened group channel drawer',
+    );
+    const presetSelect2 = findNodes(drawer2, (n) => n.getAttribute('data-testid') === 'select')[0];
+    const onPresetChange2 = clicks.get(presetSelect2.getAttribute('data-change-id'));
+    await React.act(async () => {
+      onPresetChange2('cid_test');
+    });
+    const saveChannelBtn = findNodes(drawer2, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveChannelBtn);
+    await waitFor(() => savedPayloads.length === 3, 'drawer channel config saved independently');
+    assert.equal(savedPayloads[2].body.channel.openConversationId, 'cid_test', 'drawer save must persist new target group');
+    assert.equal(savedPayloads[2].body.templates.manual.title, '标题_manual', 'drawer save must not publish unsaved template draft');
+    // 主编辑器中未保存的模板草稿仍保留
+    const manualTitleInputAfter = findNodes(
+      findNodes(container, (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(manualTitleInputAfter.value, '未保存草稿标题', 'unsaved template draft must remain intact after saving drawer config');
 
     // 4) 移除子 Tab Hash（initialTab 置空）时应通过 resolveTabKey 复位回默认 notify Tab
     await React.act(async () => {
@@ -577,6 +627,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       });
     } catch {}
     await vite.close();
+    fs.rmSync(cacheDir, { recursive: true, force: true });
     delete globalThis.__MSG_TEST__;
     dom.restore();
   }
