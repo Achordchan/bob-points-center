@@ -410,6 +410,7 @@ function punchTimestampLikePatterns(checkTimeMs) {
     `%"checkTimeMs" : "${stamp}"%`,
     `%"checkTimeMs":%${stamp}%`,
     `%"checkTimeMs" :%${stamp}%`,
+    `%"checkTimeMs"%${stamp}%`,
   ];
 }
 
@@ -498,7 +499,8 @@ async function applyPunchVerification(tx, existing, normalized) {
     const stored = String(existing[field] || '').trim();
     if (stored === audited) continue;
     const auditTs = Number(verification[`${field}_audit_created_at`] || 0);
-    const mayReplace = !stored || stored === 'unknown' || historical || auditTs > rowUpdatedAt;
+    const pendingInsert = String(existing.status || '') === 'pending';
+    const mayReplace = !stored || stored === 'unknown' || historical || pendingInsert || auditTs > rowUpdatedAt;
     if (!mayReplace) continue;
     next[field] = audited;
   }
@@ -696,7 +698,20 @@ export async function handleAttendanceRecord(
     await applyPunchVerification(tx, existing, normalized);
     if (existing && String(existing.status || '') !== 'rewarded') {
       const paid = await findPaidAttendanceAudit(tx, existing.userid, existing.check_time_ms);
-      if (paid) {
+      const paidElsewhere = !paid && typeof tx?.get === 'function'
+        ? await tx.get(
+          `SELECT id, status, reward_amount, reward_reason, source_type, time_result, check_type
+             FROM attendance_reward_records
+            WHERE userid = ? AND check_time_ms = ? AND status = 'rewarded' AND work_date <> ?
+            LIMIT 1`,
+          [existing.userid, existing.check_time_ms, existing.work_date],
+        )
+        : null;
+      const paidDuplicate = paidElsewhere && String(paidElsewhere.status || '') === 'rewarded'
+        ? paidElsewhere
+        : null;
+      if (paid || paidDuplicate) {
+        const payment = paid || paidDuplicate;
         await tx.run(
           `UPDATE attendance_reward_records
               SET status = 'rewarded',
@@ -710,11 +725,11 @@ export async function handleAttendanceRecord(
                   updated_at = unixepoch()
             WHERE id = ?`,
           [
-            paid.reward_amount,
-            paid.reward_reason,
-            paid.source_type || '',
-            paid.time_result || '',
-            paid.check_type || '',
+            payment.reward_amount,
+            payment.reward_reason,
+            payment.source_type || '',
+            payment.time_result || '',
+            payment.check_type || '',
             existing.id,
           ],
         );
@@ -723,8 +738,8 @@ export async function handleAttendanceRecord(
           reused: true,
           status: 'rewarded',
           recordId: existing.id,
-          amount: paid.reward_amount,
-          rewardReason: paid.reward_reason,
+          amount: payment.reward_amount,
+          rewardReason: payment.reward_reason,
         };
       }
     }
@@ -1777,6 +1792,7 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
   const discoveredPunches = new Map();
   const workDateLike = `%"workDate":"${range.date}"%`;
   const workDateLikeSpaced = `%"workDate": "${range.date}"%`;
+  const workDateLikeLoose = `%"workDate"%${range.date}%`;
 
   const ingestParsed = (parsed, { allowExistingPunch = false } = {}) => {
     const { isTargetWorkDate, isMisdatedCreatedOnRangeDate } = classifySeedAudit(parsed, range.date);
@@ -1825,6 +1841,7 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
           AND (
             payload LIKE ?
             OR payload LIKE ?
+            OR payload LIKE ?
             OR (created_at >= ? AND created_at <= ?)
             OR payload NOT LIKE '%"workDate"%'
           )
@@ -1836,6 +1853,7 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
       lastId,
       workDateLike,
       workDateLikeSpaced,
+      workDateLikeLoose,
       range.fromTs,
       range.toTs,
       pageLimit,
