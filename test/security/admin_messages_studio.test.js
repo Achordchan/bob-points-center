@@ -920,7 +920,48 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     channel: 'cid_route_legacy',
   });
   assert.equal(malformedChannelPatch.statusCode, 400, 'channel patch must reject non-object channel payloads');
+  const arrayModeDelete = await invokeRoute('POST /settings/group-card/patch', {
+    mode: ['delete_preset'],
+    openConversationId: 'cid_route_legacy',
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+    expectedReplacementId: null,
+  });
+  assert.equal(arrayModeDelete.statusCode, 400, 'patch mode must be a string');
+  const arrayChannelId = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'channel',
+    channel: { openConversationId: ['cid_route_b'] },
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(arrayChannelId.statusCode, 400, 'channel patch must reject non-string openConversationId');
+  const badBroadcast = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'channel',
+    channel: { broadcastAll: 'yes' },
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(badBroadcast.statusCode, 400, 'channel patch must reject non-boolean broadcastAll');
+  const badRecipients = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'channel',
+    channel: { recipients: [1] },
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(badRecipients.statusCode, 400, 'channel patch must reject non-string recipients');
+  const arrayNotifyMode = await invokeRoute('POST /settings/notify/patch', {
+    mode: ['templates'],
+    templates: {},
+  });
+  assert.equal(arrayNotifyMode.statusCode, 400, 'notify patch mode must be a string');
+  const arrayPresetId = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: '数组群',
+    openConversationId: ['cid_route_b'],
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(arrayPresetId.statusCode, 400, 'preset activation must reject non-string openConversationId');
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
+  assert.equal(
+    (await getGroupCardSettings(routeDb)).channelPresets.some((item) => item.openConversationId === 'cid_route_legacy'),
+    true,
+    'malformed patch requests must leave persisted presets unchanged',
+  );
 
   // e) 旧全量端点 /settings/group-card 与 /settings/notify 拒绝 partial mode（避免绕过 /patch 的并发校验）
   const legacyPartialChannel = await invokeRoute('POST /settings/group-card', {

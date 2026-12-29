@@ -105,7 +105,10 @@ export function registerAdminSettingsRoutes(router) {
 
   router.post('/settings/notify/patch', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
-    const mode = String(req.body?.mode || '').trim();
+    if (typeof req.body?.mode !== 'string') {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    const mode = req.body.mode.trim();
     if (mode !== 'templates') {
       return res.status(400).json({ error: 'invalid partial mode' });
     }
@@ -238,7 +241,10 @@ export function registerAdminSettingsRoutes(router) {
   router.post('/settings/group-card/patch', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
-    const mode = String(req.body?.mode || '').trim();
+    if (typeof req.body?.mode !== 'string') {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    const mode = req.body.mode.trim();
     if (!['templates', 'channel', 'delete_preset'].includes(mode)) {
       return res.status(400).json({ error: 'invalid partial mode' });
     }
@@ -248,6 +254,28 @@ export function registerAdminSettingsRoutes(router) {
         return res.status(400).json({ error: 'missing or invalid channel' });
       }
       const ch = rawChannel;
+      if (
+        Object.prototype.hasOwnProperty.call(ch, 'openConversationId')
+        && ch.openConversationId !== null
+        && typeof ch.openConversationId !== 'string'
+      ) {
+        return res.status(400).json({ error: 'missing or invalid channel.openConversationId' });
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(ch, 'broadcastAll')
+        && ch.broadcastAll !== null
+        && typeof ch.broadcastAll !== 'boolean'
+      ) {
+        return res.status(400).json({ error: 'missing or invalid channel.broadcastAll' });
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(ch, 'recipients')
+        && ch.recipients !== null
+        && typeof ch.recipients !== 'string'
+        && !(Array.isArray(ch.recipients) && ch.recipients.every((item) => typeof item === 'string'))
+      ) {
+        return res.status(400).json({ error: 'missing or invalid channel.recipients' });
+      }
       const touchesAudience = ['openConversationId', 'broadcastAll', 'recipients'].some(
         (key) => Object.prototype.hasOwnProperty.call(ch, key),
       );
@@ -289,6 +317,9 @@ export function registerAdminSettingsRoutes(router) {
   const handleGroupCardPresetUpsert = ({ requireExpectedAudience = false } = {}) => async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
+    if (requireExpectedAudience && (typeof req.body?.openConversationId !== 'string' || !req.body.openConversationId.trim())) {
+      return res.status(400).json({ error: 'missing or invalid openConversationId' });
+    }
     const rawOpenConversationId = req.body?.openConversationId ? String(req.body.openConversationId).trim() : '';
     const incomingOpenConversationId = rawOpenConversationId;
     const name = req.body?.name ? String(req.body.name).trim() : '';
