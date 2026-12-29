@@ -572,7 +572,8 @@ function SettingsEditor({
     }
   };
 
-  const load = async () => {
+  const load = async ({ allowDuringWrite = false } = {}) => {
+    if (!allowDuringWrite && (savingRef.current || resetting || selectingGroupRef.current)) return false;
     const reqId = ++loadReqIdRef.current;
     setLoading(true);
     setLoadError('');
@@ -657,7 +658,7 @@ function SettingsEditor({
       lastSavedDataRef.current = nextBaseline;
       message.success(`${title}已保存`);
       channelBackupRef.current = null;
-      await load();
+      await load({ allowDuringWrite: true });
       return true;
     } catch (err) {
       message.error(err?.message || '保存失败');
@@ -725,7 +726,7 @@ function SettingsEditor({
             setLoaded(false);
           }
           message.success('已恢复默认');
-          await load();
+          await load({ allowDuringWrite: true });
         } catch (err) {
           message.error(err?.message || '恢复默认失败');
         } finally {
@@ -870,22 +871,27 @@ function SettingsEditor({
           memberCount: conversationMeta.memberCount || conversationMeta.membersCount || conversationMeta.userCount || null,
         },
       });
-      const nextPresets = normalizeChannelPresets(data?.data?.channelPresets, conversation.openConversationId);
+      const savedPresetData = (data?.data && typeof data.data === 'object') ? data.data : null;
+      const savedChannelId = savedPresetData?.channel?.openConversationId || conversation.openConversationId;
+      const nextPresets = normalizeChannelPresets(savedPresetData?.channelPresets, savedChannelId, savedPresetData?.channelPresetsEmpty === true);
+      const matchedPreset = matchConversationPreset(savedChannelId, nextPresets, true);
       setChannelPresets(nextPresets);
-      setSelectedChannelPreset(conversation.openConversationId);
-      setChannelOpenConversationId(conversation.openConversationId);
-      if (lastSavedDataRef.current) {
+      setSelectedChannelPreset(matchedPreset);
+      setChannelOpenConversationId(savedChannelId);
+      if (savedPresetData) {
+        lastSavedDataRef.current = savedPresetData;
+      } else if (lastSavedDataRef.current) {
         lastSavedDataRef.current = {
           ...lastSavedDataRef.current,
           channelPresets: nextPresets,
-          channelPresetsEmpty: false,
-          channel: { ...(lastSavedDataRef.current.channel || {}), openConversationId: conversation.openConversationId },
+          channelPresetsEmpty: nextPresets.length === 0,
+          channel: { ...(lastSavedDataRef.current.channel || {}), openConversationId: savedChannelId },
         };
       }
       if (channelBackupRef.current) {
         channelBackupRef.current = {
-          channel: { ...channelBackupRef.current.channel, openConversationId: conversation.openConversationId },
-          selectedChannelPreset: conversation.openConversationId,
+          channel: { ...channelBackupRef.current.channel, openConversationId: savedChannelId },
+          selectedChannelPreset: matchedPreset,
         };
       }
       message.success('群聊已保存为预设');
@@ -974,7 +980,7 @@ function SettingsEditor({
           showIcon
           style={{ marginBottom: 12 }}
           message={`配置加载失败：${loadError}`}
-          action={<Button size="small" onClick={load}>重新加载</Button>}
+          action={<Button size="small" loading={loading} disabled={saving || resetting || selectingGroup} onClick={() => load()}>重新加载</Button>}
         />
       )}
       <div className="msg-studio-topbar">
@@ -1003,7 +1009,7 @@ function SettingsEditor({
               发送测试
             </Button>
           )}
-          <Button onClick={load} loading={loading} disabled={saving || resetting || selectingGroup}>刷新</Button>
+          <Button onClick={() => load()} loading={loading} disabled={saving || resetting || selectingGroup}>刷新</Button>
           {canEdit && <Button danger loading={resetting} disabled={formBusy} onClick={reset}>恢复默认</Button>}
           {canEdit && <Button type="primary" loading={saving} disabled={formBusy} onClick={save}>保存</Button>}
         </Space>

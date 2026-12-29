@@ -349,6 +349,7 @@ function createHarnessPlugin() {
           };
           export const Tabs = ({ activeKey, onChange, items = [] }) => {
             const current = items.find((it) => it.key === activeKey) || items[0];
+            const currentKey = current ? current.key : activeKey;
             return React.createElement('div', { 'data-testid': 'tabs', 'data-active-tab': activeKey },
               React.createElement('div', { 'data-testid': 'tab-bar' },
                 items.map((it) => React.createElement('button', {
@@ -357,7 +358,7 @@ function createHarnessPlugin() {
                   'data-tab-key': it.key,
                   'data-click-id': String(globalThis.__MSG_TEST__.registerClick(() => onChange?.(it.key))),
                 }, it.label))),
-              React.createElement('div', { 'data-testid': 'tab-panel' }, current ? current.children : null));
+              React.createElement('div', { key: currentKey, 'data-testid': 'tab-panel' }, current ? current.children : null));
           };
           export const Tag = passthrough('span');
           export const Tooltip = passthrough('span');
@@ -579,8 +580,16 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(savedPayloads[1].body.channel.openConversationId, 'cid_main', 'cancelled drawer edit must not persist on main save');
     assert.equal(savedPayloads[1].body.channel.recipients, undefined, 'cancelled optional recipients field must be removed on drawer cancel');
 
-    // 3b) 群发送配置抽屉独立保存：修改未保存的模板草稿后，在抽屉点「保存配置」只提交群配置而不发布模板草稿
+    // 3b) 群发送配置抽屉独立保存：先校验 manual 编辑器面板可见，再修改模板草稿并在抽屉点「保存配置」
     const manualTitleField = findNodes(container, (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0];
+    let manualPaneVisible = true;
+    for (let p = manualTitleField; p; p = p.parentNode) {
+      if (p.style?.display === 'none') {
+        manualPaneVisible = false;
+        break;
+      }
+    }
+    assert.equal(manualPaneVisible, true, 'manual template editor pane must be visible on group tab');
     const manualTitleInput = findNodes(manualTitleField, (n) => n.tagName === 'INPUT')[0];
     const onManualTitleChange = clicks.get(manualTitleInput.getAttribute('data-change-id'));
     await React.act(async () => {
