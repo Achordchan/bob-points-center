@@ -67,10 +67,13 @@ function createAttendanceMemoryDb(settings = {}) {
       }
       if (s.includes('FROM attendance_late_offsets')) {
         const [userid, workDate] = params;
-        const allowed = s.includes("status = 'succeeded'") ? ['succeeded'] : ['pending', 'succeeded'];
-        return state.offsets.find(
+        const includesPending = /status\s+IN\s*\(\s*'pending'\s*,\s*'succeeded'\s*\)/i.test(s);
+        const allowed = includesPending ? ['pending', 'succeeded'] : ['succeeded'];
+        const matched = state.offsets.filter(
           (o) => o.userid === userid && o.work_date === workDate && allowed.includes(o.status),
-        ) || null;
+        );
+        matched.sort((a, b) => (a.status === 'succeeded' ? 0 : 1) - (b.status === 'succeeded' ? 0 : 1));
+        return matched[0] || null;
       }
       if (s.includes('FROM accounts')) {
         return { balance: state.balance };
@@ -522,6 +525,218 @@ test('手工补卡/HR 改考勤经 Stream 推送时不误发币，reconcile 按�
     );
     assert.equal(tempOffsetDb.state.balance, 0);
     assert.equal(tempOffsetDb.state.records[0].skip_reason, 'skipped_approve_source');
+
+    // E3) 正常实时（非可疑）Stream 打卡在 pending 抵扣期间必须被拦住为 deferred_late_offset_pending，不得误发币
+    const realtimePendingOffsetDb = createAttendanceMemoryDb();
+    realtimePendingOffsetDb.state.offsets.push({
+      id: 2,
+      userid: 'u1',
+      work_date: '2026-12-29',
+      status: 'pending',
+    });
+    await handleCheckinEvent(realtimePendingOffsetDb, {}, {
+      data: { userId: 'u1', checkTime: cstMs('2026-12-29T08:20:15') },
+      nowMs: cstMs('2026-12-29T08:20:18'),
+    });
+    assert.equal(realtimePendingOffsetDb.state.balance, 0, 'pending 抵扣期间实时正常打卡不得发币');
+    assert.equal(realtimePendingOffsetDb.state.records[0].status, 'skipped');
+    assert.equal(realtimePendingOffsetDb.state.records[0].skip_reason, 'deferred_late_offset_pending');
+
+    // E4) 部门不命中且当前超过 08:30 截止时间的延迟无来源 Stream 修正卡（如 08:35）：
+    // 必须先记为 deferred_stream_source_check；后续放开部门且调大宽限期到 10 分钟后，无 sourceType 的 reconcile 仍不得发币
+    let graceDeptSettings = {
+      enabled: true,
+      testMode: false,
+      onlyCheckin: true,
+      workStartTime: '08:30',
+      lateGraceMinutes: 0,
+      maxPerDay: 1,
+      rewardMin: 5,
+      rewardMax: 5,
+      reason: '打卡奖励',
+      departmentMode: 'selected',
+      departmentIds: ['999'],
+      departmentExpandedIds: ['999'],
+    };
+    const graceDeptDb = createAttendanceMemoryDb(graceDeptSettings);
+    const origGraceGet = graceDeptDb.get.bind(graceDeptDb);
+    graceDeptDb.get = async (sql, params) => {
+      if (String(sql).includes('FROM system_settings')) return { value: JSON.stringify(graceDeptSettings) };
+      return await origGraceGet(sql, params);
+    };
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      if (u.includes('/user/get')) {
+        const body = { errcode: 0, result: { userid: 'u1', name: '测试员工', dept_id_list: [111] } };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{
+          userId: 'u1',
+          userCheckTime: cstMs('2026-12-29T08:35:00'),
+          checkType: 'OnDuty',
+          sourceType: '',
+          timeResult: 'Normal',
+        }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await handleCheckinEvent(graceDeptDb, { dingtalk: { appKey: 'stream-grace-dept-1', appSecret: 's' } }, {
+      data: { userId: 'u1', checkTime: cstMs('2026-12-29T08:35:00') },
+      nowMs: cstMs('2026-12-29T08:45:00'),
+    });
+    assert.equal(graceDeptDb.state.balance, 0);
+    assert.equal(graceDeptDb.state.records[0].skip_reason, 'deferred_stream_source_check');
+
+    // 放开部门且将宽限期调大为 10 分钟（08:40 截止），reconcile 仍无 sourceType -> 必须保持暂缓、不发币
+    graceDeptSettings = { ...graceDeptSettings, departmentMode: 'all', lateGraceMinutes: 10 };
+    await reconcileAttendanceRewards(
+      graceDeptDb,
+      { dingtalk: { appKey: 'stream-grace-dept-2', appSecret: 's' } },
+      { date: '2026-12-29', userids: ['u1'] },
+    );
+    assert.equal(graceDeptDb.state.balance, 0, '放开部门并调大宽限期后，无 sourceType 的 reconcile 不得误发币');
+    assert.equal(graceDeptDb.state.records[0].skip_reason, 'deferred_stream_source_check');
+
+    // E5) NotSigned + USER 先因部门不命中写入审计日志（携带 timeResult=NotSigned），
+    // 随后记录丢失并从审计恢复，放开部门后 reconcile 若缺少 timeResult 仍必须拦截为 not_signed
+    let notSignedSettings = {
+      enabled: true,
+      testMode: false,
+      onlyCheckin: true,
+      workStartTime: '08:30',
+      lateGraceMinutes: 0,
+      maxPerDay: 1,
+      rewardMin: 5,
+      rewardMax: 5,
+      reason: '打卡奖励',
+      departmentMode: 'selected',
+      departmentIds: ['999'],
+      departmentExpandedIds: ['999'],
+    };
+    const notSignedDb = createAttendanceMemoryDb(notSignedSettings);
+    const origNotSignedGet = notSignedDb.get.bind(notSignedDb);
+    notSignedDb.get = async (sql, params) => {
+      if (String(sql).includes('FROM system_settings')) return { value: JSON.stringify(notSignedSettings) };
+      return await origNotSignedGet(sql, params);
+    };
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      if (u.includes('/user/get')) {
+        const body = { errcode: 0, result: { userid: 'u1', name: '测试员工', dept_id_list: [111] } };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{
+          userId: 'u1',
+          userCheckTime: cstMs('2026-12-29T08:30:00'),
+          checkType: 'OnDuty',
+          sourceType: 'USER',
+          timeResult: 'NotSigned',
+        }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      notSignedDb,
+      { dingtalk: { appKey: 'stream-notsigned-1', appSecret: 's' } },
+      { date: '2026-12-29', userids: ['u1'] },
+    );
+    assert.equal(notSignedDb.state.records[0].skip_reason, 'department_not_allowed');
+    // 审计日志必须包含 timeResult=NotSigned
+    const deptAuditParams = notSignedDb.state.audits[notSignedDb.state.audits.length - 1];
+    const deptAuditPayloadStr = deptAuditParams.find((p) => typeof p === 'string' && p.includes('department_not_allowed'));
+    const deptAuditPayload = JSON.parse(deptAuditPayloadStr);
+    assert.equal(deptAuditPayload.timeResult, 'NotSigned');
+
+    // 模拟 reward 记录丢失，从上述审计日志恢复到新库
+    const restoredDb = createAttendanceMemoryDb({ ...notSignedSettings, departmentMode: 'all' });
+    restoredDb.all = async (sql, params = []) => {
+      const s = String(sql);
+      if (s.includes('FROM audit_logs')) {
+        const afterId = Number(params[1] || 0);
+        if (afterId >= 1) return [];
+        return [{
+          id: 1,
+          actor_id: 'u1',
+          actor_name: '测试员工',
+          event_type: 'attendance_skip',
+          message: 'department_not_allowed',
+          payload: deptAuditPayloadStr,
+        }];
+      }
+      if (s.includes('FROM users')) return [{ userid: 'u1' }];
+      return [];
+    };
+    const origRestoredRun = restoredDb.run.bind(restoredDb);
+    restoredDb.run = async (sql, params = []) => {
+      const s = String(sql);
+      if (s.includes('INSERT INTO attendance_reward_records') && params.length >= 14) {
+        const [userid, name, workDate, checkTimeMs, checkTimeText, checkType, sourceType, timeResult, eventSource, status, skipReason, rewardAmount, rewardReason, notifyStatus] = params;
+        const exists = restoredDb.state.records.find(
+          (r) => r.userid === userid && r.work_date === workDate && r.check_time_ms === Number(checkTimeMs),
+        );
+        if (!exists) {
+          restoredDb.state.records.push({
+            id: restoredDb.state.nextId++,
+            userid,
+            user_name_snapshot: name,
+            work_date: workDate,
+            check_time_ms: Number(checkTimeMs),
+            check_time_text: checkTimeText,
+            check_type: checkType,
+            source_type: sourceType,
+            time_result: timeResult,
+            event_source: eventSource,
+            status,
+            skip_reason: skipReason,
+            reward_amount: rewardAmount,
+            reward_reason: rewardReason,
+            notify_status: notifyStatus,
+          });
+        }
+        return { changes: exists ? 0 : 1 };
+      }
+      return await origRestoredRun(sql, params);
+    };
+
+    // 放开部门后 reconcile 重放该打卡但缺少 timeResult -> 必须保留从审计恢复的 NotSigned 并拒绝发币
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/gettoken')) {
+        const body = { errcode: 0, access_token: 'tok', expires_in: 7200 };
+        return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+      }
+      const body = {
+        errcode: 0,
+        recordresult: [{
+          userId: 'u1',
+          userCheckTime: cstMs('2026-12-29T08:30:00'),
+          checkType: 'OnDuty',
+          sourceType: 'USER',
+          timeResult: '',
+        }],
+      };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body), json: async () => body };
+    };
+    await reconcileAttendanceRewards(
+      restoredDb,
+      { dingtalk: { appKey: 'stream-notsigned-2', appSecret: 's' } },
+      { date: '2026-12-29', userids: ['u1'] },
+    );
+    assert.equal(restoredDb.state.balance, 0, '从审计恢复的 NotSigned 部门跳过在重判缺少 timeResult 时不得发币');
+    assert.equal(restoredDb.state.records[0].status, 'skipped');
+    assert.equal(restoredDb.state.records[0].skip_reason, 'not_signed');
+    assert.equal(restoredDb.state.records[0].time_result, 'NotSigned');
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -744,20 +959,37 @@ test('seedAttendanceRewardRecordsFromAudit 跨页合并时 rewarded 优先于早
     },
   ];
 
-  // 模拟 attendance_reward_records 丢失该条记录后通过 reconcile 重放恢复，验证不会二次发币
+  // 模拟：1) u1 先前已被旧版回填为 historical + department_not_allowed，需被后续 reward 审计升级为 rewarded；
+  //       2) u9 是已有活记录（notify_status='sent'），绝不可被审计回填覆盖。
   const db = createAttendanceMemoryDb();
-  // 预先放一条另一用户的活记录，验证 ON CONFLICT DO NOTHING 绝不覆盖活记录
+  db.state.records.push({
+    id: 98,
+    userid: 'u1',
+    user_name_snapshot: '员工甲',
+    work_date: '2026-12-26',
+    check_time_ms: checkMs,
+    check_type: '',
+    source_type: '',
+    time_result: '',
+    event_source: 'audit_seed',
+    status: 'skipped',
+    skip_reason: 'department_not_allowed',
+    reward_amount: null,
+    reward_reason: null,
+    notify_status: 'historical',
+  });
   db.state.records.push({
     id: 99,
     userid: 'u9',
     user_name_snapshot: '员工九',
     work_date: '2026-12-26',
     check_time_ms: cstMs('2026-12-26T18:00:00'),
-    status: 'rewarded',
-    skip_reason: null,
-    reward_amount: 8,
-    notify_status: 'sent',
+    status: 'skipped',
+    skip_reason: 'department_not_allowed',
+    reward_amount: null,
+    notify_status: 'sent', // 非 historical 活记录，哪怕是 skipped 也绝不可被回填覆盖
   });
+  const seedSqls = [];
   db.all = async (sql, params = []) => {
     const s = String(sql);
     if (s.includes('FROM audit_logs')) {
@@ -776,6 +1008,7 @@ test('seedAttendanceRewardRecordsFromAudit 跨页合并时 rewarded 优先于早
   db.run = async (sql, params = []) => {
     const s = String(sql);
     if (s.includes('INSERT INTO attendance_reward_records') && params.length >= 14) {
+      seedSqls.push(s);
       const [userid, name, workDate, checkTimeMs, checkTimeText, checkType, sourceType, timeResult, eventSource, status, skipReason, rewardAmount, rewardReason, notifyStatus] = params;
       const exists = db.state.records.find(
         (r) => r.userid === userid && r.work_date === workDate && r.check_time_ms === Number(checkTimeMs),
@@ -798,22 +1031,42 @@ test('seedAttendanceRewardRecordsFromAudit 跨页合并时 rewarded 优先于早
           reward_reason: rewardReason,
           notify_status: notifyStatus,
         });
+        return { changes: 1 };
       }
-      return { changes: exists ? 0 : 1 };
+      // 模拟 ON CONFLICT DO UPDATE ... WHERE notify_status='historical' AND status='skipped' AND skip_reason IN (...) AND EXCLUDED.status='rewarded'
+      if (
+        s.includes('DO UPDATE')
+        && exists.notify_status === 'historical'
+        && exists.status === 'skipped'
+        && ['department_not_allowed', 'deferred_late_offset_pending', 'deferred_stream_source_check'].includes(exists.skip_reason)
+        && status === 'rewarded'
+      ) {
+        exists.check_type = exists.check_type || checkType;
+        exists.source_type = exists.source_type || sourceType;
+        exists.time_result = exists.time_result || timeResult;
+        exists.event_source = eventSource;
+        exists.status = status;
+        exists.skip_reason = skipReason;
+        exists.reward_amount = rewardAmount;
+        exists.reward_reason = rewardReason;
+        return { changes: 1 };
+      }
+      return { changes: 0 };
     }
     return await origRun(sql, params);
   };
 
-  // 用 pageSize=2 先行验证跨页合并把 u1 恢复为 rewarded 且不覆盖 u9 活记录
+  // 用 pageSize=2 验证：既有 historical 临时跳过会被升级为 rewarded，而活记录 u9 不被覆盖
   await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26', pageSize: 2 });
+  assert.match(seedSqls[0], /ON CONFLICT\(userid, work_date, check_time_ms\) DO UPDATE[\s\S]*attendance_reward_records\.notify_status = 'historical'[\s\S]*EXCLUDED\.status = 'rewarded'/);
   const restoredU1 = db.state.records.find((r) => r.userid === 'u1' && r.check_time_ms === checkMs);
-  assert.equal(restoredU1?.status, 'rewarded', '跨页合并时 attendance_reward 必须优先于早期 deferred_stream_source_check');
+  assert.equal(restoredU1?.status, 'rewarded', '已有 historical 临时跳过必须被后续 attendance_reward 升级为 rewarded');
   assert.equal(restoredU1?.skip_reason, null);
   assert.equal(restoredU1?.reward_amount, 5);
   assert.equal(restoredU1?.source_type, 'USER');
   const liveU9 = db.state.records.find((r) => r.userid === 'u9');
-  assert.equal(liveU9?.status, 'rewarded', 'ON CONFLICT DO NOTHING 不得覆盖已有活记录');
-  assert.equal(liveU9?.reward_amount, 8);
+  assert.equal(liveU9?.notify_status, 'sent', '非 historical 活记录不得被审计回填覆盖');
+  assert.equal(liveU9?.skip_reason, 'department_not_allowed');
 
   // 随后 reconcile 重放同一条已核验 USER 打卡，不得二次发币
   const origFetch = globalThis.fetch;

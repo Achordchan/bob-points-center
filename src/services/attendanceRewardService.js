@@ -540,12 +540,14 @@ async function handleAttendanceRecord(
     if (effectiveNormalized.time_result) enrichedMetaFields.time_result = effectiveNormalized.time_result;
 
     const eligibility = isOnDutyEligible(effectiveNormalized, settings);
+    const deptEligibility = isAttendanceDepartmentAllowed(userProfile, departmentAwareSettings);
     let slotLocked = false;
 
     // 钉钉 Stream 实时事件不带 sourceType，手工补卡/HR 修改考勤也会触发该事件；
-    // 在进入任何可重判的临时跳过（department_not_allowed / deferred_late_offset_pending）之前，
-    // 先检查已确认成功的迟到抵扣（终态）与可疑无来源 Stream 事件，避免临时跳过解除后被无 sourceType 的 reconcile 绕过发币。
-    if (eventSource === 'stream' && !effectiveNormalized.source_type && eligibility.ok) {
+    // 只要后续会落盘可重判的临时跳过（department_not_allowed / deferred_late_offset_pending）或进入发奖路径，
+    // 必须先处理已确认成功的迟到抵扣（终态）与可疑无来源 Stream 事件（即使当前考勤宽限期未命中，防止后续调大宽限期且放开部门后被无 sourceType 的 reconcile 绕过）；
+    // 若部门已命中且属于终态打卡跳过（如 skipped_late / skipped_off_duty / not_signed），则直接保留终态跳过。
+    if (eventSource === 'stream' && !effectiveNormalized.source_type && (eligibility.ok || !deptEligibility.ok)) {
       await lockAttendanceRewardSlot(tx, effectiveNormalized);
       slotLocked = true;
 
@@ -578,6 +580,9 @@ async function handleAttendanceRecord(
             offsetStatus: succeededOffset.status,
             checkTimeMs: effectiveNormalized.check_time_ms,
             checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
+            sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
             eventSource,
           },
         });
@@ -604,6 +609,7 @@ async function handleAttendanceRecord(
           status: 'skipped',
           skip_reason: 'deferred_stream_source_check',
           event_source: eventSource,
+          ...enrichedMetaFields,
         });
         const message = humanizeSkipMessage('deferred_stream_source_check', effectiveNormalized, settings);
         await writeAttendanceAudit(tx, {
@@ -619,8 +625,10 @@ async function handleAttendanceRecord(
             workDate: effectiveNormalized.work_date,
             checkTimeMs: effectiveNormalized.check_time_ms,
             checkTimeText: effectiveNormalized.check_time_text,
+            checkType: effectiveNormalized.check_type,
             lagMs: Math.round(nowMs - effectiveNormalized.check_time_ms),
             sourceType: effectiveNormalized.source_type,
+            timeResult: effectiveNormalized.time_result,
             eventSource,
           },
         });
@@ -628,7 +636,6 @@ async function handleAttendanceRecord(
       }
     }
 
-    const deptEligibility = isAttendanceDepartmentAllowed(userProfile, departmentAwareSettings);
     if (!deptEligibility.ok) {
       await finalizeAttendanceRecord(tx, existing.id, {
         status: 'skipped',
@@ -649,7 +656,9 @@ async function handleAttendanceRecord(
           workDate: effectiveNormalized.work_date,
           checkTimeMs: effectiveNormalized.check_time_ms,
           checkTimeText: effectiveNormalized.check_time_text,
+          checkType: effectiveNormalized.check_type,
           sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           userDeptIds: userProfile.deptIds,
           selectedDepartmentIds: settings.departmentIds,
           allowedDepartmentIds: departmentAwareSettings.departmentExpandedIds || settings.departmentIds,
@@ -685,6 +694,7 @@ async function handleAttendanceRecord(
           checkTypeSource: effectiveNormalized.check_type_source,
           checkTypeRaw: effectiveNormalized.check_type_raw,
           sourceType: effectiveNormalized.source_type,
+          timeResult: effectiveNormalized.time_result,
           eventSource,
         },
       });
@@ -1144,7 +1154,24 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
         check_type, source_type, time_result, event_source, status,
         skip_reason, reward_amount, reward_reason, notify_status, error_message, created_at, updated_at
       ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), unixepoch())
-      ON CONFLICT(userid, work_date, check_time_ms) DO NOTHING`,
+      ON CONFLICT(userid, work_date, check_time_ms) DO UPDATE
+         SET check_type = COALESCE(NULLIF(attendance_reward_records.check_type, ''), EXCLUDED.check_type),
+             source_type = COALESCE(NULLIF(attendance_reward_records.source_type, ''), EXCLUDED.source_type),
+             time_result = COALESCE(NULLIF(attendance_reward_records.time_result, ''), EXCLUDED.time_result),
+             event_source = EXCLUDED.event_source,
+             status = EXCLUDED.status,
+             skip_reason = EXCLUDED.skip_reason,
+             reward_amount = EXCLUDED.reward_amount,
+             reward_reason = EXCLUDED.reward_reason,
+             updated_at = unixepoch()
+       WHERE attendance_reward_records.notify_status = 'historical'
+         AND attendance_reward_records.status = 'skipped'
+         AND attendance_reward_records.skip_reason IN (
+           'department_not_allowed',
+           'deferred_late_offset_pending',
+           'deferred_stream_source_check'
+         )
+         AND EXCLUDED.status = 'rewarded'`,
       [
         candidate.userid,
         candidate.user_name_snapshot,
