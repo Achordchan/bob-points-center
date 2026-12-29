@@ -473,6 +473,32 @@ async function findLatestPunchVerification(db, userid, checkTimeMs) {
   return merged;
 }
 
+async function hasUnresolvedStreamDeferral(db, userid, checkTimeMs) {
+  if (!userid || !Number.isFinite(Number(checkTimeMs)) || typeof db?.all !== 'function') return false;
+  const patterns = punchTimestampLikePatterns(checkTimeMs);
+  const rows = await db.all(
+    `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
+       FROM audit_logs
+      WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
+        AND (actor_id = ? OR actor_id IS NULL OR actor_id = '')
+        AND (${punchTimestampLikeSql()})
+        AND created_at >= ?
+      ORDER BY id ASC`,
+    [userid, ...patterns, punchAuditLookbackTs(checkTimeMs)],
+  );
+  let unresolved = false;
+  for (const row of rows || []) {
+    const parsed = parseSeedAuditRow(row);
+    if (!parsed || parsed.userid !== userid || Number(parsed.checkTimeMs) !== Number(checkTimeMs)) continue;
+    if (parsed.incoming.status === 'rewarded' || String(parsed.incoming.source_type || '').trim()) {
+      unresolved = false;
+      continue;
+    }
+    if (String(parsed.incoming.skip_reason || '') === 'deferred_stream_source_check') unresolved = true;
+  }
+  return unresolved;
+}
+
 async function applyPunchVerification(tx, existing, normalized, { inserted = false } = {}) {
   if (!existing || typeof tx?.run !== 'function') return;
   const verification = await findLatestPunchVerification(tx, existing.userid, existing.check_time_ms);
@@ -796,6 +822,21 @@ export async function handleAttendanceRecord(
     const eligibility = isOnDutyEligible(effectiveNormalized, settings);
     const deptEligibility = isAttendanceDepartmentAllowed(userProfile, departmentAwareSettings);
     let slotLocked = true;
+
+    // 记录丢失后的重放：若审计仍是未解除的来源暂缓，且本次没有权威 source_type，不得因当前时刻接近打卡时间而发币。
+    if (
+      ensured.inserted
+      && !String(effectiveNormalized.source_type || '').trim()
+      && await hasUnresolvedStreamDeferral(tx, userid, effectiveNormalized.check_time_ms)
+    ) {
+      await finalizeAttendanceRecord(tx, existing.id, {
+        status: 'skipped',
+        skip_reason: 'deferred_stream_source_check',
+        event_source: eventSource,
+        ...enrichedMetaFields,
+      });
+      return { ok: true, skipped: true, deferred: true, reason: 'deferred_stream_source_check' };
+    }
 
     // 此前已处于 deferred_stream_source_check 且本次仍缺少权威 source_type：
     // 若部门命中且已由新元数据明确判定为终态拒绝（如 NotSigned / OffDuty），直接放行到下方落盘终态跳过；
@@ -1553,7 +1594,11 @@ async function restoreMaxPerDayIfSlotFree(db, { userid, workDate, maxPerDay }) {
   );
   // 内存 mock 的 get() 可能返回普通记录行；只有真实 COUNT 结果才据此重开。
   if (!row || !Object.prototype.hasOwnProperty.call(row, 'cnt')) return;
-  if (Number(row.cnt || 0) >= Number(maxPerDay || 1)) return;
+  let occupied = Number(row.cnt || 0);
+  if (occupied < Number(maxPerDay || 1) && typeof db?.all === 'function') {
+    occupied += await countUnrestoredPaidPunches(db, { userid, work_date: workDate, check_time_ms: null });
+  }
+  if (occupied >= Number(maxPerDay || 1)) return;
   if (typeof db?.all === 'function') {
     const limitRows = await db.all(
       `SELECT * FROM attendance_reward_records
@@ -1916,9 +1961,15 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
         });
       }
     };
-    for (const [userid, punchTimes] of punchesByUser.entries()) {
+    const userEntries = [...punchesByUser.entries()];
+    const userBatchSize = 40;
+    for (let offset = 0; offset < userEntries.length; offset += userBatchSize) {
+      const batch = userEntries.slice(offset, offset + userBatchSize);
+      const actorIds = batch.map(([userid]) => userid);
+      const punchTimes = batch.flatMap(([, times]) => times);
+      const actorSql = `actor_id IN (${actorIds.map(() => '?').join(', ')})`;
       // eslint-disable-next-line no-await-in-loop
-      await scanVerification('actor_id = ?', [userid], punchTimes);
+      await scanVerification(actorSql, actorIds, punchTimes);
     }
     await scanVerification("(actor_id IS NULL OR actor_id = '')", [], discoveredPunchTimes);
   }

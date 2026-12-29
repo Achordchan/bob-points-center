@@ -3583,6 +3583,13 @@ test('错日 rewarded 副本在正确日期尚未恢复奖励前不得删除', a
       { eventSource: 'stream', notifyOnReward: false },
     );
     assert.equal(other.reason, 'max_per_day', '错日 rewarded 必须占用其打卡所属工作日的名额');
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
+    const otherAfterBackfill = await db.get(
+      'SELECT status, skip_reason FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
+      ['u26', otherPunch],
+    );
+    assert.equal(otherAfterBackfill?.status, 'skipped');
+    assert.equal(otherAfterBackfill?.skip_reason, 'max_per_day', '原支付尚未恢复前，回填不得重开仍被错日支付占额的打卡');
     await handleAttendanceRecord(
       db, {}, settings,
       { userId: 'u26', userCheckTime: paidPunch, checkType: 'OnDuty', sourceType: 'USER', timeResult: 'Normal' },
@@ -3777,6 +3784,85 @@ test('旧版 not_signed 审计在记录缺失的重放中仍须拦截', async ()
     const balance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u32']);
     assert.equal(row.time_result, 'NotSigned');
     assert.equal(Number(balance.balance), 0, '旧版 not_signed 审计不得因缺少 timeResult 而再次发币');
+  } finally {
+    await db.close();
+  }
+});
+
+test('记录丢失后重放未来打卡须保留未解除的来源暂缓', async () => {
+  const db = await createRealSqlAttendanceDb();
+  try {
+    const settings = {
+      enabled: true, testMode: false, onlyCheckin: true, workStartTime: '08:30', lateGraceMinutes: 0,
+      maxPerDay: 1, rewardMin: 5, rewardMax: 5, reason: '打卡奖励', departmentMode: 'all',
+    };
+    await db.run('INSERT INTO system_settings(key, value) VALUES(?, ?)', ['attendance_reward_settings', JSON.stringify(settings)]);
+    await db.run('INSERT INTO users(userid, name, source) VALUES(?, ?, ?)', ['u33', '员工三十三', 'dingtalk']);
+    await db.run('INSERT INTO accounts(userid, balance) VALUES(?, 0)', ['u33']);
+    const checkTimeMs = cstMs('2026-12-26T08:18:00');
+    const deferred = await handleAttendanceRecord(
+      db, {}, settings,
+      { userId: 'u33', userCheckTime: checkTimeMs, checkType: 'OnDuty', timeResult: 'Normal' },
+      { eventSource: 'stream', notifyOnReward: false, nowMs: checkTimeMs - 120000 },
+    );
+    assert.equal(deferred.reason, 'deferred_stream_source_check');
+    await db.run('DELETE FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?', ['u33', checkTimeMs]);
+    const replay = await handleAttendanceRecord(
+      db, {}, settings,
+      { userId: 'u33', userCheckTime: checkTimeMs, checkType: 'OnDuty', timeResult: 'Normal' },
+      { eventSource: 'stream', notifyOnReward: false, nowMs: checkTimeMs + 5000 },
+    );
+    const row = await db.get(
+      'SELECT status, skip_reason FROM attendance_reward_records WHERE userid = ? AND check_time_ms = ?',
+      ['u33', checkTimeMs],
+    );
+    const balance = await db.get('SELECT balance FROM accounts WHERE userid = ?', ['u33']);
+    assert.equal(replay.reason, 'deferred_stream_source_check');
+    assert.equal(row.status, 'skipped');
+    assert.equal(row.skip_reason, 'deferred_stream_source_check');
+    assert.equal(Number(balance.balance), 0, '未解除的来源暂缓不得因重放时刻接近打卡时间而发币');
+  } finally {
+    await db.close();
+  }
+});
+
+test('回填核验按员工批量查询，而不是每个员工单独扫描', async () => {
+  const db = await createRealSqlAttendanceDb();
+  try {
+    const settings = {
+      enabled: true, testMode: false, onlyCheckin: true, workStartTime: '08:30', lateGraceMinutes: 0,
+      maxPerDay: 1, rewardMin: 5, rewardMax: 5, reason: '打卡奖励', departmentMode: 'all',
+    };
+    await db.run('INSERT INTO system_settings(key, value) VALUES(?, ?)', ['attendance_reward_settings', JSON.stringify(settings)]);
+    const employeeCount = 25;
+    for (let i = 0; i < employeeCount; i += 1) {
+      const userid = `batch${i}`;
+      const checkTimeMs = cstMs('2026-12-26T08:18:00') + i;
+      await db.run(
+        `INSERT INTO audit_logs(event_type, actor_type, actor_id, actor_name, message, payload, created_at)
+         VALUES('attendance_skip', 'system', ?, ?, 'skip', ?, ?)`,
+        [
+          userid,
+          userid,
+          JSON.stringify({ userid, workDate: '2026-12-26', checkTimeMs, reason: 'department_not_allowed', sourceType: 'USER', timeResult: 'Normal', checkType: 'on_duty' }),
+          Math.floor(cstMs('2026-12-26T09:00:00') / 1000),
+        ],
+      );
+    }
+    let auditQueries = 0;
+    let perUserVerificationQueries = 0;
+    const originalAll = db.all.bind(db);
+    db.all = async (sql, params = []) => {
+      const text = String(sql);
+      if (text.includes('FROM audit_logs')) {
+        auditQueries += 1;
+        if (text.includes('actor_id = ?')) perUserVerificationQueries += 1;
+      }
+      return originalAll(sql, params);
+    };
+    await seedAttendanceRewardRecordsFromAudit(db, { date: '2026-12-26' });
+    assert.equal(perUserVerificationQueries, 0, '核验扫描不得再按单个 actor_id 逐人查询');
+    assert.ok(auditQueries < employeeCount, `批量核验后的审计查询次数应少于员工数，实际 ${auditQueries}`);
   } finally {
     await db.close();
   }
