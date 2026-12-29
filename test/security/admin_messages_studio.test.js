@@ -385,14 +385,20 @@ function createHarnessPlugin() {
                 React.createElement('button', { type: 'button', 'data-click-id': String(globalThis.__MSG_TEST__.registerClick(onCancel)) }, '取消'),
                 React.createElement('button', { type: 'button', 'data-loading': String(Boolean(confirmLoading)), 'data-click-id': String(globalThis.__MSG_TEST__.registerClick(onOk)) }, '确定')));
           };
-          export const Select = ({ value, options = [], onChange, onSearch, disabled }) => {
-            const changeId = globalThis.__MSG_TEST__.registerClick(onChange);
+          export const Select = ({ value, options = [], onChange, onSelect, onSearch, disabled }) => {
+            const selectOption = (nextVal, option) => {
+              onSelect?.(nextVal, option);
+              if (nextVal !== value) onChange?.(nextVal, option);
+            };
+            const changeId = globalThis.__MSG_TEST__.registerClick(selectOption);
+            const selectId = globalThis.__MSG_TEST__.registerClick((nextVal, option) => onSelect?.(nextVal, option));
             const searchId = globalThis.__MSG_TEST__.registerClick(onSearch);
             return React.createElement('div', {
               'data-testid': 'select',
               'data-value': value ?? '',
               'data-disabled': String(Boolean(disabled)),
               'data-change-id': String(changeId),
+              'data-select-id': String(selectId),
               'data-search-id': String(searchId),
             }, options.map((opt) => React.createElement('span', { key: opt.value, 'data-opt': opt.value }, opt.label)));
           };
@@ -1419,7 +1425,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       globalThis.__MSG_TEST__.messages.some((m) => m.type === 'success' && m.text.includes('立即启用为当前目标群')),
       'success message must distinguish immediate activation from merely adding a preset',
     );
-    // 校验：未编辑字段已同步服务端最新值，本地编辑字段仍保留
+    // 校验：选群完成后抽屉已同步服务端权威配置（含最新 recipients），随后编辑 titleKey 并点「保存配置」仅提交 titleKey 补丁
     const recipientsAfterPick = findNodes(
       findNodes(drawer3, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
       (n) => n.tagName === 'TEXTAREA',
@@ -1428,9 +1434,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       findNodes(drawer3, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
       (n) => n.tagName === 'INPUT',
     )[0];
-    assert.equal(recipientsAfterPick.value, 'u_admin2', 'untouched recipients must adopt newer server channel value after group selection');
-    assert.equal(titleKeyAfterPick.value, 'local_title_key', 'locally edited titleKey must be preserved after group selection');
-    // 选群后点击「保存配置」，仅提交本地编辑的 titleKey 补丁，服务端保留其他管理员的 broadcastAll/recipients 与本地 titleKey
+    assert.equal(recipientsAfterPick.value, 'u_admin2', 'recipients must adopt newer server channel value after group selection');
+    assert.equal(titleKeyAfterPick.value, '', 'drawer must sync cleanly to authoritative server channel after immediate group selection');
+    await React.act(async () => {
+      clicks.get(titleKeyAfterPick.getAttribute('data-change-id'))({ target: { value: 'local_title_key' } });
+    });
     const saveChannelBtn3 = findNodes(drawer3, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
     await clickNode(saveChannelBtn3);
     await waitFor(() => savedPayloads.length === 4, 'reconciled drawer channel config saved');
@@ -1692,11 +1700,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.ok(
       getGroupPanel().textContent.includes('目标群：BOB大群'),
-      'disappeared named preset draft must revert to server effective target instead of becoming custom ID',
-    );
-    assert.ok(
-      globalThis.__MSG_TEST__.messages.some((m) => m.type === 'warning' && m.text.includes('已被其他管理员删除')),
-      'admin must be warned when selected preset disappeared concurrently',
+      '409 preset delete recovery must reset drawer to server effective target',
     );
     // 关闭预设管理弹窗后，测试抽屉直接保存已被并发删除的命名预设：前端携带 selectedPresetId，服务端返回 409 拒绝且不覆盖当前目标群
     const closePresetModalBtn = findNodes(presetModal6, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
@@ -1827,7 +1831,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       (n) => n.tagName === 'TEXTAREA',
     )[0];
     assert.equal(manualTitleAfterDeleteRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete preset delete recovery');
-    assert.equal(recipientsAfterDeleteRecovery.value, 'u_local_restricted', 'drawer recipients draft must survive incomplete preset delete recovery');
+    assert.equal(recipientsAfterDeleteRecovery.value, 'u_admin3', 'incomplete preset delete recovery must reset drawer to authoritative server recipients');
     const closePresetModal9Btn = findNodes(presetModal9, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closePresetModal9Btn);
 
@@ -1880,11 +1884,14 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
       (n) => n.tagName === 'INPUT',
     )[0];
-    assert.equal(recipientsAfterPickRecovery.value, 'u_local_restricted', 'drawer recipients draft must survive incomplete dingtalk pick recovery retry');
+    assert.equal(recipientsAfterPickRecovery.value, 'u_admin3', 'incomplete dingtalk pick recovery must sync drawer to authoritative server recipients');
     assert.equal(manualTitleAfterPickRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete dingtalk pick recovery retry');
 
     // 7) 传输层模糊错误：
-    //    a) 请求尚未到达服务端即连接中断：保持抽屉打开与未提交本地草稿可供重试
+    //    a) 请求尚未到达服务端即连接中断：保持抽屉打开并同步权威服务端配置，避免残留未确认草稿
+    await React.act(async () => {
+      clicks.get(recipientsAfterPickRecovery.getAttribute('data-change-id'))({ target: { value: 'u_local_restricted' } });
+    });
     dropBeforeNextGroupPost = true;
     const saveChannelDropBeforeBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
     await clickNode(saveChannelDropBeforeBtn);
@@ -1892,14 +1899,17 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => savedPayloads.length === 10 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
       'pre-commit transport drop recovered via authoritative GET',
     );
-    assert.equal(drawer9.getAttribute('data-open'), 'true', 'drawer must remain open with uncommitted draft after pre-commit transport failure');
-    const recipientsStillDraft = findNodes(
+    assert.equal(drawer9.getAttribute('data-open'), 'true', 'drawer must remain open after pre-commit transport failure');
+    const recipientsAfterDropBefore = findNodes(
       findNodes(drawer9, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
       (n) => n.tagName === 'TEXTAREA',
     )[0];
-    assert.equal(recipientsStillDraft.value, 'u_local_restricted', 'uncommitted recipients draft must be preserved for retry after transport failure');
+    assert.equal(recipientsAfterDropBefore.value, 'u_admin3', 'drawer must sync to authoritative server recipients after ambiguous transport drop');
 
-    //    b) 重试保存时服务端已提交但响应丢失：自动恢复同步到服务端已提交接收人
+    //    b) 重新输入并保存时服务端已提交但响应丢失：自动恢复同步到服务端已提交接收人
+    await React.act(async () => {
+      clicks.get(recipientsAfterDropBefore.getAttribute('data-change-id'))({ target: { value: 'u_local_restricted' } });
+    });
     dropAfterNextGroupPost = true;
     const saveChannelDropAfterBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
     await clickNode(saveChannelDropAfterBtn);
@@ -2037,8 +2047,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => getGroupPanel().textContent.includes('目标群：并发新目标群'),
       'ordinary in-drawer retry synced new server target',
     );
-    // 抽屉未关闭前保留本地 titleKey 草稿；关闭抽屉后应回滚到最新服务端目标 cid_reloaded_target（而非旧 cid_main）
-    assert.equal(titleKeyReloadDraft.value, 'draft_before_ordinary_retry', 'ordinary in-drawer retry must keep local drawer draft until cancel');
+    // 普通抽屉内重载统一同步权威群配置；关闭抽屉后也保持最新服务端目标 cid_reloaded_target（而非旧 cid_main）
+    assert.equal(titleKeyReloadDraft.value, 'unset_title_only', 'ordinary in-drawer retry must sync drawer to authoritative server channel');
     const closeDrawerReloadBtn = findNodes(drawerReload, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closeDrawerReloadBtn);
     assert.ok(getGroupPanel().textContent.includes('目标群：并发新目标群'), 'cancelling drawer after ordinary retry must restore latest server target');
@@ -2109,8 +2119,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       await uncommittedDelPromise;
     });
     assert.ok(
-      getGroupPanel().textContent.includes('目标群：群B'),
-      'uncommitted delete_preset transport failure must preserve local selection of B when B still exists on server',
+      getGroupPanel().textContent.includes('目标群：群A'),
+      'uncommitted delete_preset transport failure must sync drawer to authoritative server target A',
     );
 
     //     b) 另一位管理员并发激活 B 并删除 A，且环境变量有默认群；本地尝试删除 B 触发 409 冲突：
@@ -2306,12 +2316,12 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       await unreachedPickPromise;
     });
     assert.ok(
-      getGroupPanel().textContent.includes('目标群：群B'),
-      'uncommitted DingTalk group pick failure must preserve valid local draft target B',
+      getGroupPanel().textContent.includes('目标群：群A'),
+      'uncommitted DingTalk group pick failure must reset drawer to authoritative server target A',
     );
 
     // 12) 本轮 3 项回归：
-    //     a) 钉钉选群返回不完整响应，恢复 GET 显示服务端生效目标仍是 A 而非 C：不得提示「已启用」，应发警告并保留草稿 B
+    //     a) 钉钉选群返回不完整响应：无论是否落库均不得报告「立即启用」，应发警告并同步服务端权威配置
     dingtalkChatQueue.push({ openConversationId: 'cid_unconfirmed_c', title: '未确认群C', chatType: 'group' });
     skipCommitNextPresetPost = true;
     customNextPresetPostData = {};
@@ -2333,32 +2343,35 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(
       newMsgsAfterUnconfirmedPick.some((m) => m.type === 'success' && m.text.includes('立即启用为当前目标群')),
       false,
-      'must not report activation success when recovery GET shows a different active target',
+      'must not report activation success on incomplete response',
     );
     assert.ok(
       newMsgsAfterUnconfirmedPick.some((m) => m.type === 'warning' && m.text.includes('未能确认')),
-      'must warn when activation cannot be confirmed after recovery',
+      'must warn when activation response is incomplete',
     );
-    assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'reconciled draft B must remain intact');
+    assert.ok(getGroupPanel().textContent.includes('目标群：群A'), 'drawer must show authoritative server target A');
 
-    //     a2) 不完整抽屉保存响应且服务端实际未提交：恢复后不得报成功、不得关闭抽屉，应发警告并保留草稿 B 供重试
+    //     a2) 不完整抽屉保存响应：恢复后不得报成功、不得关闭抽屉，应发警告并同步服务端权威配置
+    await React.act(async () => {
+      clicks.get(findNodes(drawerR15b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('cid_b');
+    });
     skipCommitNextGroupPatch = true;
     customNextGroupPostData = {};
     const msgsBeforeUnconfirmedChannel = globalThis.__MSG_TEST__.messages.length;
     await clickNode(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
     await waitFor(
-      () => globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedChannel).some((m) => m.type === 'warning' && m.text.includes('未能确认群发送配置已保存')),
-      'warning shown when incomplete channel save did not commit',
+      () => globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedChannel).some((m) => m.type === 'warning' && m.text.includes('未能确认群发送配置')),
+      'warning shown when channel save response is incomplete',
     );
     assert.equal(
       globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedChannel).some((m) => m.type === 'success' && m.text.includes('群发送配置已保存')),
       false,
-      'must not report channel save success when recovery GET does not confirm patch',
+      'must not report channel save success on incomplete response',
     );
-    assert.equal(drawerR15b.getAttribute('data-open'), 'true', 'drawer must remain open with unconfirmed draft for retry');
-    assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'unconfirmed draft target B must remain in drawer');
+    assert.equal(drawerR15b.getAttribute('data-open'), 'true', 'drawer must remain open after incomplete channel save');
+    assert.ok(getGroupPanel().textContent.includes('目标群：群A'), 'drawer must sync to authoritative server target A after incomplete save');
 
-    //     a3) 不完整删除预设响应且服务端仍包含该预设：恢复后不得报「群预设已删除」，应发警告
+    //     a3) 不完整删除预设响应：恢复后不得报「群预设已删除」，应发警告
     await clickNode(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0]);
     const presetModalUnconfirmed = await waitFor(
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
@@ -2380,16 +2393,18 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(
       newMsgsAfterUnconfirmedDelete.some((m) => m.type === 'success' && m.text.includes('群预设已删除')),
       false,
-      'must not report preset deleted when recovery GET still contains the preset',
+      'must not report preset deleted on incomplete response',
     );
     assert.ok(
-      newMsgsAfterUnconfirmedDelete.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设已删除')),
-      'must warn when preset deletion cannot be confirmed after recovery',
+      newMsgsAfterUnconfirmedDelete.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设')),
+      'must warn when preset deletion response is incomplete',
     );
     await clickNode(findNodes(presetModalUnconfirmed, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
 
-    //     a4) 滚动发布/回滚场景：GET 命中新后端（声明 supportedModes），但随后的局部 PATCH 路由到旧后端被 404 拒绝：
-    //         使用 PATCH 而非 POST 可确保旧后端直接拒绝而不会误作全量覆盖
+    //     a4) 滚动发布/回滚场景：GET 命中新后端（声明 supportedModes），但随后的局部 PATCH 路由到旧后端被 404 拒绝
+    await React.act(async () => {
+      clicks.get(findNodes(drawerR15b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('cid_b');
+    });
     rejectNextPatchAsLegacy404 = true;
     const msgsBeforeLegacy404 = globalThis.__MSG_TEST__.messages.length;
     const beforeLegacy404Db = await getGroupCardSettings(groupDb);
@@ -2677,8 +2692,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_a', '409 conflict must prevent silently broadcasting to B');
     assert.equal(drawerR19.getAttribute('data-open'), 'true', 'drawer must remain open so admin can review new broadcastAll');
-    assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'draft target B must remain selected for explicit re-confirmation');
-    // 管理员核对 broadcastAll=true 后再次点击「保存配置」：携带更新后的 expectedAudience 成功生效
+    assert.ok(getGroupPanel().textContent.includes('目标群：群A'), '409 recovery must reset drawer to authoritative target A with broadcastAll=true');
+    // 管理员核对 broadcastAll=true 后重新选择群B 并点击「保存配置」：携带更新后的 expectedAudience 成功生效
+    await React.act(async () => {
+      clicks.get(findNodes(drawerR19, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('cid_b');
+    });
     await clickNode(findNodes(drawerR19, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
     await waitFor(
       () => savedPayloads.length === payloadsBeforeAudienceConflict + 2
@@ -2968,17 +2986,18 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       r21PickPromise1 = clicks.get(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
     });
     const confirmR21Pick1 = await waitFor(() => globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Pick1], 'r21 first pick confirm opened');
+    assert.ok(String(confirmR21Pick1.content).includes('抽屉内未保存草稿') && String(confirmR21Pick1.content).includes('u_local') && String(confirmR21Pick1.content).includes('尚未生效'), 'first DingTalk confirm must separate local draft u_local from persisted audience');
     await React.act(async () => {
       confirmR21Pick1.onOk();
       await r21PickPromise1;
     });
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_b', '409 must block DingTalk activation when remote recipients changed');
-    const recStillLocalAfter409 = findNodes(
+    const recSyncedAfter409 = findNodes(
       findNodes(drawerR20, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
       (n) => n.tagName === 'TEXTAREA',
     )[0];
-    assert.equal(recStillLocalAfter409.value, 'u_local', 'local draft u_local remains in drawer after 409 reconciliation');
-    // 重试激活：确认弹窗必须清晰展示服务端已生效的 u_remote 与未生效的本地草稿 u_local
+    assert.equal(recSyncedAfter409.value, 'u_remote', '409 recovery must sync drawer to authoritative u_remote instead of hiding it behind u_local');
+    // 重试激活：确认弹窗必须清晰展示服务端已生效的 u_remote
     dingtalkChatQueue.push({ openConversationId: 'cid_r21_dd', title: 'R21钉钉群', chatType: 'group' });
     const confirmsBeforeR21Pick2 = globalThis.__MSG_TEST__.confirms.length;
     let r21PickPromise2;
@@ -2987,14 +3006,20 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     });
     const confirmR21Pick2 = await waitFor(() => globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Pick2], 'r21 retry pick confirm opened');
     assert.ok(String(confirmR21Pick2.content).includes('指定接收人：u_remote'), 'retry DingTalk confirm must show actual persisted recipients u_remote');
-    assert.ok(String(confirmR21Pick2.content).includes('抽屉内未保存草稿') && String(confirmR21Pick2.content).includes('u_local') && String(confirmR21Pick2.content).includes('尚未生效'), 'retry DingTalk confirm must separate local draft u_local as not yet effective');
     await React.act(async () => {
       confirmR21Pick2.onOk();
       await r21PickPromise2;
     });
     await waitFor(() => getGroupPanel().textContent.includes('目标群：R21钉钉群'), 'r21 retry pick succeeded');
 
-    //        2) 删除当前生效预设同样在确认框展示服务端已生效的 u_remote_2 并区分未生效本地草稿 u_local
+    //        2) 删除当前生效预设：本地草稿 u_local 与服务端并发修改 u_remote_2 冲突时，首次确认区分未生效草稿，409 恢复后抽屉与确认框同步显示 u_remote_2
+    const recInputR21Del = findNodes(
+      findNodes(drawerR20, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    await React.act(async () => {
+      clicks.get(recInputR21Del.getAttribute('data-change-id'))({ target: { value: 'u_local' } });
+    });
     await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { recipients: ['u_remote_2'] } });
     await clickNode(findNodes(drawerR20, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0]);
     const presetModalR21 = await waitFor(
@@ -3006,8 +3031,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await React.act(async () => {
       r21DelPromise1 = clicks.get(findNodes(presetModalR21, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0].getAttribute('data-click-id'))();
     });
+    const confirmR21Del1 = globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Del1];
+    assert.ok(String(confirmR21Del1.content).includes('抽屉内未保存草稿') && String(confirmR21Del1.content).includes('u_local') && String(confirmR21Del1.content).includes('尚未生效'), 'active delete confirm must separate local draft u_local as not yet effective');
     await React.act(async () => {
-      globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Del1].onOk();
+      confirmR21Del1.onOk();
       await r21DelPromise1;
     });
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_r21_dd', '409 must block active preset deletion when remote recipients changed');
@@ -3017,8 +3044,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       r21DelPromise2 = clicks.get(findNodes(presetModalR21, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0].getAttribute('data-click-id'))();
     });
     const confirmR21Del2 = globalThis.__MSG_TEST__.confirms[confirmsBeforeR21Del2];
-    assert.ok(String(confirmR21Del2.content).includes('指定接收人：u_remote_2'), 'active delete confirm must show actual persisted recipients u_remote_2');
-    assert.ok(String(confirmR21Del2.content).includes('抽屉内未保存草稿') && String(confirmR21Del2.content).includes('u_local') && String(confirmR21Del2.content).includes('尚未生效'), 'active delete confirm must separate local draft u_local as not yet effective');
+    assert.ok(String(confirmR21Del2.content).includes('指定接收人：u_remote_2'), 'active delete confirm after 409 recovery must show actual persisted recipients u_remote_2');
     await React.act(async () => {
       confirmR21Del2.onCancel();
       await r21DelPromise2;
@@ -3145,14 +3171,20 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       await waitFor(
         () => savedPayloads.length === payloadsBeforeEnvRevert + 1
           && getGroupPanel().textContent.includes('目标群：环境默认群')
-          && findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
-        'clearing override with incomplete POST response must confirm via channelInherited, close drawer, and display env-configured default group',
+          && findNodes(drawerR23b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-value') === 'cid_env_default',
+        'clearing override with incomplete POST response must reload authoritative env-configured default group and discard __clear__',
+      );
+      assert.equal(
+        globalThis.__MSG_TEST__.messages.slice(msgsBeforeEnvRevert).some((m) => m.type === 'success' && m.text.includes('群发送配置已保存')),
+        false,
+        'incomplete response must never claim save success',
       );
       assert.ok(
-        globalThis.__MSG_TEST__.messages.slice(msgsBeforeEnvRevert).some((m) => m.type === 'success' && m.text.includes('群发送配置已保存')),
-        'confirmed clear with env fallback must report save success',
+        globalThis.__MSG_TEST__.messages.slice(msgsBeforeEnvRevert).some((m) => m.type === 'warning' && m.text.includes('未能确认群发送配置')),
+        'incomplete response must warn admin to verify',
       );
       assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null, 'DB override must be cleared to null');
+      await clickNode(findNodes(drawerR23b, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
     } finally {
       testCfg.dingtalk.groupOpenConversationId = '';
       groupFallbackOpenConversationId = '';
@@ -3391,22 +3423,25 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         findNodes(drawerR26, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
         (n) => n.tagName === 'INPUT',
       )[0];
-      assert.equal(titleKeyRetainedR26.value, 'local_title_key_r26', 'unconfirmed local metadata draft must remain preserved');
-      // 此时另一位管理员重新写入显式覆盖 cid_env_default，本地重提 titleKey 不得发送 openConversationId: null 清除该显式覆盖
+      assert.equal(titleKeyRetainedR26.value, 'concurrent_title_key_r26', 'recovery must sync drawer cleanly to authoritative server channel');
+      // 此时另一位管理员重新写入显式覆盖 cid_env_default，本地仅编辑 titleKey 保存不得发送 openConversationId: null 清除该显式覆盖
       await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { openConversationId: 'cid_env_default' } });
+      await React.act(async () => {
+        clicks.get(titleKeyRetainedR26.getAttribute('data-change-id'))({ target: { value: 'local_title_key_r26' } });
+      });
       const payloadsBeforeR26Resubmit = savedPayloads.length;
       await clickNode(findNodes(drawerR26, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
       await waitFor(() => savedPayloads.length === payloadsBeforeR26Resubmit + 1, 'metadata resubmit after partial clear recovery posted');
       assert.deepEqual(
         savedPayloads[payloadsBeforeR26Resubmit].body.channel,
         { titleKey: 'local_title_key_r26' },
-        'resubmitting metadata after confirmed clear must not include openConversationId',
+        'resubmitting metadata after clear recovery must not include openConversationId',
       );
       assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_env_default', 'new explicit override must remain intact');
 
       // a4) 当目标群来自环境变量继承（DB openConversationId=null）时：
       //     1) 仅修改 titleKey 保存不得隐式把继承目标钉死到 DB（DB 仍保持 null）
-      //     2) 显式重新选中同一预设（或在自定义模式显式输入同一 ID）保存，必须提交 openConversationId 与 expectedAudience 并把目标钉死到 DB
+      //     2) 同值重选当前继承预设（仅触发 onSelect，不触发 onChange）：必须提交 openConversationId、selectedPresetId 与 expectedAudience 并钉死到 DB
       await saveGroupCardSettings(groupDb, {
         enabled: true,
         channelPresets: [
@@ -3436,29 +3471,95 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       assert.deepEqual(savedPayloads[payloadsBeforeEnvMetaOnly].body.channel, { titleKey: 'env_meta_only' }, 'metadata-only save must not implicitly pin inherited target');
       assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null, 'DB override must remain null after metadata-only save');
 
-      // 显式选择同名预设 cid_env_default 保存：必须提交 openConversationId 与 expectedAudience 并持久化到 DB
+      // 使用 onSelect 同值重选已选中的 cid_env_default（模拟真实 AntD Select 点击当前选中项不触发 onChange）
       await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
       const drawerR27b = await waitFor(
         () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
-        'drawer opened for explicit pin of inherited preset',
+        'drawer opened for explicit same-value reselection pin of inherited preset',
       );
+      const selectR27b = findNodes(drawerR27b, (n) => n.getAttribute('data-testid') === 'select')[0];
+      assert.equal(selectR27b.getAttribute('data-value'), 'cid_env_default', 'inherited preset is already selected');
       await React.act(async () => {
-        clicks.get(findNodes(drawerR27b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('cid_env_default');
+        clicks.get(selectR27b.getAttribute('data-select-id'))('cid_env_default');
       });
       const payloadsBeforeExplicitPin = savedPayloads.length;
       await clickNode(findNodes(drawerR27b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
       await waitFor(
         () => savedPayloads.length === payloadsBeforeExplicitPin + 1
           && findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
-        'explicit pin of inherited preset saved',
+        'explicit same-value reselection pin of inherited preset saved',
       );
-      assert.deepEqual(savedPayloads[payloadsBeforeExplicitPin].body.channel, { openConversationId: 'cid_env_default' }, 'explicit selection of inherited preset must submit openConversationId');
+      assert.deepEqual(savedPayloads[payloadsBeforeExplicitPin].body.channel, { openConversationId: 'cid_env_default' }, 'reselecting inherited preset via onSelect must submit openConversationId');
+      assert.equal(savedPayloads[payloadsBeforeExplicitPin].body.selectedPresetId, 'cid_env_default', 'persisted inherited preset must include selectedPresetId');
       assert.deepEqual(
         savedPayloads[payloadsBeforeExplicitPin].body.expectedAudience,
         { openConversationId: 'cid_env_default', broadcastAll: false, recipients: [] },
         'explicit pin must include expectedAudience',
       );
       assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_env_default', 'explicit pin must persist override into DB');
+
+      // a5) 环境变量继承目标不在持久化预设列表（以合成项「当前配置群」展示）：
+      //     同值重选该合成项并保存，不得携带 selectedPresetId（避免服务端 409），应正常提交 openConversationId 与 expectedAudience 并持久化到 DB
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [{ name: '群A', openConversationId: 'cid_a' }],
+        channel: { openConversationId: null, broadcastAll: false, recipients: [] },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded synthetic env-inherited target');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR28a = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for synthetic inherited pin test',
+      );
+      await React.act(async () => {
+        clicks.get(findNodes(drawerR28a, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-select-id'))('cid_env_default');
+      });
+      const payloadsBeforeSyntheticPin = savedPayloads.length;
+      await clickNode(findNodes(drawerR28a, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(
+        () => savedPayloads.length === payloadsBeforeSyntheticPin + 1
+          && findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+        'explicit pin of synthetic inherited target saved without 409',
+      );
+      assert.deepEqual(savedPayloads[payloadsBeforeSyntheticPin].body.channel, { openConversationId: 'cid_env_default' });
+      assert.equal(savedPayloads[payloadsBeforeSyntheticPin].body.selectedPresetId, undefined, 'synthetic target must not be sent as selectedPresetId');
+      assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_env_default', 'synthetic inherited target must persist override into DB');
+
+      // a6) 命名预设与环境变量继承目标相同，钉钉直选激活未落库且返回不完整 {}：不得误报成功，必须告警并同步权威状态
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [
+          { name: '环境默认群', openConversationId: 'cid_env_default' },
+          { name: '群A', openConversationId: 'cid_a' },
+        ],
+        channel: { openConversationId: null, broadcastAll: false, recipients: [] },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR28b = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for uncommitted inherited named preset activation test',
+      );
+      dingtalkChatQueue.push({ openConversationId: 'cid_env_default', title: '环境默认群', chatType: 'group' });
+      skipCommitNextPresetPost = true;
+      customNextPresetPostData = {};
+      const msgsBeforeUncommittedInheritedPick = globalThis.__MSG_TEST__.messages.length;
+      const confirmsBeforeUncommittedInheritedPick = globalThis.__MSG_TEST__.confirms.length;
+      let uncommittedInheritedPickPromise;
+      await React.act(async () => {
+        uncommittedInheritedPickPromise = clicks.get(findNodes(drawerR28b, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+      });
+      await React.act(async () => {
+        globalThis.__MSG_TEST__.confirms[confirmsBeforeUncommittedInheritedPick].onOk();
+        await uncommittedInheritedPickPromise;
+      });
+      const newMsgsInheritedPick = globalThis.__MSG_TEST__.messages.slice(msgsBeforeUncommittedInheritedPick);
+      assert.equal(newMsgsInheritedPick.some((m) => m.type === 'success' && m.text.includes('已保存群预设')), false, 'must not report activation success on incomplete response for inherited preset');
+      assert.ok(newMsgsInheritedPick.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设')), 'must warn on incomplete response for inherited preset');
+      await clickNode(findNodes(drawerR28b, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
     } finally {
       testCfg.dingtalk.groupOpenConversationId = '';
       groupFallbackOpenConversationId = '';
@@ -3503,7 +3604,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'must not report preset saved when uncommitted POST leaves channelPresets without the submitted preset',
     );
     assert.ok(
-      newMsgsSynthetic.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设已保存')),
+      newMsgsSynthetic.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设')),
       'must warn when preset persistence cannot be confirmed against authoritative channelPresets',
     );
   } finally {
