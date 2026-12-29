@@ -402,8 +402,8 @@ function NotifyTestModal({ open, onClose, defaultEvent, canSearchUsers }) {
   const searchUsers = async (keyword) => {
     const reqId = ++searchReqIdRef.current;
     const q = String(keyword || '').trim();
+    setUserOptions([]);
     if (!q) {
-      setUserOptions([]);
       return;
     }
     try {

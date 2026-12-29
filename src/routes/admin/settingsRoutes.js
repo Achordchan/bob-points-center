@@ -212,12 +212,48 @@ export function registerAdminSettingsRoutes(router) {
     }
   });
 
+  const isValidExpectedAudience = (val) => {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    if (!Object.prototype.hasOwnProperty.call(val, 'openConversationId')) return false;
+    if (val.openConversationId !== null && typeof val.openConversationId !== 'string') return false;
+    if (typeof val.broadcastAll !== 'boolean') return false;
+    if (!Object.prototype.hasOwnProperty.call(val, 'recipients')) return false;
+    if (
+      val.recipients !== null
+      && typeof val.recipients !== 'string'
+      && !(Array.isArray(val.recipients) && val.recipients.every((item) => typeof item === 'string'))
+    ) {
+      return false;
+    }
+    return true;
+  };
+
   router.post('/settings/group-card/patch', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
     const mode = String(req.body?.mode || '').trim();
     if (!['templates', 'channel', 'delete_preset'].includes(mode)) {
       return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    if (mode === 'channel') {
+      const ch = req.body?.channel && typeof req.body.channel === 'object' ? req.body.channel : {};
+      const touchesAudience = ['openConversationId', 'broadcastAll', 'recipients'].some(
+        (key) => Object.prototype.hasOwnProperty.call(ch, key),
+      );
+      if (touchesAudience && !isValidExpectedAudience(req.body?.expectedAudience)) {
+        return res.status(400).json({ error: 'missing or invalid expectedAudience' });
+      }
+    }
+    if (mode === 'delete_preset') {
+      if (!isValidExpectedAudience(req.body?.expectedAudience)) {
+        return res.status(400).json({ error: 'missing or invalid expectedAudience' });
+      }
+      if (
+        !Object.prototype.hasOwnProperty.call(req.body || {}, 'expectedReplacementId')
+        || (req.body.expectedReplacementId !== null && typeof req.body.expectedReplacementId !== 'string')
+      ) {
+        return res.status(400).json({ error: 'missing or invalid expectedReplacementId' });
+      }
     }
     try {
       res.setHeader('Cache-Control', 'no-store');
@@ -236,7 +272,7 @@ export function registerAdminSettingsRoutes(router) {
     }
   });
 
-  const handleGroupCardPresetUpsert = async (req, res) => {
+  const handleGroupCardPresetUpsert = ({ requireExpectedAudience = false } = {}) => async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
     const rawOpenConversationId = req.body?.openConversationId ? String(req.body.openConversationId).trim() : '';
@@ -244,6 +280,9 @@ export function registerAdminSettingsRoutes(router) {
     const name = req.body?.name ? String(req.body.name).trim() : '';
     if (!incomingOpenConversationId) return res.status(400).json({ error: '缺少钉钉群会话' });
     if (!name) return res.status(400).json({ error: 'missing preset name' });
+    if (requireExpectedAudience && !isValidExpectedAudience(req.body?.expectedAudience)) {
+      return res.status(400).json({ error: 'missing or invalid expectedAudience' });
+    }
     const rawConversationType = req.body?.conversationType ?? '';
     const conversationType = String(rawConversationType).toLowerCase();
     const hasGroupFlag = req.body?.isGroup !== undefined && req.body?.isGroup !== null;
@@ -281,8 +320,8 @@ export function registerAdminSettingsRoutes(router) {
     }
   };
 
-  router.post('/settings/group-card/preset', requireAdminSession(), handleGroupCardPresetUpsert);
-  router.post('/settings/group-card/preset/patch', requireAdminSession(), handleGroupCardPresetUpsert);
+  router.post('/settings/group-card/preset', requireAdminSession(), handleGroupCardPresetUpsert({ requireExpectedAudience: false }));
+  router.post('/settings/group-card/preset/patch', requireAdminSession(), handleGroupCardPresetUpsert({ requireExpectedAudience: true }));
 
   router.get('/settings/group-card/check', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;

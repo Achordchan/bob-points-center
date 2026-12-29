@@ -15,6 +15,7 @@ import {
   upsertGroupCardPreset,
 } from '../../src/services/systemSettings.js';
 import { buildEffectiveGroupCardSettings } from '../../src/services/groupCardNotifyService.js';
+import { registerAdminSettingsRoutes } from '../../src/routes/admin/settingsRoutes.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const ADMIN_APP_DIR = path.join(ROOT_DIR, 'src/admin-app');
@@ -783,6 +784,107 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
 
   const persisted = await getGroupCardSettings(db);
   assert.equal(persisted.channel.openConversationId, 'cid_custom_intentional');
+
+  // 9) 路由层校验：/settings/group-card/preset/patch 必须携带完整 expectedAudience，缺失或格式非法返回 400 且不改动激活群；
+  //    旧端点 /settings/group-card/preset 保持向后兼容；/settings/group-card/patch 对推送范围变更与删预设同样强制校验
+  const routeHandlers = new Map();
+  const mockRouter = {
+    get(p, ...fns) { routeHandlers.set(`GET ${p}`, fns[fns.length - 1]); },
+    post(p, ...fns) { routeHandlers.set(`POST ${p}`, fns[fns.length - 1]); },
+  };
+  registerAdminSettingsRoutes(mockRouter);
+
+  const routeDb = createMockSettingsDb();
+  const routeCfg = {
+    dingtalk: {
+      groupOpenConversationId: '',
+      groupCardBroadcastAll: false,
+      groupCardRecipients: [],
+    },
+  };
+  await saveGroupCardSettings(routeDb, {
+    enabled: true,
+    channelPresets: [
+      { name: '群A', openConversationId: 'cid_route_a' },
+      { name: '群B', openConversationId: 'cid_route_b' },
+    ],
+    channel: { openConversationId: 'cid_route_a', broadcastAll: false, recipients: ['u_r1'] },
+    templates: baseTemplates,
+  });
+
+  const invokeRoute = async (methodKey, body) => {
+    const handler = routeHandlers.get(methodKey);
+    assert.ok(handler, `route handler ${methodKey} must be registered`);
+    let statusCode = 200;
+    let payload = null;
+    const req = { body, app: { locals: { db: routeDb, cfg: routeCfg } } };
+    const res = {
+      setHeader() {},
+      status(code) { statusCode = code; return this; },
+      json(data) { payload = data; return this; },
+    };
+    await handler(req, res);
+    return { statusCode, payload };
+  };
+
+  // a) /preset/patch 缺少 expectedAudience 或字段不完整均返回 400 且不改激活群
+  const badPresetMissing = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: '新群X',
+    openConversationId: 'cid_route_x',
+  });
+  assert.equal(badPresetMissing.statusCode, 400);
+  const badPresetIncomplete = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: '新群X',
+    openConversationId: 'cid_route_x',
+    expectedAudience: { openConversationId: 'cid_route_a', broadcastAll: false },
+  });
+  assert.equal(badPresetIncomplete.statusCode, 400);
+  const badPresetMalformed = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: '新群X',
+    openConversationId: 'cid_route_x',
+    expectedAudience: { openConversationId: 'cid_route_a', broadcastAll: 'false', recipients: ['u_r1'] },
+  });
+  assert.equal(badPresetMalformed.statusCode, 400);
+  assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_a', '400 rejected /preset/patch must not change active group');
+
+  // b) /preset/patch 携带完整但过期 expectedAudience 返回 409，匹配时返回 200 生效
+  const conflictPreset = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: '新群X',
+    openConversationId: 'cid_route_x',
+    expectedAudience: { openConversationId: 'cid_route_a', broadcastAll: true, recipients: ['u_r1'] },
+  });
+  assert.equal(conflictPreset.statusCode, 409);
+  assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_a');
+
+  const okPresetPatch = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: '新群X',
+    openConversationId: 'cid_route_x',
+    expectedAudience: { openConversationId: 'cid_route_a', broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(okPresetPatch.statusCode, 200);
+  assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_x');
+
+  // c) 旧端点 /preset 仍允许不带 expectedAudience（兼容旧客户端）
+  const okLegacyPreset = await invokeRoute('POST /settings/group-card/preset', {
+    name: '旧端激活群',
+    openConversationId: 'cid_route_legacy',
+  });
+  assert.equal(okLegacyPreset.statusCode, 200);
+  assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
+
+  // d) /patch 修改推送范围或删除预设时缺少 expectedAudience / expectedReplacementId 返回 400 且不改动数据库
+  const badChannelPatch = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'channel',
+    channel: { openConversationId: 'cid_route_b' },
+  });
+  assert.equal(badChannelPatch.statusCode, 400);
+  const badDeletePatch = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'delete_preset',
+    openConversationId: 'cid_route_legacy',
+    expectedAudience: { openConversationId: 'cid_route_legacy', broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(badDeletePatch.statusCode, 400);
+  assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
 });
 
 test('通知模板双栏工作台：未加载锁保存、变量插入与提交、群配置抽屉取消回滚、测试搜索防竞态与 Tab Hash 重置', async () => {
@@ -2953,6 +3055,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await React.act(async () => {
       clicks.get(searchSelectR21.getAttribute('data-search-id'))('bob_fail_r21');
     });
+    assert.equal(
+      findNodes(notifyModalR21, (n) => n.getAttribute('data-opt') === 'u_alice_r21').length,
+      0,
+      'starting a new recipient search must immediately clear stale options before the request completes',
+    );
     await React.act(async () => {
       failSearchDef.reject(new Error('user search unavailable'));
       await Promise.resolve();
@@ -2964,7 +3071,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(
       findNodes(notifyModalR21, (n) => n.getAttribute('data-opt') === 'u_alice_r21').length,
       0,
-      'failed recipient search must clear stale options from prior search',
+      'failed recipient search must keep stale options cleared',
     );
   } finally {
     try {
