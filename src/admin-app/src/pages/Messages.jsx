@@ -649,6 +649,7 @@ function isCompleteSettingsPayload(data, { templates = [], withChannel = false, 
       }
       if (!data.channelInherited || typeof data.channelInherited !== 'object' || Array.isArray(data.channelInherited)) return false;
       if (typeof data.channelInherited.openConversationId !== 'boolean') return false;
+      if (data.channelPresets.length === 0 && typeof data.channelPresetsEmpty !== 'boolean') return false;
     }
   }
   return true;

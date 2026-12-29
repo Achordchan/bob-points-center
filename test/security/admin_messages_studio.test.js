@@ -896,6 +896,13 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
   });
   assert.equal(badDeletePatch.statusCode, 400);
+  const missingDeleteTarget = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'delete_preset',
+    openConversationId: '   ',
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+    expectedReplacementId: null,
+  });
+  assert.equal(missingDeleteTarget.statusCode, 400, 'delete_preset must reject missing or blank openConversationId');
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
 
   // e) 旧全量端点 /settings/group-card 与 /settings/notify 拒绝 partial mode（避免绕过 /patch 的并发校验）
@@ -3694,6 +3701,25 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         findNodes(findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0], (n) => n.tagName === 'INPUT')[0].value,
         '不完整刷新期间保留的模板草稿',
         'template draft must survive incomplete refresh and recovery',
+      );
+
+      const emptyPresetsWithoutMarker = {
+        ...toFrontendGroupCard(await getGroupCardSettings(groupDb)),
+        channelPresets: [],
+      };
+      delete emptyPresetsWithoutMarker.channelPresetsEmpty;
+      customNextGroupGetData = emptyPresetsWithoutMarker;
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('配置响应不完整'))[0],
+        'empty channelPresets without boolean channelPresetsEmpty must be rejected as incomplete',
+      );
+      assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true, 'save must stay disabled after empty preset marker is missing');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0]);
+      await waitFor(
+        () => getGroupPanel().textContent.includes('目标群：环境默认群')
+          && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+        'recovered after missing empty-preset marker',
       );
 
       // b) 并发钉死冲突保护：管理员 A 加载继承目标 cid_env_default，管理员 B 并发显式钉死同一 cid_env_default，

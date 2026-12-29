@@ -252,6 +252,9 @@ export function registerAdminSettingsRoutes(router) {
       }
     }
     if (mode === 'delete_preset') {
+      if (!String(req.body?.openConversationId || '').trim()) {
+        return res.status(400).json({ error: 'missing or invalid openConversationId' });
+      }
       if (!isValidExpectedAudience(req.body?.expectedAudience)) {
         return res.status(400).json({ error: 'missing or invalid expectedAudience' });
       }
