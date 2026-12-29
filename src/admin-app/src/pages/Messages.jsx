@@ -758,6 +758,19 @@ function isTemplatesPatchConfirmed(patch, authoritativeData) {
   return true;
 }
 
+function isPresetUpsertConfirmed(expectedConvId, expectedName, authoritativeData) {
+  const convId = String(expectedConvId || '').trim();
+  const normName = (String(expectedName || '').trim() || '未命名群聊').slice(0, 40);
+  if (!convId || !authoritativeData || typeof authoritativeData !== 'object') return false;
+  const authoritativeId = String(authoritativeData?.channel?.openConversationId || '').trim();
+  if (authoritativeId !== convId) return false;
+  const rawPresets = Array.isArray(authoritativeData.channelPresets) ? authoritativeData.channelPresets : [];
+  return rawPresets.some((item) => (
+    String(item?.openConversationId || '').trim() === convId
+    && (String(item?.name || '').trim() || '未命名群聊').slice(0, 40) === normName
+  ));
+}
+
 function isChannelPatchConfirmed(channelPatch, authoritativeData) {
   const authoritativeChannel = authoritativeData?.channel;
   if (!authoritativeChannel || typeof authoritativeChannel !== 'object') return false;
@@ -919,6 +932,22 @@ function SettingsEditor({
     channelBackupRef.current = null;
   };
 
+  const applyConfirmedChannelSave = (savedData) => {
+    const savedChannelId = String(savedData?.channel?.openConversationId || '').trim();
+    const savedChannel = { ...(savedData?.channel || {}), openConversationId: savedChannelId || null };
+    const presets = normalizeChannelPresets(savedData.channelPresets, savedChannelId, savedData.channelPresetsEmpty === true);
+    const matchedPreset = matchConversationPreset(savedChannelId, presets);
+    setChannelPresets(presets);
+    updateSelectedChannelPreset(matchedPreset);
+    form.setFieldValue('channel', savedChannel);
+    if (channelBackupRef.current) {
+      channelBackupRef.current = {
+        channel: { ...savedChannel },
+        selectedChannelPreset: matchedPreset,
+      };
+    }
+  };
+
   const applyReconciledPresetDelete = (savedData, deletedPresetId) => {
     if (!channelBackupRef.current) {
       applyAuthoritativeChannelReplace(savedData);
@@ -998,8 +1027,22 @@ function SettingsEditor({
     }
   };
 
-  const startPartialWriteRecovery = async ({ prevBaseline, kind, deletedPresetId = '', pickedConversationId = '' }) => {
-    pendingRecoveryRef.current = { prevBaseline, kind, deletedPresetId, pickedConversationId };
+  const startPartialWriteRecovery = async ({
+    prevBaseline,
+    kind,
+    deletedPresetId = '',
+    pickedConversationId = '',
+    pickedPresetName = '',
+    submittedChannelPatch = null,
+  }) => {
+    pendingRecoveryRef.current = {
+      prevBaseline,
+      kind,
+      deletedPresetId,
+      pickedConversationId,
+      pickedPresetName,
+      submittedChannelPatch,
+    };
     setSavedBaseline(null);
     setLoaded(false);
     if (kind === 'channel_save') {
@@ -1030,12 +1073,22 @@ function SettingsEditor({
         clearActiveFieldIfReplaced(replacedFields);
         setSavedBaseline(nextData);
         if (withChannel) {
-          if (pendingRecovery.kind === 'preset_delete' || pendingRecovery.kind === 'channel_reconcile') {
+          if (pendingRecovery.kind === 'preset_delete') {
             applyReconciledPresetDelete(nextData, pendingRecovery.deletedPresetId);
+          } else if (pendingRecovery.kind === 'channel_reconcile') {
+            if (
+              pendingRecovery.submittedChannelPatch
+              && isChannelPatchConfirmed(pendingRecovery.submittedChannelPatch, nextData)
+            ) {
+              applyConfirmedChannelSave(nextData);
+            } else {
+              applyReconciledPresetDelete(nextData, '');
+            }
           } else if (pendingRecovery.kind === 'group_pick') {
-            const authoritativeId = String(nextData?.channel?.openConversationId || '').trim();
-            const pickedId = String(pendingRecovery.pickedConversationId || '').trim();
-            if (!pickedId || authoritativeId === pickedId) {
+            const confirmedPick = pendingRecovery.pickedConversationId
+              ? isPresetUpsertConfirmed(pendingRecovery.pickedConversationId, pendingRecovery.pickedPresetName, nextData)
+              : false;
+            if (confirmedPick) {
               applyReconciledGroupPick(nextData);
             } else {
               applyReconciledPresetDelete(nextData, '');
@@ -1234,8 +1287,9 @@ function SettingsEditor({
     savingRef.current = true;
     setSaving(true);
     const prevBaseline = lastSavedDataRef.current;
+    let channelPatch = null;
     try {
-      const channelPatch = buildChannelPatch();
+      channelPatch = buildChannelPatch();
       const requestBody = {
         mode: 'channel',
         channel: channelPatch,
@@ -1258,7 +1312,11 @@ function SettingsEditor({
         body: requestBody,
       });
       if (!isCompleteSettingsPayload(saved?.data, payloadSchema)) {
-        const recovered = await startPartialWriteRecovery({ prevBaseline, kind: 'channel_reconcile' });
+        const recovered = await startPartialWriteRecovery({
+          prevBaseline,
+          kind: 'channel_reconcile',
+          submittedChannelPatch: channelPatch,
+        });
         if (!recovered) return false;
         if (isChannelPatchConfirmed(channelPatch, lastSavedDataRef.current)) {
           applyAuthoritativeChannelReplace(lastSavedDataRef.current);
@@ -1282,7 +1340,11 @@ function SettingsEditor({
       message.error(err?.message || '群发送配置保存失败');
       const status = Number(err?.status ?? err?.statusCode);
       if (status === 409 || isAmbiguousWriteError(err)) {
-        await startPartialWriteRecovery({ prevBaseline, kind: 'channel_reconcile' });
+        await startPartialWriteRecovery({
+          prevBaseline,
+          kind: 'channel_reconcile',
+          submittedChannelPatch: status === 409 ? null : channelPatch,
+        });
       }
       return false;
     } finally {
@@ -1585,6 +1647,7 @@ function SettingsEditor({
             prevBaseline,
             kind: status === 409 ? 'channel_reconcile' : 'group_pick',
             pickedConversationId: status === 409 ? '' : conversation.openConversationId,
+            pickedPresetName: status === 409 ? '' : presetName,
           });
           return;
         }
@@ -1597,13 +1660,13 @@ function SettingsEditor({
           prevBaseline,
           kind: 'group_pick',
           pickedConversationId: conversation.openConversationId,
+          pickedPresetName: presetName,
         });
         if (recovered) {
-          const authoritativeId = String(lastSavedDataRef.current?.channel?.openConversationId || '').trim();
-          if (authoritativeId === String(conversation.openConversationId || '').trim()) {
+          if (isPresetUpsertConfirmed(conversation.openConversationId, presetName, lastSavedDataRef.current)) {
             message.success('已保存群预设并立即启用为当前目标群（未保存的接收人等配置需点击“保存配置”生效）');
           } else {
-            message.warning('未能确认新群已生效，已保留当前草稿并同步服务端最新配置，请核对目标群后重试');
+            message.warning('未能确认群预设已保存并生效，已保留当前草稿并同步服务端最新配置，请核对后重试');
           }
         }
         return;

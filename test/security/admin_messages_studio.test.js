@@ -2336,7 +2336,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'must not report activation success when recovery GET shows a different active target',
     );
     assert.ok(
-      newMsgsAfterUnconfirmedPick.some((m) => m.type === 'warning' && m.text.includes('未能确认新群已生效')),
+      newMsgsAfterUnconfirmedPick.some((m) => m.type === 'warning' && m.text.includes('未能确认')),
       'must warn when activation cannot be confirmed after recovery',
     );
     assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'reconciled draft B must remain intact');
@@ -3247,6 +3247,137 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'metadata-only save after cancelled clear must not include openConversationId',
     );
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_a', 'active destination 群A must stay intact');
+
+    // 19) 本轮 2 项恢复确认回归：
+    //     a) 环境变量默认群存在时：清除覆盖后遭遇传输中断（服务端已落库但响应丢失）以及首次恢复 GET 失败后手动重试，
+    //        恢复成功后均必须确认清除已生效、切回环境变量默认群并丢弃 __clear__，后续仅改 titleKey 保存不得再发送 openConversationId: null
+    testCfg.dingtalk.groupOpenConversationId = 'cid_env_default';
+    groupFallbackOpenConversationId = 'cid_env_default';
+    try {
+      // a1) 传输中断后首次恢复 GET 直接成功
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [
+          { name: '环境默认群', openConversationId: 'cid_env_default' },
+          { name: '群A', openConversationId: 'cid_a' },
+        ],
+        channel: { openConversationId: 'cid_custom_drop', broadcastAll: false, recipients: [] },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded override for transport-drop clear test');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR25a = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for transport-drop clear test',
+      );
+      await React.act(async () => {
+        clicks.get(findNodes(drawerR25a, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('__clear__');
+      });
+      dropAfterNextGroupPost = true;
+      await clickNode(findNodes(drawerR25a, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(
+        () => getGroupPanel().textContent.includes('目标群：环境默认群')
+          && findNodes(drawerR25a, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-value') === 'cid_env_default',
+        'transport-drop clear recovery must confirm via channelInherited and discard __clear__',
+      );
+      const titleKeyR25a = findNodes(
+        findNodes(drawerR25a, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      await React.act(async () => {
+        clicks.get(titleKeyR25a.getAttribute('data-change-id'))({ target: { value: 'meta_after_drop_clear' } });
+      });
+      const payloadsBeforeMetaAfterDrop = savedPayloads.length;
+      await clickNode(findNodes(drawerR25a, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(() => savedPayloads.length === payloadsBeforeMetaAfterDrop + 1, 'metadata save after transport-drop clear posted');
+      assert.deepEqual(
+        savedPayloads[payloadsBeforeMetaAfterDrop].body.channel,
+        { titleKey: 'meta_after_drop_clear' },
+        'subsequent metadata save must not re-send openConversationId: null after transport-drop clear recovery',
+      );
+
+      // a2) 清除覆盖遭遇传输中断且首次恢复 GET 失败，手动点击抽屉内「重新加载」恢复成功
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [
+          { name: '环境默认群', openConversationId: 'cid_env_default' },
+          { name: '群A', openConversationId: 'cid_a' },
+        ],
+        channel: { openConversationId: 'cid_custom_retry', broadcastAll: false, recipients: [] },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded override for manual-retry clear test');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR25b = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for manual-retry clear test',
+      );
+      await React.act(async () => {
+        clicks.get(findNodes(drawerR25b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('__clear__');
+      });
+      dropAfterNextGroupPost = true;
+      failNextGroupGet = true;
+      await clickNode(findNodes(drawerR25b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      const manualRetryClearBtn = await waitFor(
+        () => findNodes(drawerR25b, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0],
+        'in-drawer retry button visible after failed clear recovery GET',
+      );
+      await clickNode(manualRetryClearBtn);
+      await waitFor(
+        () => getGroupPanel().textContent.includes('目标群：环境默认群')
+          && findNodes(drawerR25b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-value') === 'cid_env_default',
+        'manual retry recovery must confirm committed clear and discard __clear__',
+      );
+      await clickNode(findNodes(drawerR25b, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+    } finally {
+      testCfg.dingtalk.groupOpenConversationId = '';
+      groupFallbackOpenConversationId = '';
+    }
+
+    //     b) 选择已生效的合成目标群另存为命名预设，但 POST 未落库且返回不完整 {}：
+    //        恢复 GET 虽然生效 ID 相同，但 channelPresets 中无该预设，不得误报「已保存群预设」，必须告警
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [{ name: '群A', openConversationId: 'cid_a' }],
+      channel: { openConversationId: 'cid_active_synthetic', broadcastAll: false, recipients: [] },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded active synthetic destination for preset persistence test');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR25c = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for uncommitted synthetic preset upsert test',
+    );
+    dingtalkChatQueue.push({ openConversationId: 'cid_active_synthetic', title: '正式命名群', chatType: 'group' });
+    skipCommitNextPresetPost = true;
+    customNextPresetPostData = {};
+    const msgsBeforeSyntheticUncommitted = globalThis.__MSG_TEST__.messages.length;
+    const confirmsBeforeSyntheticUncommitted = globalThis.__MSG_TEST__.confirms.length;
+    let syntheticUncommittedPromise;
+    await React.act(async () => {
+      syntheticUncommittedPromise = clicks.get(findNodes(drawerR25c, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0].getAttribute('data-click-id'))();
+    });
+    const confirmSyntheticUncommitted = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforeSyntheticUncommitted],
+      'confirm opened for synthetic preset upsert',
+    );
+    await React.act(async () => {
+      confirmSyntheticUncommitted.onOk();
+      await syntheticUncommittedPromise;
+    });
+    const newMsgsSynthetic = globalThis.__MSG_TEST__.messages.slice(msgsBeforeSyntheticUncommitted);
+    assert.equal(
+      newMsgsSynthetic.some((m) => m.type === 'success' && m.text.includes('已保存群预设')),
+      false,
+      'must not report preset saved when uncommitted POST leaves channelPresets without the submitted preset',
+    );
+    assert.ok(
+      newMsgsSynthetic.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设已保存')),
+      'must warn when preset persistence cannot be confirmed against authoritative channelPresets',
+    );
   } finally {
     try {
       await React.act(async () => {
