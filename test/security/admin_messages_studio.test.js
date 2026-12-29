@@ -956,6 +956,31 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
   });
   assert.equal(arrayPresetId.statusCode, 400, 'preset activation must reject non-string openConversationId');
+  const objectPresetName = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: { label: 'Operations' },
+    openConversationId: 'cid_route_b',
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(objectPresetName.statusCode, 400, 'preset activation must reject non-string name');
+  const mismatchedPreset = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'channel',
+    selectedPresetId: 'cid_route_legacy',
+    channel: { openConversationId: 'cid_route_b' },
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(mismatchedPreset.statusCode, 400, 'selectedPresetId must match the proposed destination');
+  const badTemplates = await invokeRoute('POST /settings/group-card/patch', {
+    mode: 'templates',
+    enabled: true,
+    templates: 'invalid',
+  });
+  assert.equal(badTemplates.statusCode, 400, 'template patch must reject a non-object templates payload');
+  const badNotifyTemplates = await invokeRoute('POST /settings/notify/patch', {
+    mode: 'templates',
+    enabled: false,
+    templates: ['invalid'],
+  });
+  assert.equal(badNotifyTemplates.statusCode, 400, 'notify template patch must reject a non-object templates payload');
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
   assert.equal(
     (await getGroupCardSettings(routeDb)).channelPresets.some((item) => item.openConversationId === 'cid_route_legacy'),

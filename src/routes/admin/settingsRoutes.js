@@ -112,6 +112,9 @@ export function registerAdminSettingsRoutes(router) {
     if (mode !== 'templates') {
       return res.status(400).json({ error: 'invalid partial mode' });
     }
+    if (!isValidTemplatePatch(req.body?.templates)) {
+      return res.status(400).json({ error: 'missing or invalid templates' });
+    }
     try {
       res.setHeader('Cache-Control', 'no-store');
       const data = await saveNotifySettings(db, req.body || {});
@@ -221,6 +224,12 @@ export function registerAdminSettingsRoutes(router) {
     }
   });
 
+  const isValidTemplatePatch = (templates) => {
+    if (templates === undefined) return true;
+    if (!templates || typeof templates !== 'object' || Array.isArray(templates)) return false;
+    return Object.values(templates).every((item) => item && typeof item === 'object' && !Array.isArray(item));
+  };
+
   const isValidExpectedAudience = (val) => {
     if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
     if (!Object.prototype.hasOwnProperty.call(val, 'openConversationId')) return false;
@@ -247,6 +256,9 @@ export function registerAdminSettingsRoutes(router) {
     const mode = req.body.mode.trim();
     if (!['templates', 'channel', 'delete_preset'].includes(mode)) {
       return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    if (mode === 'templates' && !isValidTemplatePatch(req.body?.templates)) {
+      return res.status(400).json({ error: 'missing or invalid templates' });
     }
     if (mode === 'channel') {
       const rawChannel = req.body?.channel;
@@ -275,6 +287,15 @@ export function registerAdminSettingsRoutes(router) {
         && !(Array.isArray(ch.recipients) && ch.recipients.every((item) => typeof item === 'string'))
       ) {
         return res.status(400).json({ error: 'missing or invalid channel.recipients' });
+      }
+      if (Object.prototype.hasOwnProperty.call(req.body || {}, 'selectedPresetId')) {
+        if (typeof req.body.selectedPresetId !== 'string' || !req.body.selectedPresetId.trim()) {
+          return res.status(400).json({ error: 'missing or invalid selectedPresetId' });
+        }
+        const proposedId = typeof ch.openConversationId === 'string' ? ch.openConversationId.trim() : '';
+        if (req.body.selectedPresetId.trim() !== proposedId) {
+          return res.status(400).json({ error: 'selectedPresetId must match channel.openConversationId' });
+        }
       }
       const touchesAudience = ['openConversationId', 'broadcastAll', 'recipients'].some(
         (key) => Object.prototype.hasOwnProperty.call(ch, key),
@@ -319,6 +340,9 @@ export function registerAdminSettingsRoutes(router) {
     const cfg = req.app?.locals?.cfg;
     if (requireExpectedAudience && (typeof req.body?.openConversationId !== 'string' || !req.body.openConversationId.trim())) {
       return res.status(400).json({ error: 'missing or invalid openConversationId' });
+    }
+    if (requireExpectedAudience && (typeof req.body?.name !== 'string' || !req.body.name.trim())) {
+      return res.status(400).json({ error: 'missing or invalid preset name' });
     }
     const rawOpenConversationId = req.body?.openConversationId ? String(req.body.openConversationId).trim() : '';
     const incomingOpenConversationId = rawOpenConversationId;
