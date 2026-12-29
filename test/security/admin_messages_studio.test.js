@@ -613,10 +613,36 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     buildEffectiveGroupCardSettings(envCfg, await getGroupCardSettings(lastEnvDb)).channel.openConversationId,
     'cid_env',
   );
-  assert.ok(db.stats.txCount >= 5 && db.stats.forUpdateCount >= 5, 'partial updates must run inside locked transactions');
+
+  // 7) 抽屉直接保存已被另一位管理员删除的命名预设时，服务端按 selectedPresetId 校验并拒绝（409），自定义目标 ID 仍正常放行
+  await assert.rejects(
+    () => saveGroupCardSettings(db, {
+      mode: 'channel',
+      selectedPresetId: 'cid_deleted_by_other',
+      channel: { openConversationId: 'cid_deleted_by_other' },
+    }),
+    (err) => err?.statusCode === 409 && String(err?.message || '').includes('已被其他管理员删除'),
+    'direct drawer save targeting a concurrently deleted named preset must be rejected with 409',
+  );
+  assert.equal((await getGroupCardSettings(db)).channel.openConversationId, 'cid_dd');
+
+  // 8) 某预设已删除后被故意配置为自定义目标，另一位旧页面的重复 delete_preset 请求必须忽略，不得误重定向目标群
+  const afterCustomTarget = await saveGroupCardSettings(db, {
+    mode: 'channel',
+    channel: { openConversationId: 'cid_custom_intentional' },
+  });
+  assert.equal(afterCustomTarget.channel.openConversationId, 'cid_custom_intentional');
+  const afterStaleDelete = await saveGroupCardSettings(db, {
+    mode: 'delete_preset',
+    openConversationId: 'cid_custom_intentional',
+  });
+  assert.equal(afterStaleDelete.channel.openConversationId, 'cid_custom_intentional', 'stale delete_preset for absent preset must not redirect custom target');
+  assert.deepEqual(afterStaleDelete.channelPresets.map((p) => p.openConversationId), ['cid_dd', 'cid_ops']);
+
+  assert.ok(db.stats.txCount >= 8 && db.stats.forUpdateCount >= 8, 'partial updates must run inside locked transactions');
 
   const persisted = await getGroupCardSettings(db);
-  assert.equal(persisted.channel.openConversationId, 'cid_dd');
+  assert.equal(persisted.channel.openConversationId, 'cid_custom_intentional');
 });
 
 test('通知模板双栏工作台：未加载锁保存、变量插入与提交、群配置抽屉取消回滚、测试搜索防竞态与 Tab Hash 重置', async () => {
@@ -627,7 +653,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let notifyLoadMode = 'fail';
   let notifyTitlePrefix = '标题';
   let failNextGroupGet = false;
-  let omitNextGroupPostData = false;
+  let emptyNextGroupGet = false;
+  let emptyNextGroupPostData = false;
   const savedPayloads = [];
   const searchDeferreds = new Map();
   let presetResponseQueue = [];
@@ -691,14 +718,18 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
           failNextGroupGet = false;
           throw new Error('post-save reload failed');
         }
+        if (emptyNextGroupGet) {
+          emptyNextGroupGet = false;
+          return { ok: true, data: {} };
+        }
         return { data: toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
       }
       if (url === '/admin/settings/group-card' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
         const saved = await saveGroupCardSettings(groupDb, opts.body);
-        if (omitNextGroupPostData) {
-          omitNextGroupPostData = false;
-          return { ok: true };
+        if (emptyNextGroupPostData) {
+          emptyNextGroupPostData = false;
+          return { ok: true, data: {} };
         }
         return { ok: true, data: toFrontendGroupCard(saved) };
       }
@@ -1252,20 +1283,47 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       globalThis.__MSG_TEST__.messages.some((m) => m.type === 'warning' && m.text.includes('已被其他管理员删除')),
       'admin must be warned when selected preset disappeared concurrently',
     );
-    // 关闭弹窗与抽屉后测试 POST 无 data 且 follow-up GET 失败：必须保持未加载锁定状态禁止发送测试与保存
+    // 关闭预设管理弹窗后，测试抽屉直接保存已被并发删除的命名预设：前端携带 selectedPresetId，服务端返回 409 拒绝且不覆盖当前目标群
     const closePresetModalBtn = findNodes(presetModal6, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closePresetModalBtn);
+    await upsertGroupCardPreset(groupDb, { name: '临时群X', openConversationId: 'cid_temp_x' });
+    // 关闭抽屉并刷新让编辑器拿到 临时群X + 并发新增群，再重新打开抽屉选 临时群X
     const closeDrawer6Btn = findNodes(drawer6, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
     await clickNode(closeDrawer6Btn);
-    omitNextGroupPostData = true;
-    failNextGroupGet = true;
+    const refreshGroupBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0];
+    await clickNode(refreshGroupBtn);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：临时群X'), 'refreshed group target to 临时群X');
+    const drawerOpenBtn7 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenBtn7);
+    const drawer7 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for direct stale-preset save check',
+    );
+    const presetSelect7 = findNodes(drawer7, (n) => n.getAttribute('data-testid') === 'select')[0];
+    await React.act(async () => {
+      clicks.get(presetSelect7.getAttribute('data-change-id'))('cid_concurrent');
+    });
+    // 另一位管理员并发删除 cid_concurrent，本地直接点「保存配置」应因 409 失败且服务端目标仍是 cid_temp_x
+    await saveGroupCardSettings(groupDb, { mode: 'delete_preset', openConversationId: 'cid_concurrent' });
+    const saveChannelBtn7 = findNodes(drawer7, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveChannelBtn7);
+    await waitFor(() => savedPayloads.length === 7, 'stale preset drawer save attempted');
+    assert.equal(savedPayloads[6].body.selectedPresetId, 'cid_concurrent', 'drawer save for named preset must pass selectedPresetId');
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_temp_x', 'rejected stale drawer save must not restore deleted group');
+    const closeDrawer7Btn = findNodes(drawer7, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closeDrawer7Btn);
+
+    // 测试 POST 返回不完整空对象 {} 且 follow-up GET 也返回空对象 {}：必须保持未加载锁定状态禁止发送测试与保存
+    emptyNextGroupPostData = true;
+    emptyNextGroupGet = true;
     const saveGroupIncompleteBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
     await clickNode(saveGroupIncompleteBtn);
-    await waitFor(() => savedPayloads.length === 7, 'incomplete save posted');
+    await waitFor(() => savedPayloads.length === 8, 'incomplete save posted');
     const testBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
     const saveBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0];
-    assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled when POST omits data and reload fails');
-    assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled when POST omits data and reload fails');
+    assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled when POST and reload return incomplete {} payload');
+    assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled when POST and reload return incomplete {} payload');
+    assert.ok(getGroupPanel().textContent.includes('配置未获取'), 'incomplete payload must keep editor in unloaded state');
   } finally {
     try {
       await React.act(async () => {

@@ -565,6 +565,14 @@ function reconcileTemplatesAndEnabled(form, savedData, prevBaseline) {
   return replacedFields;
 }
 
+function isCompleteSettingsPayload(data, withChannel) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (typeof data.enabled !== 'boolean') return false;
+  if (!data.templates || typeof data.templates !== 'object' || Array.isArray(data.templates)) return false;
+  if (withChannel && (!data.channel || typeof data.channel !== 'object' || Array.isArray(data.channel))) return false;
+  return true;
+}
+
 function buildTemplatesPatch(rawPayload, prevBaseline) {
   const patch = { mode: 'templates' };
   if (!prevBaseline || !valuesEqual(rawPayload?.enabled, prevBaseline.enabled)) {
@@ -710,7 +718,10 @@ function SettingsEditor({
     try {
       const data = await api(loadPath);
       if (reqId !== loadReqIdRef.current) return false;
-      const nextData = data.data || {};
+      const nextData = data?.data;
+      if (!isCompleteSettingsPayload(nextData, withChannel)) {
+        throw new Error('配置响应不完整，请刷新后重试');
+      }
       applyLoadedConfig(nextData);
       setLoaded(true);
       return true;
@@ -791,7 +802,7 @@ function SettingsEditor({
       const rawPayload = form.getFieldsValue(true);
       const payload = buildTemplatesPatch(rawPayload, lastSavedDataRef.current);
       const saved = await api(savePath, { method: 'POST', body: payload });
-      if (saved?.data && typeof saved.data === 'object') {
+      if (isCompleteSettingsPayload(saved?.data, withChannel)) {
         applyLoadedConfig(saved.data);
         setLoaded(true);
       } else {
@@ -837,19 +848,30 @@ function SettingsEditor({
       const nextChannel = buildChannelPayload();
       const channelPatch = buildChannelPatch();
       const prevBaseline = lastSavedDataRef.current;
+      const requestBody = {
+        mode: 'channel',
+        channel: channelPatch,
+      };
+      if (
+        selectedChannelPreset !== CUSTOM_CHANNEL_PRESET
+        && Object.prototype.hasOwnProperty.call(channelPatch, 'openConversationId')
+      ) {
+        requestBody.selectedPresetId = selectedChannelPreset;
+      }
       const saved = await api(savePath, {
         method: 'POST',
-        body: {
-          mode: 'channel',
-          channel: channelPatch,
-        },
+        body: requestBody,
       });
-      const savedData = (saved?.data && typeof saved.data === 'object')
-        ? saved.data
-        : {
-          ...prevBaseline,
-          channel: { ...(prevBaseline.channel || {}), ...channelPatch },
-        };
+      if (!isCompleteSettingsPayload(saved?.data, true)) {
+        lastSavedDataRef.current = null;
+        setLoaded(false);
+        channelBackupRef.current = null;
+        message.success('群发送配置已保存');
+        setChannelDrawerOpen(false);
+        await load({ allowDuringWrite: true });
+        return true;
+      }
+      const savedData = saved.data;
       const replacedFields = reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
       clearActiveFieldIfReplaced(replacedFields);
       lastSavedDataRef.current = savedData;
@@ -900,8 +922,9 @@ function SettingsEditor({
         try {
           const resp = await api(savePath, { method: 'POST', body: { reset: true } });
           if (!mountedRef.current) return;
-          if (resp?.data && typeof resp.data === 'object') {
+          if (isCompleteSettingsPayload(resp?.data, withChannel)) {
             applyLoadedConfig(resp.data);
+            setLoaded(true);
           } else {
             lastSavedDataRef.current = null;
             setLoaded(false);
@@ -939,18 +962,16 @@ function SettingsEditor({
         openConversationId: deletedPresetId,
       },
     });
-    const fallbackPresets = channelPresets.filter((item) => item.openConversationId !== deletedPresetId);
-    const fallbackChannelId = String(prevBaseline?.channel?.openConversationId || '').trim() === deletedPresetId
-      ? (fallbackPresets[0]?.openConversationId || null)
-      : (prevBaseline?.channel?.openConversationId ?? null);
-    const savedData = (saved?.data && typeof saved.data === 'object')
-      ? saved.data
-      : {
-        ...prevBaseline,
-        channelPresets: fallbackPresets,
-        channelPresetsEmpty: fallbackPresets.length === 0,
-        channel: { ...(prevBaseline.channel || {}), openConversationId: fallbackChannelId },
-      };
+    if (!isCompleteSettingsPayload(saved?.data, true)) {
+      lastSavedDataRef.current = null;
+      setLoaded(false);
+      channelBackupRef.current = null;
+      setPresetManagerOpen(false);
+      setChannelDrawerOpen(false);
+      await load({ allowDuringWrite: true });
+      return;
+    }
+    const savedData = saved.data;
     const replacedFields = reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
     clearActiveFieldIfReplaced(replacedFields);
     lastSavedDataRef.current = savedData;
@@ -1089,7 +1110,7 @@ function SettingsEditor({
         },
       });
       const prevBaseline = lastSavedDataRef.current;
-      const savedPresetData = (data?.data && typeof data.data === 'object') ? data.data : null;
+      const savedPresetData = isCompleteSettingsPayload(data?.data, true) ? data.data : null;
       const savedChannelId = savedPresetData?.channel?.openConversationId || conversation.openConversationId;
       const savedChannel = {
         ...(savedPresetData?.channel || prevBaseline?.channel || {}),

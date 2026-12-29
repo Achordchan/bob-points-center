@@ -549,13 +549,25 @@ export async function saveGroupCardSettings(db, input, options = {}) {
   }
   if (mode === 'channel') {
     const patch = input?.channel && typeof input.channel === 'object' ? input.channel : {};
-    return updateGroupCardSettingsAtomically(db, (current) => ({
-      ...current,
-      channel: {
-        ...(current?.channel || {}),
-        ...patch,
-      },
-    }));
+    const selectedPresetId = String(input?.selectedPresetId || '').trim();
+    return updateGroupCardSettingsAtomically(db, (current) => {
+      if (selectedPresetId) {
+        const presets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
+        const presetExists = presets.some((item) => String(item?.openConversationId || '').trim() === selectedPresetId);
+        if (!presetExists) {
+          const err = new Error('所选群预设已被其他管理员删除，请刷新配置后重新选择目标群');
+          err.statusCode = 409;
+          throw err;
+        }
+      }
+      return {
+        ...current,
+        channel: {
+          ...(current?.channel || {}),
+          ...patch,
+        },
+      };
+    });
   }
   if (mode === 'delete_preset') {
     const targetId = String(input?.openConversationId || '').trim();
@@ -563,6 +575,8 @@ export async function saveGroupCardSettings(db, input, options = {}) {
     return updateGroupCardSettingsAtomically(db, (current) => {
       if (!targetId) return null;
       const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
+      const exists = oldPresets.some((item) => String(item?.openConversationId || '').trim() === targetId);
+      if (!exists) return null;
       const nextPresets = oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== targetId);
       const persistedChannelId = String(current?.channel?.openConversationId || '').trim();
       const effectiveChannelId = persistedChannelId || fallbackChannelId;
