@@ -515,8 +515,9 @@ export async function getGroupCardSettings(db) {
 
 function resolveEffectiveGroupAudience(channel, options = {}) {
   const ch = channel && typeof channel === 'object' ? channel : {};
+  const openConversationIdInherited = ch.openConversationId === null || ch.openConversationId === undefined;
   const fallbackId = normalizeOptionalText(options?.fallbackOpenConversationId) || '';
-  const rawEffectiveId = (ch.openConversationId === null || ch.openConversationId === undefined)
+  const rawEffectiveId = openConversationIdInherited
     ? fallbackId
     : String(ch.openConversationId).trim();
   const openConversationId = rawEffectiveId || null;
@@ -526,7 +527,7 @@ function resolveEffectiveGroupAudience(channel, options = {}) {
   const recipients = (ch.recipients === null || ch.recipients === undefined)
     ? (normalizeOptionalRecipients(options?.fallbackRecipients) || [])
     : (normalizeOptionalRecipients(ch.recipients) || []);
-  return { openConversationId, broadcastAll, recipients };
+  return { openConversationId, openConversationIdInherited, broadcastAll, recipients };
 }
 
 function assertExpectedGroupAudience(current, expectedAudience, options = {}, conflictMessage = '群目标或推送范围已被其他管理员修改，请核对最新配置后重新保存') {
@@ -535,6 +536,14 @@ function assertExpectedGroupAudience(current, expectedAudience, options = {}, co
   if (Object.prototype.hasOwnProperty.call(expectedAudience, 'openConversationId')) {
     const expectedId = normalizeOptionalText(expectedAudience.openConversationId) || null;
     if (expectedId !== effective.openConversationId) {
+      const err = new Error(conflictMessage);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(expectedAudience, 'openConversationIdInherited')) {
+    const expectedInherited = expectedAudience.openConversationIdInherited === true;
+    if (expectedInherited !== effective.openConversationIdInherited) {
       const err = new Error(conflictMessage);
       err.statusCode = 409;
       throw err;

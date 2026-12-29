@@ -854,10 +854,16 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_a', '400 rejected /preset/patch must not change active group');
 
   // b) /preset/patch 携带完整但过期 expectedAudience 返回 409，匹配时返回 200 生效
+  const badPresetMissingInherited = await invokeRoute('POST /settings/group-card/preset/patch', {
+    name: '新群X',
+    openConversationId: 'cid_route_x',
+    expectedAudience: { openConversationId: 'cid_route_a', broadcastAll: false, recipients: ['u_r1'] },
+  });
+  assert.equal(badPresetMissingInherited.statusCode, 400);
   const conflictPreset = await invokeRoute('POST /settings/group-card/preset/patch', {
     name: '新群X',
     openConversationId: 'cid_route_x',
-    expectedAudience: { openConversationId: 'cid_route_a', broadcastAll: true, recipients: ['u_r1'] },
+    expectedAudience: { openConversationId: 'cid_route_a', openConversationIdInherited: false, broadcastAll: true, recipients: ['u_r1'] },
   });
   assert.equal(conflictPreset.statusCode, 409);
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_a');
@@ -865,7 +871,7 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   const okPresetPatch = await invokeRoute('POST /settings/group-card/preset/patch', {
     name: '新群X',
     openConversationId: 'cid_route_x',
-    expectedAudience: { openConversationId: 'cid_route_a', broadcastAll: false, recipients: ['u_r1'] },
+    expectedAudience: { openConversationId: 'cid_route_a', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
   });
   assert.equal(okPresetPatch.statusCode, 200);
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_x');
@@ -887,7 +893,7 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   const badDeletePatch = await invokeRoute('POST /settings/group-card/patch', {
     mode: 'delete_preset',
     openConversationId: 'cid_route_legacy',
-    expectedAudience: { openConversationId: 'cid_route_legacy', broadcastAll: false, recipients: ['u_r1'] },
+    expectedAudience: { openConversationId: 'cid_route_legacy', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_r1'] },
   });
   assert.equal(badDeletePatch.statusCode, 400);
   assert.equal((await getGroupCardSettings(routeDb)).channel.openConversationId, 'cid_route_legacy');
@@ -2426,6 +2432,13 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'older backend capability warning displayed',
     );
     assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true, 'main save must be disabled against older backend');
+    const legacyResetBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '恢复默认')[0];
+    assert.equal(legacyResetBtn.disabled, true, 'reset button must be disabled during legacy read-only mode');
+    const confirmsBeforeLegacyReset = globalThis.__MSG_TEST__.confirms.length;
+    const payloadsBeforeLegacyReset = savedPayloads.length;
+    await clickNode(legacyResetBtn);
+    assert.equal(globalThis.__MSG_TEST__.confirms.length, confirmsBeforeLegacyReset, 'reset handler must not open confirm dialog during legacy read-only mode');
+    assert.equal(savedPayloads.length, payloadsBeforeLegacyReset, 'reset must not submit any request against legacy backend');
     const legacyManualTitleInput = findNodes(
       findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
       (n) => n.tagName === 'INPUT',
@@ -2687,7 +2700,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.deepEqual(
       savedPayloads[payloadsBeforeAudienceConflict].body.expectedAudience,
-      { openConversationId: 'cid_a', broadcastAll: false, recipients: ['u_init'] },
+      { openConversationId: 'cid_a', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_init'] },
       'target group switch must include expected effective audience',
     );
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_a', '409 conflict must prevent silently broadcasting to B');
@@ -3134,7 +3147,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     assert.equal(savedPayloads[payloadsBeforeClear].body.selectedPresetId, undefined, 'clear option must not send selectedPresetId');
     assert.deepEqual(
       savedPayloads[payloadsBeforeClear].body.expectedAudience,
-      { openConversationId: 'cid_custom_saved', broadcastAll: false, recipients: ['u_clear_test'] },
+      { openConversationId: 'cid_custom_saved', openConversationIdInherited: false, broadcastAll: false, recipients: ['u_clear_test'] },
       'clear option must include expectedAudience',
     );
     assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null);
@@ -3493,7 +3506,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       assert.equal(savedPayloads[payloadsBeforeExplicitPin].body.selectedPresetId, 'cid_env_default', 'persisted inherited preset must include selectedPresetId');
       assert.deepEqual(
         savedPayloads[payloadsBeforeExplicitPin].body.expectedAudience,
-        { openConversationId: 'cid_env_default', broadcastAll: false, recipients: [] },
+        { openConversationId: 'cid_env_default', openConversationIdInherited: true, broadcastAll: false, recipients: [] },
         'explicit pin must include expectedAudience',
       );
       assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_env_default', 'explicit pin must persist override into DB');
@@ -3624,6 +3637,15 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         channel: { openConversationId: null, broadcastAll: false, recipients: [] },
         templates: buildTemplatesPayload(GROUP_KEYS),
       });
+      // 先编辑一条模板草稿，随后刷新返回缺失 channelInherited 的不完整响应：
+      // 必须立即清空可写基线并禁用编辑、保存、恢复默认与发送测试；点击重新加载恢复后草稿仍保留
+      const manualTitleR30 = findNodes(
+        findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+        (n) => n.tagName === 'INPUT',
+      )[0];
+      await React.act(async () => {
+        clicks.get(manualTitleR30.getAttribute('data-change-id'))({ target: { value: '不完整刷新期间保留的模板草稿' } });
+      });
       const missingInheritedSnap = { ...toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
       delete missingInheritedSnap.channelInherited;
       customNextGroupGetData = missingInheritedSnap;
@@ -3632,9 +3654,60 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'alert' && n.textContent.includes('配置响应不完整'))[0],
         'group settings advertising channel mode without channelInherited.openConversationId must be rejected as incomplete',
       );
-      // 恢复正常加载后，验证删除非当前生效预设（备用群B）时若抽屉存在未保存草稿，确认框必须明示未保存修改将被丢弃
+      assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true, 'save must be disabled after incomplete refresh');
+      assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '恢复默认')[0].disabled, true, 'reset must be disabled after incomplete refresh');
+      assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0].disabled, true, 'test button must be disabled after incomplete refresh');
+      assert.equal(
+        findNodes(findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0], (n) => n.tagName === 'INPUT')[0].disabled,
+        true,
+        'template input must be disabled after incomplete refresh',
+      );
+      // 恢复正常加载后，模板草稿保留且编辑解锁
       await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0]);
-      await waitFor(() => getGroupPanel().textContent.includes('目标群：环境默认群'), 'recovered after missing channelInherited');
+      await waitFor(
+        () => getGroupPanel().textContent.includes('目标群：环境默认群')
+          && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+        'recovered after missing channelInherited',
+      );
+      assert.equal(
+        findNodes(findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0], (n) => n.tagName === 'INPUT')[0].value,
+        '不完整刷新期间保留的模板草稿',
+        'template draft must survive incomplete refresh and recovery',
+      );
+
+      // b) 并发钉死冲突保护：管理员 A 加载继承目标 cid_env_default，管理员 B 并发显式钉死同一 cid_env_default，
+      //    管理员 A 执行「清除目标群」必须因 openConversationIdInherited 不一致被 409 拒绝，不得静默移除新钉死覆盖
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR30PinConflict = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for inherited-vs-pinned clear conflict test',
+      );
+      await React.act(async () => {
+        clicks.get(findNodes(drawerR30PinConflict, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-select-id'))('__clear__');
+      });
+      // 另一位管理员并发显式钉死 cid_env_default（有效 ID 相同，但 DB 由 null 变为显式覆盖）
+      await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { openConversationId: 'cid_env_default' } });
+      const payloadsBeforePinConflictClear = savedPayloads.length;
+      const msgsBeforePinConflictClear = globalThis.__MSG_TEST__.messages.length;
+      await clickNode(findNodes(drawerR30PinConflict, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(
+        () => savedPayloads.length === payloadsBeforePinConflictClear + 1
+          && globalThis.__MSG_TEST__.messages.slice(msgsBeforePinConflictClear).some((m) => m.type === 'error' && m.text.includes('已被其他管理员修改')),
+        'clearing inherited target after concurrent explicit pin of same ID must be rejected with 409',
+      );
+      assert.equal(
+        savedPayloads[payloadsBeforePinConflictClear].body.expectedAudience.openConversationIdInherited,
+        true,
+        'stale clear request must carry openConversationIdInherited: true',
+      );
+      assert.equal(
+        (await getGroupCardSettings(groupDb)).channel.openConversationId,
+        'cid_env_default',
+        '409 conflict must preserve the concurrent explicit pin in DB',
+      );
+      await clickNode(findNodes(drawerR30PinConflict, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+
+      // c) 删除非当前生效预设（备用群B）时若抽屉存在未保存草稿，确认框必须明示未保存修改将被丢弃
       await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
       const drawerR29 = await waitFor(
         () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],

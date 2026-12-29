@@ -897,6 +897,11 @@ function SettingsEditor({
       if (reqId !== loadReqIdRef.current) return false;
       const nextData = data?.data;
       if (!isCompleteSettingsPayload(nextData, payloadSchema)) {
+        if (!pendingRecoveryRef.current && preLoadBaseline) {
+          pendingRecoveryRef.current = { prevBaseline: preLoadBaseline };
+        }
+        setSavedBaseline(null);
+        setLoaded(false);
         throw new Error('配置响应不完整，请刷新后重试');
       }
       const pendingRecovery = pendingRecoveryRef.current;
@@ -1044,6 +1049,7 @@ function SettingsEditor({
     if (!baseline?.channel || typeof baseline.channel !== 'object') return undefined;
     return {
       openConversationId: normalizeConversationIdForCompare(baseline.channel.openConversationId),
+      openConversationIdInherited: baseline?.channelInherited?.openConversationId === true,
       broadcastAll: Boolean(baseline.channel.broadcastAll === true),
       recipients: normalizeRecipientsForCompare(baseline.channel.recipients),
     };
@@ -1154,7 +1160,7 @@ function SettingsEditor({
   };
 
   const reset = () => {
-    if (!activeRef.current || !canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return;
+    if (!activeRef.current || !canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current || !hasRequiredPartialModes(lastSavedDataRef.current, withChannel)) return;
     let settled = false;
     const entry = { destroy: null, cancel: null };
     const cleanup = () => {
@@ -1176,7 +1182,7 @@ function SettingsEditor({
       onOk: async () => {
         cleanup();
         if (!activeRef.current || !mountedRef.current) return;
-        if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return;
+        if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current || !hasRequiredPartialModes(lastSavedDataRef.current, withChannel)) return;
         setResetting(true);
         try {
           const resp = await api(savePath, { method: 'POST', body: { reset: true } });
@@ -1589,7 +1595,7 @@ function SettingsEditor({
             </Button>
           )}
           <Button onClick={() => load()} loading={loading} disabled={saving || resetting || selectingGroup}>刷新</Button>
-          {canEdit && <Button danger loading={resetting} disabled={formBusy} onClick={reset}>恢复默认</Button>}
+          {canEdit && <Button danger loading={resetting} disabled={editorLocked} onClick={reset}>恢复默认</Button>}
           {canEdit && <Button type="primary" loading={saving} disabled={editorLocked} onClick={save}>保存</Button>}
         </Space>
       </div>

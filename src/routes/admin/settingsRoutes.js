@@ -216,6 +216,7 @@ export function registerAdminSettingsRoutes(router) {
     if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
     if (!Object.prototype.hasOwnProperty.call(val, 'openConversationId')) return false;
     if (val.openConversationId !== null && typeof val.openConversationId !== 'string') return false;
+    if (typeof val.openConversationIdInherited !== 'boolean') return false;
     if (typeof val.broadcastAll !== 'boolean') return false;
     if (!Object.prototype.hasOwnProperty.call(val, 'recipients')) return false;
     if (
