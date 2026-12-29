@@ -676,15 +676,18 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     templates: buildTemplatesPayload(GROUP_KEYS),
   });
 
-  const toFrontendGroupCard = (saved) => {
-    const ch = { ...(saved.channel || {}) };
-    if (Array.isArray(ch.recipients)) ch.recipients = ch.recipients.join(',');
-    else if (ch.recipients === null) delete ch.recipients;
-    for (const k of ['titleKey', 'contentKey', 'searchIcon', 'cardTemplateId', 'operatorUserid']) {
-      if (ch[k] === null) delete ch[k];
-    }
-    return { ...saved, channel: ch };
+  const testCfg = {
+    dingtalk: {
+      groupOpenConversationId: '',
+      groupCardOperatorUserid: 'u_operator_default',
+      groupCardBroadcastAll: false,
+      groupCardRecipients: [],
+      groupCardTitleKey: '',
+      groupCardContentKey: 'spyj_neirong',
+      groupCardSearchIcon: '',
+    },
   };
+  const toFrontendGroupCard = (saved) => buildEffectiveGroupCardSettings(testCfg, saved);
 
   globalThis.__MSG_TEST__ = {
     messages: [],
@@ -1283,6 +1286,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       deletePresetPromise6 = clicks.get(deletePresetBtn6.getAttribute('data-click-id'))();
     });
     const confirmDelete6 = globalThis.__MSG_TEST__.confirms[2];
+    assert.ok(
+      String(confirmDelete6.content).includes('立即生效') && String(confirmDelete6.content).includes('实际推送目标切换为'),
+      'deleting active preset with remaining presets must warn about immediate redirect',
+    );
     await React.act(async () => {
       confirmDelete6.onOk();
       await deletePresetPromise6;
@@ -1334,7 +1341,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await clickNode(closeDrawer7Btn);
 
     // 6) 局部写入（抽屉保存、删除预设、钉钉选群）返回不完整响应时：
-    //    a) 抽屉保存返回不完整对象，后续 GET 成功恢复时必须保留主编辑器未保存模板草稿
+    //    a) 抽屉保存返回不完整对象，首次恢复 GET 失败后通过「重新加载」重试，仍必须保留未保存模板草稿
     const manualTitleForRecovery = findNodes(
       findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
       (n) => n.tagName === 'INPUT',
@@ -1356,19 +1363,27 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       clicks.get(titleKey8.getAttribute('data-change-id'))({ target: { value: 'recovered_title_key' } });
     });
     customNextGroupPostData = { enabled: true, templates: {}, channel: {} };
+    failNextGroupGet = true;
     const saveChannelBtn8 = findNodes(drawer8, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
     await clickNode(saveChannelBtn8);
     await waitFor(
-      () => savedPayloads.length === 8 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
-      'drawer save recovered via authoritative GET',
+      () => savedPayloads.length === 8 && getGroupPanel().textContent.includes('配置未获取'),
+      'drawer save stays locked when initial recovery GET fails',
+    );
+    assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0].disabled, true);
+    const retryGroupReloadBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    await clickNode(retryGroupReloadBtn);
+    await waitFor(
+      () => !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'drawer save recovered on retry GET',
     );
     const manualTitleAfterDrawerRecovery = findNodes(
       findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
       (n) => n.tagName === 'INPUT',
     )[0];
-    assert.equal(manualTitleAfterDrawerRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete drawer save recovery');
+    assert.equal(manualTitleAfterDrawerRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive failed recovery GET and retry');
 
-    //    b) 删除预设返回不完整对象，后续 GET 成功恢复时同样必须保留未保存模板草稿
+    //    b) 删除预设：确认框必须明确提示删除生效目标群会立即切换推送目标；返回不完整响应恢复时同时保留模板草稿与抽屉内本地 recipients 编辑
     await upsertGroupCardPreset(groupDb, { name: '待删恢复群', openConversationId: 'cid_del_recover' });
     const drawerOpenBtn9 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
     await clickNode(drawerOpenBtn9);
@@ -1376,6 +1391,13 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
       'drawer opened for incomplete preset delete recovery',
     );
+    const recipients9 = findNodes(
+      findNodes(drawer9, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    await React.act(async () => {
+      clicks.get(recipients9.getAttribute('data-change-id'))({ target: { value: 'u_local_restricted' } });
+    });
     const managePresetBtn9 = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0];
     await clickNode(managePresetBtn9);
     const presetModal9 = await waitFor(
@@ -1389,6 +1411,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       deletePresetPromise9 = clicks.get(deletePresetBtn9.getAttribute('data-click-id'))();
     });
     const confirmDelete9 = globalThis.__MSG_TEST__.confirms[3];
+    assert.ok(
+      String(confirmDelete9.content).includes('立即生效') && String(confirmDelete9.content).includes('未配置状态'),
+      'deleting last active preset confirmation must warn about immediate unconfigured delivery risk',
+    );
     await React.act(async () => {
       confirmDelete9.onOk();
       await deletePresetPromise9;
@@ -1401,29 +1427,53 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
       (n) => n.tagName === 'INPUT',
     )[0];
+    const recipientsAfterDeleteRecovery = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
     assert.equal(manualTitleAfterDeleteRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete preset delete recovery');
+    assert.equal(recipientsAfterDeleteRecovery.value, 'u_local_restricted', 'drawer recipients draft must survive incomplete preset delete recovery');
+    const closePresetModal9Btn = findNodes(presetModal9, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closePresetModal9Btn);
 
-    //    c) 钉钉选群返回不完整对象 {} 且恢复 GET 也返回嵌套空结构 { enabled: true, templates: {}, channel: {} }：
-    //       不得捏造基线或解锁测试，必须保持未加载锁定态
-    const drawerOpenBtn10 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
-    await clickNode(drawerOpenBtn10);
-    const drawer10 = await waitFor(
-      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
-      'drawer opened for incomplete dingtalk preset response check',
-    );
+    //    c) 钉钉选群返回不完整对象 {} 且恢复 GET 仅缺少 channel.recipients：
+    //       必须拒绝解锁测试；随后正常重试恢复，保留模板草稿与抽屉本地 recipients 限制
     dingtalkChatQueue.push({ openConversationId: 'cid_incomplete_dd', title: '不完整响应群', chatType: 'group' });
     customNextPresetPostData = {};
-    customNextGroupGetData = { enabled: true, templates: {}, channel: {}, channelPresets: [] };
-    const pickGroupBtn10 = findNodes(drawer10, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
+    const validSnap = toFrontendGroupCard(await getGroupCardSettings(groupDb));
+    const missingRecipientsSnap = {
+      ...validSnap,
+      channel: { ...validSnap.channel },
+    };
+    delete missingRecipientsSnap.channel.recipients;
+    customNextGroupGetData = missingRecipientsSnap;
+    const pickGroupBtn10 = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
     await clickNode(pickGroupBtn10);
     await waitFor(
       () => getGroupPanel().textContent.includes('配置未获取'),
-      'incomplete dingtalk preset response and incomplete recovery GET must lock editor',
+      'group response missing only channel.recipients must be rejected and lock editor',
     );
     const testBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
     const saveBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0];
-    assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled after incomplete preset response + incomplete nested reload');
-    assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled after incomplete preset response + incomplete nested reload');
+    assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled when channel.recipients is missing');
+    assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled when channel.recipients is missing');
+    // 重试恢复成功后，抽屉内本地 recipients 限制、模板草稿及新选中的群均被保留
+    const retryAfterMissingRecipients = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    await clickNode(retryAfterMissingRecipients);
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：不完整响应群') && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'group pick recovery succeeded on retry',
+    );
+    const recipientsAfterPickRecovery = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    const manualTitleAfterPickRecovery = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(recipientsAfterPickRecovery.value, 'u_local_restricted', 'drawer recipients draft must survive incomplete dingtalk pick recovery retry');
+    assert.equal(manualTitleAfterPickRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete dingtalk pick recovery retry');
   } finally {
     try {
       await React.act(async () => {
