@@ -508,6 +508,56 @@ function GroupTestModal({ open, onClose, defaultEvent }) {
   );
 }
 
+function valuesEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+function cloneFieldValue(val) {
+  if (Array.isArray(val)) return val.map((item) => (item && typeof item === 'object' ? { ...item } : item));
+  if (val && typeof val === 'object') return { ...val };
+  return val;
+}
+
+function reconcileTemplatesAndEnabled(form, savedData, prevBaseline) {
+  if (!savedData || typeof savedData !== 'object') return;
+  const currentForm = form.getFieldsValue(true) || {};
+  if (Object.prototype.hasOwnProperty.call(savedData, 'enabled')) {
+    if (!prevBaseline || valuesEqual(currentForm.enabled, prevBaseline.enabled)) {
+      form.setFieldValue('enabled', savedData.enabled);
+    }
+  }
+  if (savedData.templates && typeof savedData.templates === 'object') {
+    const curTemplates = currentForm.templates && typeof currentForm.templates === 'object' ? currentForm.templates : {};
+    const prevTemplates = prevBaseline?.templates && typeof prevBaseline.templates === 'object' ? prevBaseline.templates : {};
+    const nextTemplates = { ...curTemplates };
+    for (const [tplKey, savedTpl] of Object.entries(savedData.templates)) {
+      if (!savedTpl || typeof savedTpl !== 'object') continue;
+      const curTpl = curTemplates[tplKey] && typeof curTemplates[tplKey] === 'object' ? curTemplates[tplKey] : {};
+      const prevTpl = prevTemplates[tplKey] && typeof prevTemplates[tplKey] === 'object' ? prevTemplates[tplKey] : {};
+      const reconciledTpl = {};
+      const fieldKeys = new Set([...Object.keys(savedTpl), ...Object.keys(curTpl), ...Object.keys(prevTpl)]);
+      for (const field of fieldKeys) {
+        const locallyEdited = Boolean(prevBaseline) && !valuesEqual(curTpl[field], prevTpl[field]);
+        if (locallyEdited) {
+          if (Object.prototype.hasOwnProperty.call(curTpl, field)) {
+            reconciledTpl[field] = cloneFieldValue(curTpl[field]);
+          }
+        } else if (Object.prototype.hasOwnProperty.call(savedTpl, field)) {
+          reconciledTpl[field] = cloneFieldValue(savedTpl[field]);
+        }
+      }
+      nextTemplates[tplKey] = reconciledTpl;
+    }
+    form.setFieldValue('templates', nextTemplates);
+  }
+}
+
 function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, { keepLocalConversationId = false } = {}) {
   const next = { ...(savedChannel || {}) };
   if (!backupChannel) return next;
@@ -557,6 +607,27 @@ function SettingsEditor({
   const selectingGroupRef = useRef(false);
   const lastSavedDataRef = useRef(null);
   const channelBackupRef = useRef(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const mountedRef = useRef(true);
+  const pendingConfirmsRef = useRef(new Set());
+
+  const dismissPendingConfirms = () => {
+    const entries = Array.from(pendingConfirmsRef.current);
+    pendingConfirmsRef.current.clear();
+    for (const entry of entries) {
+      try { entry.destroy?.(); } catch {}
+      try { entry.cancel?.(); } catch {}
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dismissPendingConfirms();
+    };
+  }, []);
 
   const watchedTemplates = Form.useWatch('templates', form);
   const watchedEnabled = Form.useWatch('enabled', form);
@@ -640,6 +711,7 @@ function SettingsEditor({
 
   useEffect(() => {
     if (active) return;
+    dismissPendingConfirms();
     setTestModalOpen(false);
     if (savingRef.current || selectingGroupRef.current) return;
     setPresetManagerOpen(false);
@@ -711,8 +783,10 @@ function SettingsEditor({
         channelPresetsEmpty: channelPresets.length === 0,
         channel: nextChannel,
       };
+      const prevBaseline = lastSavedDataRef.current;
       const saved = await api(savePath, { method: 'POST', body: payload });
       const savedData = (saved?.data && typeof saved.data === 'object') ? saved.data : payload;
+      reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
       lastSavedDataRef.current = savedData;
       const savedChannel = { ...(savedData.channel || nextChannel) };
       const presets = normalizeChannelPresets(savedData.channelPresets, savedChannel.openConversationId, savedData.channelPresetsEmpty === true);
@@ -734,17 +808,31 @@ function SettingsEditor({
   };
 
   const reset = () => {
-    if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return;
-    modal.confirm({
+    if (!activeRef.current || !canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return;
+    let settled = false;
+    const entry = { destroy: null, cancel: null };
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      pendingConfirmsRef.current.delete(entry);
+    };
+    const handle = modal.confirm({
       title: `恢复「${title}」默认配置？`,
       content: '将还原所有模板文案为系统默认版本。',
       okText: '确认恢复',
       okButtonProps: { danger: true },
       cancelText: '取消',
+      onCancel: () => {
+        cleanup();
+      },
       onOk: async () => {
+        cleanup();
+        if (!activeRef.current || !mountedRef.current) return;
+        if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return;
         setResetting(true);
         try {
           const resp = await api(savePath, { method: 'POST', body: { reset: true } });
+          if (!mountedRef.current) return;
           if (resp?.data && typeof resp.data === 'object') {
             applyLoadedConfig(resp.data);
           } else {
@@ -754,12 +842,14 @@ function SettingsEditor({
           message.success('已恢复默认');
           await load({ allowDuringWrite: true });
         } catch (err) {
-          message.error(err?.message || '恢复默认失败');
+          if (mountedRef.current) message.error(err?.message || '恢复默认失败');
         } finally {
-          setResetting(false);
+          if (mountedRef.current) setResetting(false);
         }
       },
     });
+    entry.destroy = () => handle?.destroy?.();
+    if (!settled) pendingConfirmsRef.current.add(entry);
   };
 
   const selectChannelPreset = (value) => {
@@ -783,8 +873,10 @@ function SettingsEditor({
     if (nextPersistedChannelId !== undefined) {
       basePayload.channel.openConversationId = nextPersistedChannelId || null;
     }
+    const prevBaseline = lastSavedDataRef.current;
     const saved = await api(savePath, { method: 'POST', body: basePayload });
     const savedData = (saved?.data && typeof saved.data === 'object') ? saved.data : basePayload;
+    reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
     lastSavedDataRef.current = savedData;
     const savedChannelId = String(savedData?.channel?.openConversationId || '').trim();
     const savedChannel = { ...(savedData?.channel || {}), openConversationId: savedChannelId || null };
@@ -817,19 +909,30 @@ function SettingsEditor({
   };
 
   const removeChannelPreset = async (preset) => {
-    if (editorLocked || selectingGroupRef.current || savingRef.current) return;
+    if (!activeRef.current || editorLocked || selectingGroupRef.current || savingRef.current) return;
     const ok = await new Promise((resolve) => {
-      modal.confirm({
+      let settled = false;
+      const entry = { destroy: null, cancel: null };
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        pendingConfirmsRef.current.delete(entry);
+        resolve(val);
+      };
+      entry.cancel = () => finish(false);
+      const handle = modal.confirm({
         title: '删除群预设？',
         content: `删除“${preset.name}”后不会删除钉钉群，只会从后台预设列表移除。`,
         okText: '删除',
         cancelText: '取消',
         okButtonProps: { danger: true },
-        onOk: () => resolve(true),
-        onCancel: () => resolve(false),
+        onOk: () => finish(Boolean(activeRef.current && mountedRef.current)),
+        onCancel: () => finish(false),
       });
+      entry.destroy = () => handle?.destroy?.();
+      if (!settled) pendingConfirmsRef.current.add(entry);
     });
-    if (!ok || editorLocked || selectingGroupRef.current || savingRef.current) return;
+    if (!ok || !activeRef.current || !mountedRef.current || editorLocked || selectingGroupRef.current || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     try {
@@ -906,10 +1009,11 @@ function SettingsEditor({
           memberCount: conversationMeta.memberCount || conversationMeta.membersCount || conversationMeta.userCount || null,
         },
       });
+      const prevBaseline = lastSavedDataRef.current;
       const savedPresetData = (data?.data && typeof data.data === 'object') ? data.data : null;
       const savedChannelId = savedPresetData?.channel?.openConversationId || conversation.openConversationId;
       const savedChannel = {
-        ...(savedPresetData?.channel || lastSavedDataRef.current?.channel || {}),
+        ...(savedPresetData?.channel || prevBaseline?.channel || {}),
         openConversationId: savedChannelId || null,
       };
       const nextPresets = normalizeChannelPresets(savedPresetData?.channelPresets, savedChannelId, savedPresetData?.channelPresetsEmpty === true);
@@ -920,14 +1024,17 @@ function SettingsEditor({
         channelBackupRef.current?.channel || null,
         { keepLocalConversationId: false },
       );
+      if (savedPresetData) {
+        reconcileTemplatesAndEnabled(form, savedPresetData, prevBaseline);
+      }
       setChannelPresets(nextPresets);
       setSelectedChannelPreset(matchedPreset);
       form.setFieldValue('channel', nextChannel);
       if (savedPresetData) {
         lastSavedDataRef.current = savedPresetData;
-      } else if (lastSavedDataRef.current) {
+      } else if (prevBaseline) {
         lastSavedDataRef.current = {
-          ...lastSavedDataRef.current,
+          ...prevBaseline,
           channelPresets: nextPresets,
           channelPresetsEmpty: nextPresets.length === 0,
           channel: { ...savedChannel },

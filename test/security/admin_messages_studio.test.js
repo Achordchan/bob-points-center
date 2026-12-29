@@ -300,7 +300,16 @@ function createHarnessPlugin() {
                 info: (m) => globalThis.__MSG_TEST__.messages.push({ type: 'info', text: m }),
                 loading: () => () => {},
               },
-              modal: { confirm: () => {}, info: () => {}, error: () => {} },
+              modal: {
+                confirm: (cfg) => {
+                  const rec = { ...cfg, destroyed: false };
+                  rec.destroy = () => { rec.destroyed = true; };
+                  globalThis.__MSG_TEST__.confirms.push(rec);
+                  return { destroy: rec.destroy };
+                },
+                info: () => {},
+                error: () => {},
+              },
             }),
           };
           export const Button = ({ children, onClick, disabled, loading }) => {
@@ -415,6 +424,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
 
   globalThis.__MSG_TEST__ = {
     messages: [],
+    confirms: [],
     dingtalk: {
       isClient: true,
       nextChat: () => dingtalkChatQueue.shift(),
@@ -727,25 +737,33 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       clicks.get(titleKeyInput4.getAttribute('data-change-id'))({ target: { value: 'cancel_me_key' } });
     });
     dingtalkChatQueue.push({ openConversationId: 'cid_picked_2', title: '二号钉钉群', chatType: 'group' });
+    const newerServerTemplates = buildTemplatesPayload(GROUP_KEYS);
+    newerServerTemplates.mall_open.title = '其他管理员更新的开市标题';
     presetResponseQueue.push({
-      enabled: true,
+      enabled: false,
       channelPresets: [
         { name: 'BOB大群', openConversationId: 'cid_main' },
         { name: '二号钉钉群', openConversationId: 'cid_picked_2' },
       ],
       channel: { openConversationId: 'cid_picked_2', broadcastAll: false, recipients: 'u_admin3', titleKey: 'local_title_key' },
-      templates: buildTemplatesPayload(GROUP_KEYS),
+      templates: newerServerTemplates,
     });
     const pickGroupBtn4 = findNodes(drawer4, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
     await clickNode(pickGroupBtn4);
     await waitFor(() => getGroupPanel().textContent.includes('目标群：二号钉钉群'), 'second picked dingtalk group applied');
-    // 4) 同时打开群测试弹窗/保留抽屉打开，通过 initialTab 置空切回 notify Tab：应自动关闭浮层、回滚抽屉草稿且保留模板草稿
+    // 4) 同时打开群测试弹窗、恢复默认确认弹窗并保留抽屉打开，通过 initialTab 置空切回 notify Tab：
+    //    应自动关闭浮层、销毁未决确认弹窗、回滚抽屉草稿，且保留未保存模板草稿与服务端最新未编辑模板/全局开关
     const groupTestBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试' && !n.disabled)[0];
     await clickNode(groupTestBtn);
     await waitFor(
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '发送群卡片测试')[0],
       'group test modal opened',
     );
+    const groupResetBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '恢复默认' && !n.disabled)[0];
+    await clickNode(groupResetBtn);
+    assert.equal(globalThis.__MSG_TEST__.confirms.length, 1, 'reset confirm dialog opened');
+    const resetConfirm = globalThis.__MSG_TEST__.confirms[0];
+    assert.equal(resetConfirm.destroyed, false);
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: '' }));
     });
@@ -758,7 +776,14 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         && findNodes(container, (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
       'group modal and drawer closed when group tab becomes inactive',
     );
-    // 切回 group Tab：未保存的模板草稿仍保留，抽屉未提交修改已回滚为最新服务端基线（recipients=u_admin3, titleKey=local_title_key）
+    assert.equal(resetConfirm.destroyed, true, 'reset confirm dialog must be destroyed when group tab becomes inactive');
+    // 即使残留的 reset confirm 回调被误触，也不得对非激活 Tab 执行恢复默认
+    await React.act(async () => {
+      await resetConfirm.onOk?.();
+    });
+    assert.equal(savedPayloads.length, 4, 'inactive reset confirm callback must not post reset request');
+
+    // 切回 group Tab：再测预设删除确认弹窗在切走 Tab 时自动销毁并按取消结束
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: 'group' }));
     });
@@ -766,14 +791,52 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'group')[0],
       'switched back to group tab',
     );
+    const drawerOpenBtn5 = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenBtn5);
+    const drawer5 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for preset delete confirm test',
+    );
+    const managePresetBtn = findNodes(drawer5, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0];
+    await clickNode(managePresetBtn);
+    const presetModal = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+      'preset manager modal opened',
+    );
+    const deletePresetBtn = findNodes(presetModal, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0];
+    let pendingDeletePromise;
+    await React.act(async () => {
+      pendingDeletePromise = clicks.get(deletePresetBtn.getAttribute('data-click-id'))();
+    });
+    assert.equal(globalThis.__MSG_TEST__.confirms.length, 2, 'preset delete confirm dialog opened');
+    const deleteConfirm = globalThis.__MSG_TEST__.confirms[1];
+    assert.equal(deleteConfirm.destroyed, false);
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: '' }));
+    });
+    await pendingDeletePromise;
+    assert.equal(deleteConfirm.destroyed, true, 'preset delete confirm dialog must be destroyed on tab switch');
+    assert.equal(savedPayloads.length, 4, 'dismissed preset delete confirm must resolve as cancelled without saving');
+
+    // 再次切回 group Tab：未保存的模板草稿仍保留，未编辑的 mall_open 模板与全局 enabled 已合并服务端最新值，抽屉未提交修改已回滚
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'tabs' && n.getAttribute('data-active-tab') === 'group')[0],
+      'switched back to group tab after confirm dismissal',
+    );
     const manualTitleRetained = findNodes(
       findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
       (n) => n.tagName === 'INPUT',
     )[0];
-    assert.equal(manualTitleRetained.value, '未保存草稿标题', 'template draft must survive tab switch');
+    assert.equal(manualTitleRetained.value, '未保存草稿标题', 'template draft must survive tab switch and preset reconciliation');
     const saveGroupAfterBack = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
     await clickNode(saveGroupAfterBack);
     await waitFor(() => savedPayloads.length === 5, 'group saved after switching back');
+    assert.equal(savedPayloads[4].body.enabled, false, 'untouched global enabled must preserve newer server value after group selection');
+    assert.equal(savedPayloads[4].body.templates.mall_open.title, '其他管理员更新的开市标题', 'untouched template must preserve newer server value after group selection');
+    assert.equal(savedPayloads[4].body.templates.manual.title, '未保存草稿标题', 'locally edited template draft must be submitted');
     assert.equal(savedPayloads[4].body.channel.openConversationId, 'cid_picked_2');
     assert.equal(savedPayloads[4].body.channel.recipients, 'u_admin3', 'rollback after pick must restore latest server recipients');
     assert.equal(savedPayloads[4].body.channel.titleKey, 'local_title_key', 'rollback after pick must discard unconfirmed drawer titleKey edit');
