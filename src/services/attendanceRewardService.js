@@ -470,7 +470,7 @@ async function resolveAttendanceDisplayName(db, cfg, userid) {
   return profile.name || '';
 }
 
-async function handleAttendanceRecord(
+export async function handleAttendanceRecord(
   db,
   cfg,
   settings,
@@ -525,6 +525,8 @@ async function handleAttendanceRecord(
   const departmentAwareSettings = await expandAttendanceDepartmentSettings(cfg, settings);
 
   const result = await db.transaction(async (tx) => {
+    // 与历史回填保持同一锁序：先拿工作日 advisory lock，再锁打卡行，避免和 seed 并发时死锁。
+    await lockAttendanceRewardSlot(tx, normalized);
     const existing = await ensureAttendanceRewardRow(tx, normalized, { eventSource });
     // 重判已有记录时保留先前已核验落库的 source_type / time_result / check_type（如 APPROVE / NotSigned / OffDuty），
     // 防止后续不带来源或类型元数据的事件覆盖或绕过已确认的拦截。
@@ -576,7 +578,7 @@ async function handleAttendanceRecord(
 
     const eligibility = isOnDutyEligible(effectiveNormalized, settings);
     const deptEligibility = isAttendanceDepartmentAllowed(userProfile, departmentAwareSettings);
-    let slotLocked = false;
+    let slotLocked = true;
 
     // 此前已处于 deferred_stream_source_check 且本次仍缺少权威 source_type：
     // 若部门命中且已由新元数据明确判定为终态拒绝（如 NotSigned / OffDuty），直接放行到下方落盘终态跳过；
@@ -1148,23 +1150,51 @@ function auditSeedPriority(status, skipReason) {
   return 2; // 终态跳过（如 skipped_approve_source / skipped_late_offset / skipped_late 等）
 }
 
-function auditSeedIsNewer(incoming, prev) {
-  const incomingTs = Number(incoming?.audit_created_at || 0);
-  const prevTs = Number(prev?.audit_created_at || 0);
-  if (incomingTs !== prevTs) return incomingTs > prevTs;
-  return Number(incoming?.audit_id || 0) >= Number(prev?.audit_id || 0);
+function seedFieldIsNewer(nextTs, nextId, prevTs, prevId) {
+  if (Number(nextTs || 0) !== Number(prevTs || 0)) return Number(nextTs || 0) > Number(prevTs || 0);
+  return Number(nextId || 0) >= Number(prevId || 0);
+}
+
+function mergeSeedField(prevValue, prevTs, prevId, nextValue, nextTs, nextId) {
+  const incoming = String(nextValue || '');
+  const existing = String(prevValue || '');
+  if (!incoming) return { value: existing, ts: Number(prevTs || 0), id: Number(prevId || 0) };
+  if (!existing || seedFieldIsNewer(nextTs, nextId, prevTs, prevId)) {
+    return { value: incoming, ts: Number(nextTs || 0), id: Number(nextId || 0) };
+  }
+  return { value: existing, ts: Number(prevTs || 0), id: Number(prevId || 0) };
+}
+
+function seedFieldStamp(candidate, field) {
+  const value = String(candidate?.[field] || '');
+  if (!value) return { ts: 0, id: 0 };
+  return {
+    ts: Number(candidate?.[`${field}_audit_created_at`] || candidate?.audit_created_at || 0),
+    id: Number(candidate?.[`${field}_audit_id`] || candidate?.audit_id || 0),
+  };
 }
 
 function mergeSeedMetadata(prev, incoming) {
-  const newer = auditSeedIsNewer(incoming, prev);
-  const primary = newer ? incoming : prev;
-  const secondary = newer ? prev : incoming;
+  const incomingTs = Number(incoming?.audit_created_at || 0);
+  const incomingId = Number(incoming?.audit_id || 0);
+  const checkStamp = seedFieldStamp(prev, 'check_type');
+  const sourceStamp = seedFieldStamp(prev, 'source_type');
+  const timeStamp = seedFieldStamp(prev, 'time_result');
+  const check = mergeSeedField(prev.check_type, checkStamp.ts, checkStamp.id, incoming.check_type, incomingTs, incomingId);
+  const source = mergeSeedField(prev.source_type, sourceStamp.ts, sourceStamp.id, incoming.source_type, incomingTs, incomingId);
+  const time = mergeSeedField(prev.time_result, timeStamp.ts, timeStamp.id, incoming.time_result, incomingTs, incomingId);
   return {
-    check_type: primary.check_type || secondary.check_type,
-    source_type: primary.source_type || secondary.source_type,
-    time_result: primary.time_result || secondary.time_result,
-    audit_created_at: primary.audit_created_at || secondary.audit_created_at || 0,
-    audit_id: primary.audit_id || secondary.audit_id || 0,
+    check_type: check.value,
+    source_type: source.value,
+    time_result: time.value,
+    check_type_audit_created_at: check.ts,
+    check_type_audit_id: check.id,
+    source_type_audit_created_at: source.ts,
+    source_type_audit_id: source.id,
+    time_result_audit_created_at: time.ts,
+    time_result_audit_id: time.id,
+    audit_created_at: Math.max(Number(prev.audit_created_at || 0), incomingTs),
+    audit_id: incomingTs >= Number(prev.audit_created_at || 0) ? incomingId : Number(prev.audit_id || 0),
   };
 }
 
@@ -1173,7 +1203,14 @@ function mergeSeedCandidate(map, key, incoming, misdatedWorkDate = '') {
   if (!prev) {
     const misdatedWorkDates = new Set();
     if (misdatedWorkDate) misdatedWorkDates.add(misdatedWorkDate);
-    map.set(key, { ...incoming, misdatedWorkDates });
+    const seeded = mergeSeedMetadata({
+      check_type: '',
+      source_type: '',
+      time_result: '',
+      audit_created_at: 0,
+      audit_id: 0,
+    }, incoming);
+    map.set(key, { ...incoming, ...seeded, misdatedWorkDates });
     return;
   }
   if (misdatedWorkDate) prev.misdatedWorkDates.add(misdatedWorkDate);
@@ -1319,7 +1356,11 @@ async function deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate }) 
     : (fn) => db.transaction(fn);
   await runInTx(async (tx) => {
     if (typeof tx?.exec === 'function') {
-      await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: misdatedWorkDate });
+      const lockDates = [...new Set([effectiveWorkDate, misdatedWorkDate].filter(Boolean))].sort();
+      for (const workDate of lockDates) {
+        // eslint-disable-next-line no-await-in-loop
+        await lockAttendanceRewardSlot(tx, { userid: candidate.userid, work_date: workDate });
+      }
     }
     // 必须先确认真实工作日的记录已正确落盘（奖励记录须确认为 rewarded），再删除错日 historical 副本。
     const confirmed = await confirmCorrectWorkDateRecord(tx, candidate);
@@ -1432,7 +1473,7 @@ async function scanSeedAuditPages(db, { sql, paramsForPage, limit, onRows }) {
   }
 }
 
-async function persistSeedCandidate(db, candidate, maxPerDay) {
+async function persistSeedCandidate(db, candidate) {
   const lockDates = [...new Set([candidate.work_date, ...candidate.misdatedWorkDates].filter(Boolean))].sort();
   const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
   await runInTx(async (tx) => {
@@ -1443,23 +1484,6 @@ async function persistSeedCandidate(db, candidate, maxPerDay) {
       }
     }
     await upsertSeedCandidate(tx, candidate);
-    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
-      // eslint-disable-next-line no-await-in-loop
-      await deleteMisdatedHistoricalRow(tx, { candidate, misdatedWorkDate });
-    }
-    await restoreMaxPerDayIfSlotFree(tx, {
-      userid: candidate.userid,
-      workDate: candidate.work_date,
-      maxPerDay,
-    });
-    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
-      // eslint-disable-next-line no-await-in-loop
-      await restoreMaxPerDayIfSlotFree(tx, {
-        userid: candidate.userid,
-        workDate: misdatedWorkDate,
-        maxPerDay,
-      });
-    }
   });
 }
 
@@ -1542,53 +1566,67 @@ export async function seedAttendanceRewardRecordsFromAudit(db, { date, pageSize 
     },
   });
 
-  for (const punch of discoveredPunches.values()) {
-    const checkTimeText = String(punch.checkTimeMs);
-    // eslint-disable-next-line no-await-in-loop
+  if (discoveredPunches.size > 0) {
     await scanSeedAuditPages(db, {
       sql: `SELECT id, actor_id, actor_name, event_type, message, payload, created_at
            FROM audit_logs
           WHERE event_type IN ('attendance_reward', 'attendance_skip', 'attendance_test_passed')
-            AND (actor_id = ? OR payload LIKE ?)
+            AND created_at >= ?
             AND id > ?
-            AND (
-              payload LIKE ?
-              OR payload LIKE ?
-              OR payload LIKE ?
-              OR payload LIKE ?
-            )
           ORDER BY id ASC
           LIMIT ?`,
       limit,
-      paramsForPage: (lastId, pageLimit) => [
-        punch.userid,
-        `%"userid":"${punch.userid}"%`,
-        lastId,
-        `%"checkTimeMs":${checkTimeText},%`,
-        `%"checkTimeMs":${checkTimeText}}%`,
-        `%"checkTimeMs": ${checkTimeText},%`,
-        `%"checkTimeMs": ${checkTimeText}}%`,
-        pageLimit,
-      ],
+      paramsForPage: (lastId, pageLimit) => [lowerBoundTs, lastId, pageLimit],
       onRows: (auditRows) => {
         for (const row of auditRows) {
           const parsed = parseSeedAuditRow(row);
           if (!parsed) continue;
-          if (parsed.userid !== punch.userid || parsed.checkTimeMs !== punch.checkTimeMs) continue;
+          if (!discoveredPunches.has(`${parsed.userid}:${parsed.checkTimeMs}`)) continue;
           ingestParsed(parsed, { allowExistingPunch: true });
         }
       },
     });
   }
 
-  for (const candidate of candidatesByKey.values()) {
+  const allCandidates = [...candidatesByKey.values(), ...misdatedCandidatesByKey.values()];
+  for (const candidate of allCandidates) {
     // eslint-disable-next-line no-await-in-loop
-    await persistSeedCandidate(db, candidate, maxPerDay);
+    await persistSeedCandidate(db, candidate);
   }
 
-  for (const candidate of misdatedCandidatesByKey.values()) {
+  for (const candidate of allCandidates) {
+    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
+      // eslint-disable-next-line no-await-in-loop
+      await deleteMisdatedHistoricalRow(db, { candidate, misdatedWorkDate });
+    }
+  }
+
+  const reopenSlots = new Map();
+  for (const candidate of allCandidates) {
+    reopenSlots.set(`${candidate.userid}:${candidate.work_date}`, {
+      userid: candidate.userid,
+      workDate: candidate.work_date,
+    });
+    for (const misdatedWorkDate of candidate.misdatedWorkDates) {
+      reopenSlots.set(`${candidate.userid}:${misdatedWorkDate}`, {
+        userid: candidate.userid,
+        workDate: misdatedWorkDate,
+      });
+    }
+  }
+  for (const slot of reopenSlots.values()) {
+    const runInTx = typeof db?.transaction === 'function' ? (fn) => db.transaction(fn) : (fn) => fn(db);
     // eslint-disable-next-line no-await-in-loop
-    await persistSeedCandidate(db, candidate, maxPerDay);
+    await runInTx(async (tx) => {
+      if (typeof tx?.exec === 'function') {
+        await lockAttendanceRewardSlot(tx, { userid: slot.userid, work_date: slot.workDate });
+      }
+      await restoreMaxPerDayIfSlotFree(tx, {
+        userid: slot.userid,
+        workDate: slot.workDate,
+        maxPerDay,
+      });
+    });
   }
 }
 
