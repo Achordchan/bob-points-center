@@ -17,6 +17,7 @@ import {
   toPublicDingtalkConnectionSettings,
   saveGroupCardSettings,
   saveNotifySettings,
+  upsertGroupCardPreset,
 } from '../../services/systemSettings.js';
 import {
   ExternalAuthError,
@@ -215,21 +216,9 @@ export function registerAdminSettingsRoutes(router) {
     }
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const openConversationId = incomingOpenConversationId;
-      const current = await getGroupCardSettings(db);
-      const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
-      const nextPresets = [
-        { name, openConversationId },
-        ...oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== openConversationId),
-      ];
-      const saved = await saveGroupCardSettings(db, {
-        ...current,
-        channelPresets: nextPresets,
-        channelPresetsEmpty: false,
-        channel: {
-          ...(current?.channel || {}),
-          openConversationId,
-        },
+      const saved = await upsertGroupCardPreset(db, {
+        name,
+        openConversationId: incomingOpenConversationId,
       });
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });

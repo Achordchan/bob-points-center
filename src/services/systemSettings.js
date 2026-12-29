@@ -422,9 +422,11 @@ export function normalizeGroupCardSettings(input) {
   };
 }
 
-export async function getGroupCardSettings(db) {
-  if (!db) return getDefaultGroupCardSettings();
-  const row = await db.get('SELECT value FROM system_settings WHERE key = ? LIMIT 1', ['group_card_settings']);
+async function readGroupCardSettingsRow(tx, { forUpdate = false } = {}) {
+  const sql = forUpdate
+    ? 'SELECT value FROM system_settings WHERE key = ? LIMIT 1 FOR UPDATE'
+    : 'SELECT value FROM system_settings WHERE key = ? LIMIT 1';
+  const row = await tx.get(sql, ['group_card_settings']);
   if (!row?.value) return getDefaultGroupCardSettings();
   try {
     const parsed = JSON.parse(String(row.value));
@@ -434,16 +436,102 @@ export async function getGroupCardSettings(db) {
   }
 }
 
-export async function saveGroupCardSettings(db, input) {
-  if (!db) return getDefaultGroupCardSettings();
-  const normalized = input?.reset === true
-    ? getDefaultGroupCardSettings()
-    : normalizeGroupCardSettings(input);
-  await db.exec(
+async function writeGroupCardSettingsRow(tx, normalized) {
+  await tx.exec(
     'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()',
     ['group_card_settings', JSON.stringify(normalized)],
   );
   return normalized;
+}
+
+async function updateGroupCardSettingsAtomically(db, updater) {
+  if (!db) return getDefaultGroupCardSettings();
+  const run = async (tx, locked) => {
+    if (locked) {
+      await tx.exec(
+        'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO NOTHING',
+        ['group_card_settings', JSON.stringify(getDefaultGroupCardSettings())],
+      );
+    }
+    const current = await readGroupCardSettingsRow(tx, { forUpdate: locked });
+    const nextInput = await updater(current);
+    if (!nextInput) return current;
+    const normalized = normalizeGroupCardSettings(nextInput);
+    return writeGroupCardSettingsRow(tx, normalized);
+  };
+  if (typeof db.transaction === 'function') {
+    return db.transaction((tx) => run(tx, true));
+  }
+  return run(db, false);
+}
+
+export async function getGroupCardSettings(db) {
+  if (!db) return getDefaultGroupCardSettings();
+  return readGroupCardSettingsRow(db, { forUpdate: false });
+}
+
+export async function upsertGroupCardPreset(db, { name, openConversationId }) {
+  const presetName = String(name || '').trim();
+  const convId = String(openConversationId || '').trim();
+  if (!presetName || !convId) {
+    throw new Error('missing preset name or openConversationId');
+  }
+  return updateGroupCardSettingsAtomically(db, (current) => {
+    const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
+    const nextPresets = [
+      { name: presetName, openConversationId: convId },
+      ...oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== convId),
+    ];
+    return {
+      ...current,
+      channelPresets: nextPresets,
+      channelPresetsEmpty: false,
+      channel: {
+        ...(current?.channel || {}),
+        openConversationId: convId,
+      },
+    };
+  });
+}
+
+export async function saveGroupCardSettings(db, input) {
+  if (!db) return getDefaultGroupCardSettings();
+  const mode = String(input?.mode || '').trim();
+  if (mode === 'channel') {
+    const patch = input?.channel && typeof input.channel === 'object' ? input.channel : {};
+    return updateGroupCardSettingsAtomically(db, (current) => ({
+      ...current,
+      channel: {
+        ...(current?.channel || {}),
+        ...patch,
+      },
+    }));
+  }
+  if (mode === 'delete_preset') {
+    const targetId = String(input?.openConversationId || '').trim();
+    return updateGroupCardSettingsAtomically(db, (current) => {
+      if (!targetId) return null;
+      const oldPresets = Array.isArray(current?.channelPresets) ? current.channelPresets : [];
+      const nextPresets = oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== targetId);
+      const persistedChannelId = String(current?.channel?.openConversationId || '').trim();
+      const nextChannelId = persistedChannelId === targetId
+        ? (nextPresets[0]?.openConversationId || null)
+        : (current?.channel?.openConversationId ?? null);
+      return {
+        ...current,
+        channelPresets: nextPresets,
+        channelPresetsEmpty: nextPresets.length === 0,
+        channel: {
+          ...(current?.channel || {}),
+          openConversationId: nextChannelId,
+        },
+      };
+    });
+  }
+  const normalized = input?.reset === true
+    ? getDefaultGroupCardSettings()
+    : normalizeGroupCardSettings(input);
+  return writeGroupCardSettingsRow(db, normalized);
 }
 
 // ─── 钉钉连接设置 ────────────────────────────────────────────────────────────
