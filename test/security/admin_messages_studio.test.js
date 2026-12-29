@@ -3073,6 +3073,81 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       0,
       'failed recipient search must keep stale options cleared',
     );
+
+    // 17) 显式清除目标群选项（__clear__）：
+    //     a) 已保存自定义目标群时，选择「清除目标群（恢复默认 / 未配置）」提交 openConversationId: null 与 expectedAudience，
+    //        无环境变量默认群时变为「未配置」
+    await React.act(async () => {
+      root.render(React.createElement(Messages, { me, initialTab: 'group' }));
+    });
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [{ name: '群A', openConversationId: 'cid_a' }],
+      channel: { openConversationId: 'cid_custom_saved', broadcastAll: false, recipients: ['u_clear_test'] },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+    await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded saved custom target for clear test');
+    await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+    const drawerR23 = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for explicit clear target test',
+    );
+    const presetSelectR23 = findNodes(drawerR23, (n) => n.getAttribute('data-testid') === 'select')[0];
+    await React.act(async () => {
+      clicks.get(presetSelectR23.getAttribute('data-change-id'))('__clear__');
+    });
+    const payloadsBeforeClear = savedPayloads.length;
+    await clickNode(findNodes(drawerR23, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(
+      () => savedPayloads.length === payloadsBeforeClear + 1
+        && findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true').length === 0,
+      'explicit clear target saved and closed drawer',
+    );
+    assert.deepEqual(savedPayloads[payloadsBeforeClear].body.channel, { openConversationId: null }, 'clear option must submit openConversationId: null');
+    assert.equal(savedPayloads[payloadsBeforeClear].body.selectedPresetId, undefined, 'clear option must not send selectedPresetId');
+    assert.deepEqual(
+      savedPayloads[payloadsBeforeClear].body.expectedAudience,
+      { openConversationId: 'cid_custom_saved', broadcastAll: false, recipients: ['u_clear_test'] },
+      'clear option must include expectedAudience',
+    );
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null);
+    assert.ok(getGroupPanel().textContent.includes('目标群：未配置'), 'effective destination must display 未配置 after clearing without env fallback');
+
+    //     b) 配置了环境变量默认群时，清除自定义覆盖后自动回退并展示环境变量生效目标群
+    testCfg.dingtalk.groupOpenConversationId = 'cid_env_default';
+    groupFallbackOpenConversationId = 'cid_env_default';
+    try {
+      await saveGroupCardSettings(groupDb, {
+        enabled: true,
+        channelPresets: [
+          { name: '环境默认群', openConversationId: 'cid_env_default' },
+          { name: '群A', openConversationId: 'cid_a' },
+        ],
+        channel: { openConversationId: 'cid_custom_override', broadcastAll: false, recipients: ['u_clear_test'] },
+        templates: buildTemplatesPayload(GROUP_KEYS),
+      });
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0]);
+      await waitFor(() => getGroupPanel().textContent.includes('目标群：当前配置群'), 'loaded custom override with env fallback');
+      await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
+      const drawerR23b = await waitFor(
+        () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+        'drawer opened for env-fallback revert test',
+      );
+      await React.act(async () => {
+        clicks.get(findNodes(drawerR23b, (n) => n.getAttribute('data-testid') === 'select')[0].getAttribute('data-change-id'))('__clear__');
+      });
+      const payloadsBeforeEnvRevert = savedPayloads.length;
+      await clickNode(findNodes(drawerR23b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+      await waitFor(
+        () => savedPayloads.length === payloadsBeforeEnvRevert + 1 && getGroupPanel().textContent.includes('目标群：环境默认群'),
+        'clearing override must revert to and display env-configured default group',
+      );
+      assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, null, 'DB override must be cleared to null');
+    } finally {
+      testCfg.dingtalk.groupOpenConversationId = '';
+      groupFallbackOpenConversationId = '';
+    }
   } finally {
     try {
       await React.act(async () => {

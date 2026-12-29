@@ -67,6 +67,7 @@ const defaultGroupConversationPresets = [
 ];
 
 const CUSTOM_CHANNEL_PRESET = '__custom__';
+const CLEAR_CHANNEL_PRESET = '__clear__';
 
 const variableDescriptions = {
   name: '用户姓名',
@@ -129,6 +130,7 @@ function buildConversationPresetOptions(presets) {
   return [
     ...items.map((item) => ({ label: item.name, value: item.openConversationId })),
     { label: '自定义群', value: CUSTOM_CHANNEL_PRESET },
+    { label: '清除目标群（恢复默认 / 未配置）', value: CLEAR_CHANNEL_PRESET },
   ];
 }
 
@@ -914,7 +916,9 @@ function SettingsEditor({
       && !presets.some((item) => item.openConversationId === deletedPresetId);
     const deletedDraftTarget = presetActuallyDeleted
       && (draftChannelId === deletedPresetId || selectedChannelPreset === deletedPresetId);
-    const isNamedPresetDraft = Boolean(selectedChannelPreset) && selectedChannelPreset !== CUSTOM_CHANNEL_PRESET;
+    const isNamedPresetDraft = Boolean(selectedChannelPreset)
+      && selectedChannelPreset !== CUSTOM_CHANNEL_PRESET
+      && selectedChannelPreset !== CLEAR_CHANNEL_PRESET;
     const namedPresetStillExists = isNamedPresetDraft
       && presets.some((item) => item.openConversationId === selectedChannelPreset);
     const namedPresetDisappeared = isNamedPresetDraft && !deletedDraftTarget && !namedPresetStillExists;
@@ -935,6 +939,8 @@ function SettingsEditor({
       if (namedPresetDisappeared) {
         message.warning('当前选中的群预设已被其他管理员删除，已恢复为服务端当前目标群');
       }
+    } else if (selectedChannelPreset === CLEAR_CHANNEL_PRESET) {
+      setSelectedChannelPreset(CLEAR_CHANNEL_PRESET);
     } else if (localPresetSwitchedToCustom) {
       setSelectedChannelPreset(CUSTOM_CHANNEL_PRESET);
     } else {
@@ -1091,7 +1097,9 @@ function SettingsEditor({
 
   const buildChannelPayload = () => {
     const currentChannel = { ...(form.getFieldValue('channel') || {}) };
-    if (selectedChannelPreset && selectedChannelPreset !== CUSTOM_CHANNEL_PRESET) {
+    if (selectedChannelPreset === CLEAR_CHANNEL_PRESET) {
+      currentChannel.openConversationId = null;
+    } else if (selectedChannelPreset && selectedChannelPreset !== CUSTOM_CHANNEL_PRESET) {
       currentChannel.openConversationId = selectedChannelPreset;
     } else if (selectedChannelPreset === CUSTOM_CHANNEL_PRESET) {
       currentChannel.openConversationId = String(currentChannel.openConversationId || '').trim() || null;
@@ -1178,6 +1186,9 @@ function SettingsEditor({
           : null;
       }
     }
+    if (selectedChannelPreset === CLEAR_CHANNEL_PRESET) {
+      patch.openConversationId = null;
+    }
     return patch;
   };
 
@@ -1211,6 +1222,7 @@ function SettingsEditor({
       if (
         selectedChannelPreset
         && selectedChannelPreset !== CUSTOM_CHANNEL_PRESET
+        && selectedChannelPreset !== CLEAR_CHANNEL_PRESET
         && Object.prototype.hasOwnProperty.call(channelPatch, 'openConversationId')
       ) {
         requestBody.selectedPresetId = selectedChannelPreset;
@@ -1321,7 +1333,9 @@ function SettingsEditor({
     if (editorLocked) return;
     const prevPreset = selectedChannelPreset;
     setSelectedChannelPreset(value);
-    if (value !== CUSTOM_CHANNEL_PRESET) {
+    if (value === CLEAR_CHANNEL_PRESET) {
+      setChannelOpenConversationId('');
+    } else if (value !== CUSTOM_CHANNEL_PRESET) {
       setChannelOpenConversationId(value);
     } else {
       if (prevPreset && prevPreset !== CUSTOM_CHANNEL_PRESET) {
@@ -1849,7 +1863,7 @@ function SettingsEditor({
                           readOnly={!canEdit || !partialSupported || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET}
                           disabled={formBusy || !partialSupported}
                           className={!canEdit || !partialSupported || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET ? 'readonly-input' : ''}
-                          placeholder={selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? '填写钉钉群 openConversationId' : '已从预设自动填入'}
+                          placeholder={selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? '填写钉钉群 openConversationId' : (selectedChannelPreset === CLEAR_CHANNEL_PRESET ? '保存后清除目标群（若有环境变量默认群则回退）' : '已从预设自动填入')}
                         />
                       </Form.Item>
                       <Form.Item label="操作人 UserID" name={['channel', 'operatorUserid']}>
