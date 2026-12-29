@@ -653,6 +653,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let notifyLoadMode = 'fail';
   let notifyTitlePrefix = '标题';
   let failNextGroupGet = false;
+  let dropAfterNextGroupPost = false;
   let customNextGroupGetData = null;
   let customNextGroupPostData = null;
   let customNextPresetPostData = null;
@@ -733,6 +734,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       if (url === '/admin/settings/group-card' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
         const saved = await saveGroupCardSettings(groupDb, opts.body);
+        if (dropAfterNextGroupPost) {
+          dropAfterNextGroupPost = false;
+          throw new TypeError('Failed to fetch');
+        }
         if (customNextGroupPostData !== null) {
           const payload = customNextGroupPostData;
           customNextGroupPostData = null;
@@ -1048,10 +1053,29 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       templates: buildTemplatesPayload(GROUP_KEYS),
     });
     const pickGroupBtn = findNodes(drawer3, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
-    await clickNode(pickGroupBtn);
+    let pickGroupPromise1;
+    await React.act(async () => {
+      pickGroupPromise1 = clicks.get(pickGroupBtn.getAttribute('data-click-id'))();
+    });
+    const pickConfirm1 = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms.find((c) => c.title === '确认立即启用该钉钉群？'),
+      'dingtalk group activation confirm opened',
+    );
+    assert.ok(
+      String(pickConfirm1.content).includes('立即') && String(pickConfirm1.content).includes('指定接收人'),
+      'dingtalk group selection must warn about immediate activation with persisted recipients',
+    );
+    await React.act(async () => {
+      pickConfirm1.onOk();
+      await pickGroupPromise1;
+    });
     await waitFor(
       () => getGroupPanel().textContent.includes('目标群：新钉钉群'),
       'picked dingtalk group applied',
+    );
+    assert.ok(
+      globalThis.__MSG_TEST__.messages.some((m) => m.type === 'success' && m.text.includes('立即启用为当前目标群')),
+      'success message must distinguish immediate activation from merely adding a preset',
     );
     // 校验：未编辑字段已同步服务端最新值，本地编辑字段仍保留
     const recipientsAfterPick = findNodes(
@@ -1117,7 +1141,19 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       templates: newerServerTemplates,
     });
     const pickGroupBtn4 = findNodes(drawer4, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
-    await clickNode(pickGroupBtn4);
+    const confirmsBeforePick4 = globalThis.__MSG_TEST__.confirms.length;
+    let pickGroupPromise4;
+    await React.act(async () => {
+      pickGroupPromise4 = clicks.get(pickGroupBtn4.getAttribute('data-click-id'))();
+    });
+    const pickConfirm4 = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforePick4],
+      'second dingtalk group activation confirm opened',
+    );
+    await React.act(async () => {
+      pickConfirm4.onOk();
+      await pickGroupPromise4;
+    });
     await waitFor(() => getGroupPanel().textContent.includes('目标群：二号钉钉群'), 'second picked dingtalk group applied');
     // 校验：reconcile 替换了 mall_open.title 后已清空过期选区，点击 mall_open 的变量胶囊应追加到正文而不删改新标题
     const mallOpenVarPill = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent.includes('{{open_time}}'))[0];
@@ -1141,9 +1177,10 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'group test modal opened',
     );
     const groupResetBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '恢复默认' && !n.disabled)[0];
+    const confirmsBeforeReset = globalThis.__MSG_TEST__.confirms.length;
     await clickNode(groupResetBtn);
-    assert.equal(globalThis.__MSG_TEST__.confirms.length, 1, 'reset confirm dialog opened');
-    const resetConfirm = globalThis.__MSG_TEST__.confirms[0];
+    assert.equal(globalThis.__MSG_TEST__.confirms.length, confirmsBeforeReset + 1, 'reset confirm dialog opened');
+    const resetConfirm = globalThis.__MSG_TEST__.confirms[confirmsBeforeReset];
     assert.equal(resetConfirm.destroyed, false);
     assert.ok(String(resetConfirm.content).includes('群发送配置') && String(resetConfirm.content).includes('群预设列表'), 'group reset confirm must warn about channel and preset settings');
     await React.act(async () => {
@@ -1186,12 +1223,13 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'preset manager modal opened',
     );
     const deletePresetBtn = findNodes(presetModal, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0];
+    const confirmsBeforeDeleteDismiss = globalThis.__MSG_TEST__.confirms.length;
     let pendingDeletePromise;
     await React.act(async () => {
       pendingDeletePromise = clicks.get(deletePresetBtn.getAttribute('data-click-id'))();
     });
-    assert.equal(globalThis.__MSG_TEST__.confirms.length, 2, 'preset delete confirm dialog opened');
-    const deleteConfirm = globalThis.__MSG_TEST__.confirms[1];
+    assert.equal(globalThis.__MSG_TEST__.confirms.length, confirmsBeforeDeleteDismiss + 1, 'preset delete confirm dialog opened');
+    const deleteConfirm = globalThis.__MSG_TEST__.confirms[confirmsBeforeDeleteDismiss];
     assert.equal(deleteConfirm.destroyed, false);
     await React.act(async () => {
       root.render(React.createElement(Messages, { me, initialTab: '' }));
@@ -1281,11 +1319,12 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     // 删除无关预设 cid_main（列表中第一项）
     const deletePresetBtn6 = findNodes(presetModal6, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0];
+    const confirmsBeforeDelete6 = globalThis.__MSG_TEST__.confirms.length;
     let deletePresetPromise6;
     await React.act(async () => {
       deletePresetPromise6 = clicks.get(deletePresetBtn6.getAttribute('data-click-id'))();
     });
-    const confirmDelete6 = globalThis.__MSG_TEST__.confirms[2];
+    const confirmDelete6 = globalThis.__MSG_TEST__.confirms[confirmsBeforeDelete6];
     assert.ok(
       String(confirmDelete6.content).includes('立即生效') && String(confirmDelete6.content).includes('实际推送目标切换为'),
       'deleting active preset with remaining presets must warn about immediate redirect',
@@ -1406,11 +1445,12 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     customNextGroupPostData = { enabled: true, templates: {}, channel: {} };
     const deletePresetBtn9 = findNodes(presetModal9, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0];
+    const confirmsBeforeDelete9 = globalThis.__MSG_TEST__.confirms.length;
     let deletePresetPromise9;
     await React.act(async () => {
       deletePresetPromise9 = clicks.get(deletePresetBtn9.getAttribute('data-click-id'))();
     });
-    const confirmDelete9 = globalThis.__MSG_TEST__.confirms[3];
+    const confirmDelete9 = globalThis.__MSG_TEST__.confirms[confirmsBeforeDelete9];
     assert.ok(
       String(confirmDelete9.content).includes('立即生效') && String(confirmDelete9.content).includes('未配置状态'),
       'deleting last active preset confirmation must warn about immediate unconfigured delivery risk',
@@ -1448,7 +1488,19 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     delete missingRecipientsSnap.channel.recipients;
     customNextGroupGetData = missingRecipientsSnap;
     const pickGroupBtn10 = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '从钉钉选择群聊')[0];
-    await clickNode(pickGroupBtn10);
+    const confirmsBeforePick10 = globalThis.__MSG_TEST__.confirms.length;
+    let pickGroupPromise10;
+    await React.act(async () => {
+      pickGroupPromise10 = clicks.get(pickGroupBtn10.getAttribute('data-click-id'))();
+    });
+    const pickConfirm10 = await waitFor(
+      () => globalThis.__MSG_TEST__.confirms[confirmsBeforePick10],
+      'third dingtalk group activation confirm opened',
+    );
+    await React.act(async () => {
+      pickConfirm10.onOk();
+      await pickGroupPromise10;
+    });
     await waitFor(
       () => getGroupPanel().textContent.includes('配置未获取'),
       'group response missing only channel.recipients must be rejected and lock editor',
@@ -1457,12 +1509,13 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     const saveBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0];
     assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled when channel.recipients is missing');
     assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled when channel.recipients is missing');
-    // 重试恢复成功后，抽屉内本地 recipients 限制、模板草稿及新选中的群均被保留
-    const retryAfterMissingRecipients = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
-    await clickNode(retryAfterMissingRecipients);
+    // 通过抽屉内可访问的「重新加载」按钮重试恢复，无需关闭抽屉丢失草稿
+    const drawerRetryBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '重新加载')[0];
+    assert.ok(drawerRetryBtn, 'retry button must be accessible inside the open drawer during recovery');
+    await clickNode(drawerRetryBtn);
     await waitFor(
       () => getGroupPanel().textContent.includes('目标群：不完整响应群') && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
-      'group pick recovery succeeded on retry',
+      'group pick recovery succeeded on drawer retry',
     );
     const recipientsAfterPickRecovery = findNodes(
       findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
@@ -1474,6 +1527,56 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     )[0];
     assert.equal(recipientsAfterPickRecovery.value, 'u_local_restricted', 'drawer recipients draft must survive incomplete dingtalk pick recovery retry');
     assert.equal(manualTitleAfterPickRecovery.value, '恢复期间必须保留的草稿', 'template draft must survive incomplete dingtalk pick recovery retry');
+
+    // 7) 传输层模糊错误（服务端已提交但连接中断抛 TypeError: Failed to fetch）：
+    //    必须失效基线并触发恢复同步到服务端最新接收人，不得残留旧基线误放行测试
+    dropAfterNextGroupPost = true;
+    const saveChannelDropBtn = findNodes(drawer9, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveChannelDropBtn);
+    await waitFor(
+      () => savedPayloads.length === 10 && !findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled,
+      'ambiguous transport failure recovered via authoritative GET',
+    );
+    const persistedAfterDrop = await getGroupCardSettings(groupDb);
+    assert.deepEqual(persistedAfterDrop.channel.recipients, ['u_local_restricted']);
+    const recipientsSyncedAfterDrop = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    assert.equal(recipientsSyncedAfterDrop.value, 'u_local_restricted', 'UI must reflect committed recipients after transport drop recovery');
+
+    // 8) 服务端目标群为空但存在命名预设时：必须展示「未配置」，不得自动伪造选中首个预设；
+    //    显式选中命名预设后保存应产生真实的 openConversationId 补丁并写入服务端
+    await saveGroupCardSettings(groupDb, {
+      enabled: true,
+      channelPresets: [{ name: 'BOB大群', openConversationId: 'cid_main' }],
+      channel: { openConversationId: null, broadcastAll: false },
+      templates: buildTemplatesPayload(GROUP_KEYS),
+    });
+    const refreshUnsetBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '刷新' && !n.disabled)[0];
+    await clickNode(refreshUnsetBtn);
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：未配置'),
+      'empty openConversationId with presets must display unconfigured target',
+    );
+    const drawerOpenUnsetBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0];
+    await clickNode(drawerOpenUnsetBtn);
+    const drawerUnset = await waitFor(
+      () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
+      'drawer opened for unset target check',
+    );
+    const presetSelectUnset = findNodes(drawerUnset, (n) => n.getAttribute('data-testid') === 'select')[0];
+    assert.equal(presetSelectUnset.getAttribute('data-value'), '', 'unset target must not preselect fallback preset in drawer');
+    await React.act(async () => {
+      clicks.get(presetSelectUnset.getAttribute('data-change-id'))('cid_main');
+    });
+    const saveUnsetBtn = findNodes(drawerUnset, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0];
+    await clickNode(saveUnsetBtn);
+    await waitFor(() => savedPayloads.length === 11, 'explicitly selected preset saved from unset baseline');
+    assert.equal(savedPayloads[10].body.mode, 'channel');
+    assert.equal(savedPayloads[10].body.selectedPresetId, 'cid_main');
+    assert.deepEqual(savedPayloads[10].body.channel, { openConversationId: 'cid_main' });
+    assert.equal((await getGroupCardSettings(groupDb)).channel.openConversationId, 'cid_main');
   } finally {
     try {
       await React.act(async () => {
