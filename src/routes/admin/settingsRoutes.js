@@ -100,6 +100,21 @@ export function registerAdminSettingsRoutes(router) {
     }
   });
 
+  router.post('/settings/notify/patch', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    const mode = String(req.body?.mode || '').trim();
+    if (mode !== 'templates') {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const data = await saveNotifySettings(db, req.body || {});
+      return res.json({ ok: true, data: { ...data, supportedModes: ['templates'] } });
+    } catch (err) {
+      return res.status(500).json({ error: String(err?.message || err) });
+    }
+  });
+
   router.post('/settings/notify/test', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
@@ -180,6 +195,28 @@ export function registerAdminSettingsRoutes(router) {
   router.post('/settings/group-card', requireAdminSession(), async (req, res) => {
     const db = req.app?.locals?.db;
     const cfg = req.app?.locals?.cfg;
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const saved = await saveGroupCardSettings(db, req.body || {}, {
+        fallbackOpenConversationId: cfg?.dingtalk?.groupOpenConversationId || '',
+      });
+      const data = buildEffectiveGroupCardSettings(cfg, saved);
+      return res.json({ ok: true, data });
+    } catch (err) {
+      const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+      return res.status(status).json({ error: String(err?.message || err) });
+    }
+  });
+
+  router.post('/settings/group-card/patch', requireAdminSession(), async (req, res) => {
+    const db = req.app?.locals?.db;
+    const cfg = req.app?.locals?.cfg;
+    const mode = String(req.body?.mode || '').trim();
+    if (!['templates', 'channel', 'delete_preset'].includes(mode)) {
+      return res.status(400).json({ error: 'invalid partial mode' });
+    }
     try {
       res.setHeader('Cache-Control', 'no-store');
       const saved = await saveGroupCardSettings(db, req.body || {}, {

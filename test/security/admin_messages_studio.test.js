@@ -661,6 +661,8 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
   let deferredNextPresetPost = null;
   let deferredNextNotifyTestPost = null;
   let skipCommitNextPresetPost = false;
+  let skipCommitNextGroupPatch = false;
+  let rejectNextPatchAsLegacy404 = false;
   let groupFallbackOpenConversationId = '';
   let dropBeforeNextGroupPost = false;
   let dropAfterNextGroupPost = false;
@@ -725,8 +727,14 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         }
         return { data: { ...cur, supportedModes: ['templates'] } };
       }
-      if (url === '/admin/settings/notify' && opts.method === 'POST') {
-        savedPayloads.push({ path: url, body: opts.body });
+      if ((url === '/admin/settings/notify' || url === '/admin/settings/notify/patch') && opts.method === 'POST') {
+        if (url.endsWith('/patch') && rejectNextPatchAsLegacy404) {
+          rejectNextPatchAsLegacy404 = false;
+          const err = new Error('请求的资源不存在');
+          err.status = 404;
+          throw err;
+        }
+        savedPayloads.push({ path: url, method: opts.method, body: opts.body });
         const saved = await saveNotifySettings(notifyDb, opts.body);
         return { ok: true, data: { ...saved, supportedModes: ['templates'] } };
       }
@@ -755,15 +763,23 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
         }
         return { data: toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
       }
-      if (url === '/admin/settings/group-card' && opts.method === 'POST') {
-        savedPayloads.push({ path: url, body: opts.body });
+      if ((url === '/admin/settings/group-card' || url === '/admin/settings/group-card/patch') && opts.method === 'POST') {
+        if (url.endsWith('/patch') && rejectNextPatchAsLegacy404) {
+          rejectNextPatchAsLegacy404 = false;
+          const err = new Error('请求的资源不存在');
+          err.status = 404;
+          throw err;
+        }
+        savedPayloads.push({ path: url, method: opts.method, body: opts.body });
         if (dropBeforeNextGroupPost) {
           dropBeforeNextGroupPost = false;
           throw new TypeError('Failed to fetch');
         }
-        const saved = await saveGroupCardSettings(groupDb, opts.body, {
-          fallbackOpenConversationId: groupFallbackOpenConversationId,
-        });
+        const saved = (url.endsWith('/patch') && skipCommitNextGroupPatch)
+          ? (skipCommitNextGroupPatch = false, await getGroupCardSettings(groupDb))
+          : await saveGroupCardSettings(groupDb, opts.body, {
+            fallbackOpenConversationId: groupFallbackOpenConversationId,
+          });
         if (dropAfterNextGroupPost) {
           dropAfterNextGroupPost = false;
           throw new TypeError('Failed to fetch');
@@ -892,7 +908,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await clickNativeButton(amountPill);
     await clickNode(enabledSaveBtn);
     await waitFor(() => savedPayloads.length === 1, 'notify settings saved');
-    assert.equal(savedPayloads[0].path, '/admin/settings/notify');
+    assert.equal(savedPayloads[0].path, '/admin/settings/notify/patch');
     assert.equal(savedPayloads[0].body.mode, 'templates', 'notify save must use delta templates mode');
     assert.equal(savedPayloads[0].body.templates.grant.title, undefined, 'unedited title must be omitted from delta save');
     assert.equal(savedPayloads[0].body.templates.grant.content, '正文_grant{{amount}}', 'clicking {{amount}} pill must insert token into grant content');
@@ -2051,7 +2067,66 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'reconciled draft B must remain intact');
 
-    //     b) 旧后端未声明 supportedModes 时，必须禁止稀疏局部写入（保存、保存配置、管理群预设均禁用）
+    //     a2) 不完整抽屉保存响应且服务端实际未提交：恢复后不得报成功、不得关闭抽屉，应发警告并保留草稿 B 供重试
+    skipCommitNextGroupPatch = true;
+    customNextGroupPostData = {};
+    const msgsBeforeUnconfirmedChannel = globalThis.__MSG_TEST__.messages.length;
+    await clickNode(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(
+      () => globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedChannel).some((m) => m.type === 'warning' && m.text.includes('未能确认群发送配置已保存')),
+      'warning shown when incomplete channel save did not commit',
+    );
+    assert.equal(
+      globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedChannel).some((m) => m.type === 'success' && m.text.includes('群发送配置已保存')),
+      false,
+      'must not report channel save success when recovery GET does not confirm patch',
+    );
+    assert.equal(drawerR15b.getAttribute('data-open'), 'true', 'drawer must remain open with unconfirmed draft for retry');
+    assert.ok(getGroupPanel().textContent.includes('目标群：群B'), 'unconfirmed draft target B must remain in drawer');
+
+    //     a3) 不完整删除预设响应且服务端仍包含该预设：恢复后不得报「群预设已删除」，应发警告
+    await clickNode(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0]);
+    const presetModalUnconfirmed = await waitFor(
+      () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
+      'preset modal opened for unconfirmed delete check',
+    );
+    skipCommitNextGroupPatch = true;
+    customNextGroupPostData = {};
+    const msgsBeforeUnconfirmedDelete = globalThis.__MSG_TEST__.messages.length;
+    const confirmsBeforeUnconfirmedDelete = globalThis.__MSG_TEST__.confirms.length;
+    let unconfirmedDeletePromise;
+    await React.act(async () => {
+      unconfirmedDeletePromise = clicks.get(findNodes(presetModalUnconfirmed, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0].getAttribute('data-click-id'))();
+    });
+    await React.act(async () => {
+      globalThis.__MSG_TEST__.confirms[confirmsBeforeUnconfirmedDelete].onOk();
+      await unconfirmedDeletePromise;
+    });
+    const newMsgsAfterUnconfirmedDelete = globalThis.__MSG_TEST__.messages.slice(msgsBeforeUnconfirmedDelete);
+    assert.equal(
+      newMsgsAfterUnconfirmedDelete.some((m) => m.type === 'success' && m.text.includes('群预设已删除')),
+      false,
+      'must not report preset deleted when recovery GET still contains the preset',
+    );
+    assert.ok(
+      newMsgsAfterUnconfirmedDelete.some((m) => m.type === 'warning' && m.text.includes('未能确认群预设已删除')),
+      'must warn when preset deletion cannot be confirmed after recovery',
+    );
+    await clickNode(findNodes(presetModalUnconfirmed, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
+
+    //     a4) 滚动发布/回滚场景：GET 命中新后端（声明 supportedModes），但随后的局部 PATCH 路由到旧后端被 404 拒绝：
+    //         使用 PATCH 而非 POST 可确保旧后端直接拒绝而不会误作全量覆盖
+    rejectNextPatchAsLegacy404 = true;
+    const msgsBeforeLegacy404 = globalThis.__MSG_TEST__.messages.length;
+    const beforeLegacy404Db = await getGroupCardSettings(groupDb);
+    await clickNode(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0]);
+    await waitFor(
+      () => globalThis.__MSG_TEST__.messages.slice(msgsBeforeLegacy404).some((m) => m.type === 'error' && m.text.includes('请求的资源不存在')),
+      'PATCH hitting legacy backend rejected with 404',
+    );
+    assert.deepEqual(await getGroupCardSettings(groupDb), beforeLegacy404Db, 'legacy 404 rejection must leave server settings untouched');
+
+    //     b) 旧后端未声明 supportedModes 时，必须禁止稀疏局部写入并锁定模板与抽屉输入控件
     await clickNode(findNodes(drawerR15b, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0]);
     const legacyGroupSnap = { ...toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
     delete legacyGroupSnap.supportedModes;
@@ -2062,6 +2137,11 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       'older backend capability warning displayed',
     );
     assert.equal(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0].disabled, true, 'main save must be disabled against older backend');
+    const legacyManualTitleInput = findNodes(
+      findNodes(getGroupPanel(), (n) => n.getAttribute('data-form-item') === 'templates.manual.title')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(legacyManualTitleInput.disabled, true, 'template inputs must be disabled against older backend');
     await clickNode(findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '群发送配置' && !n.disabled)[0]);
     const legacyDrawer = await waitFor(
       () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
@@ -2069,6 +2149,21 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     );
     assert.equal(findNodes(legacyDrawer, (n) => n.tagName === 'BUTTON' && n.textContent === '保存配置')[0].disabled, true, 'drawer channel save must be disabled against older backend');
     assert.equal(findNodes(legacyDrawer, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0].disabled, true, 'preset management must be disabled against older backend');
+    const legacyRecipientsInput = findNodes(
+      findNodes(legacyDrawer, (n) => n.getAttribute('data-form-item') === 'channel.recipients')[0],
+      (n) => n.tagName === 'TEXTAREA',
+    )[0];
+    const legacyTitleKeyInput = findNodes(
+      findNodes(legacyDrawer, (n) => n.getAttribute('data-form-item') === 'channel.titleKey')[0],
+      (n) => n.tagName === 'INPUT',
+    )[0];
+    assert.equal(legacyRecipientsInput.disabled, true, 'drawer recipients input must be disabled against older backend');
+    assert.equal(legacyTitleKeyInput.disabled, true, 'drawer advanced inputs must be disabled against older backend');
+    // 校验所有稀疏写入确实通过独立的 /patch 端点发送
+    assert.ok(
+      savedPayloads.filter((p) => p.body?.mode).every((p) => p.path.endsWith('/patch')),
+      'all sparse partial writes must use distinct /patch endpoints',
+    );
 
     //     c) 私聊测试弹窗请求进行中切走 Tab 再切回重开弹窗：旧请求的完成回调不得关闭新会话弹窗
     await React.act(async () => {

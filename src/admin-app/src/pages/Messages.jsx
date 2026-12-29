@@ -675,7 +675,20 @@ function normalizeRecipientsForCompare(val) {
 function normalizeChannelFieldForCompare(key, val) {
   if (key === 'openConversationId') return normalizeConversationIdForCompare(val);
   if (key === 'recipients') return normalizeRecipientsForCompare(val);
+  if (['titleKey', 'contentKey', 'searchIcon', 'cardTemplateId', 'operatorUserid'].includes(key)) {
+    return val === null || val === undefined ? '' : String(val).trim();
+  }
   return val;
+}
+
+function isChannelPatchConfirmed(channelPatch, authoritativeChannel) {
+  if (!authoritativeChannel || typeof authoritativeChannel !== 'object') return false;
+  for (const [key, expectedVal] of Object.entries(channelPatch || {})) {
+    const expectedNorm = normalizeChannelFieldForCompare(key, expectedVal);
+    const actualNorm = normalizeChannelFieldForCompare(key, authoritativeChannel[key]);
+    if (!valuesEqual(expectedNorm, actualNorm)) return false;
+  }
+  return true;
 }
 
 function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, { keepLocalConversationId = false } = {}) {
@@ -1002,6 +1015,8 @@ function SettingsEditor({
     return currentChannel;
   };
 
+  const partialSavePath = `${savePath}/patch`;
+
   const save = async () => {
     if (!canEdit || !loaded || loading || savingRef.current || resetting || selectingGroupRef.current) return false;
     if (!serverSupportsMode(lastSavedDataRef.current, 'templates')) {
@@ -1024,7 +1039,7 @@ function SettingsEditor({
     try {
       const rawPayload = form.getFieldsValue(true);
       const payload = buildTemplatesPatch(rawPayload, prevBaseline);
-      const saved = await api(savePath, { method: 'POST', body: payload });
+      const saved = await api(partialSavePath, { method: 'POST', body: payload });
       if (isCompleteSettingsPayload(saved?.data, payloadSchema)) {
         applyLoadedConfig(saved.data);
         setLoaded(true);
@@ -1092,14 +1107,21 @@ function SettingsEditor({
       ) {
         requestBody.selectedPresetId = selectedChannelPreset;
       }
-      const saved = await api(savePath, {
+      const saved = await api(partialSavePath, {
         method: 'POST',
         body: requestBody,
       });
       if (!isCompleteSettingsPayload(saved?.data, payloadSchema)) {
-        const recovered = await startPartialWriteRecovery({ prevBaseline, kind: 'channel_save' });
-        if (recovered) message.success('群发送配置已保存');
-        return recovered;
+        const recovered = await startPartialWriteRecovery({ prevBaseline, kind: 'channel_reconcile' });
+        if (!recovered) return false;
+        if (isChannelPatchConfirmed(channelPatch, lastSavedDataRef.current?.channel)) {
+          channelBackupRef.current = null;
+          setChannelDrawerOpen(false);
+          message.success('群发送配置已保存');
+          return true;
+        }
+        message.warning('未能确认群发送配置已保存，已保留当前草稿并同步服务端最新配置，请核对后重试');
+        return false;
       }
       const savedData = saved.data;
       const replacedFields = reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
@@ -1195,7 +1217,7 @@ function SettingsEditor({
     const prevBaseline = lastSavedDataRef.current;
     let saved;
     try {
-      saved = await api(savePath, {
+      saved = await api(partialSavePath, {
         method: 'POST',
         body: {
           mode: 'delete_preset',
@@ -1216,7 +1238,17 @@ function SettingsEditor({
       throw err;
     }
     if (!isCompleteSettingsPayload(saved?.data, payloadSchema)) {
-      return startPartialWriteRecovery({ prevBaseline, kind: 'preset_delete', deletedPresetId });
+      const recovered = await startPartialWriteRecovery({ prevBaseline, kind: 'preset_delete', deletedPresetId });
+      if (!recovered) return false;
+      const authoritativePresets = Array.isArray(lastSavedDataRef.current?.channelPresets)
+        ? lastSavedDataRef.current.channelPresets
+        : [];
+      const stillExists = authoritativePresets.some((item) => String(item?.openConversationId || '').trim() === deletedPresetId);
+      if (stillExists) {
+        message.warning('未能确认群预设已删除，服务端仍包含该预设，请核对后重试');
+        return false;
+      }
+      return true;
     }
     const savedData = saved.data;
     const replacedFields = reconcileTemplatesAndEnabled(form, savedData, prevBaseline);
@@ -1566,8 +1598,8 @@ function SettingsEditor({
               <TemplateEditorPane
                 item={item}
                 withButtons={withButtons}
-                canEdit={canEdit}
-                locked={formBusy}
+                canEdit={canEdit && partialSupported}
+                locked={formBusy || !partialSupported}
                 onActiveField={setActiveField}
                 onInsertVar={insertVariable}
               />
@@ -1643,9 +1675,9 @@ function SettingsEditor({
               </div>
               <Form.Item label="指定接收人" name={['channel', 'recipients']} style={{ marginTop: 12, marginBottom: 0 }}>
                 <Input.TextArea
-                  readOnly={!canEdit}
-                  disabled={formBusy}
-                  className={!canEdit ? 'readonly-input' : ''}
+                  readOnly={!canEdit || !partialSupported}
+                  disabled={formBusy || !partialSupported}
+                  className={!canEdit || !partialSupported ? 'readonly-input' : ''}
                   rows={2}
                   placeholder="留空按默认；多个 UserID 用逗号或换行分隔"
                 />
@@ -1664,27 +1696,27 @@ function SettingsEditor({
                     <Space direction="vertical" style={{ width: '100%' }} size={4}>
                       <Form.Item label="群会话 ID" name={['channel', 'openConversationId']}>
                         <Input
-                          readOnly={!canEdit || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET}
-                          disabled={formBusy}
-                          className={!canEdit || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET ? 'readonly-input' : ''}
+                          readOnly={!canEdit || !partialSupported || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET}
+                          disabled={formBusy || !partialSupported}
+                          className={!canEdit || !partialSupported || selectedChannelPreset !== CUSTOM_CHANNEL_PRESET ? 'readonly-input' : ''}
                           placeholder={selectedChannelPreset === CUSTOM_CHANNEL_PRESET ? '填写钉钉群 openConversationId' : '已从预设自动填入'}
                         />
                       </Form.Item>
                       <Form.Item label="操作人 UserID" name={['channel', 'operatorUserid']}>
-                        <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} />
+                        <Input readOnly={!canEdit || !partialSupported} disabled={formBusy || !partialSupported} className={!canEdit || !partialSupported ? 'readonly-input' : ''} />
                       </Form.Item>
                       <Form.Item label="卡片模板 ID" name={['channel', 'cardTemplateId']}>
-                        <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} />
+                        <Input readOnly={!canEdit || !partialSupported} disabled={formBusy || !partialSupported} className={!canEdit || !partialSupported ? 'readonly-input' : ''} />
                       </Form.Item>
                       <Form.Item label="搜索图标" name={['channel', 'searchIcon']}>
-                        <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} placeholder="可选，填写图标地址" />
+                        <Input readOnly={!canEdit || !partialSupported} disabled={formBusy || !partialSupported} className={!canEdit || !partialSupported ? 'readonly-input' : ''} placeholder="可选，填写图标地址" />
                       </Form.Item>
                       <div className="product-form-grid-2">
                         <Form.Item label="标题字段 Key" name={['channel', 'titleKey']} style={{ marginBottom: 0 }}>
-                          <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} placeholder="留空使用默认" />
+                          <Input readOnly={!canEdit || !partialSupported} disabled={formBusy || !partialSupported} className={!canEdit || !partialSupported ? 'readonly-input' : ''} placeholder="留空使用默认" />
                         </Form.Item>
                         <Form.Item label="内容字段 Key" name={['channel', 'contentKey']} style={{ marginBottom: 0 }}>
-                          <Input readOnly={!canEdit} disabled={formBusy} className={!canEdit ? 'readonly-input' : ''} placeholder="例如 spyj_neirong" />
+                          <Input readOnly={!canEdit || !partialSupported} disabled={formBusy || !partialSupported} className={!canEdit || !partialSupported ? 'readonly-input' : ''} placeholder="例如 spyj_neirong" />
                         </Form.Item>
                       </div>
                     </Space>
