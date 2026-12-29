@@ -9,9 +9,12 @@ import { createServer } from 'vite';
 import reactPlugin from '@vitejs/plugin-react';
 import {
   getGroupCardSettings,
+  getNotifySettings,
   saveGroupCardSettings,
+  saveNotifySettings,
   upsertGroupCardPreset,
 } from '../../src/services/systemSettings.js';
+import { buildEffectiveGroupCardSettings } from '../../src/services/groupCardNotifyService.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const ADMIN_APP_DIR = path.join(ROOT_DIR, 'src/admin-app');
@@ -519,20 +522,37 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
   assert.equal(afterUpsert.channelPresets[0].openConversationId, 'cid_dd');
   assert.equal(afterUpsert.templates.stock_low.title, '并发更新后的低库存标题');
 
-  // 5) mode: 'templates' 仅更新 enabled 与 templates，保留并发的 channel 与 channelPresets
-  const updatedTemplates = buildTemplatesPayload(GROUP_KEYS);
-  updatedTemplates.manual.title = '独立保存后的手动标题';
+  // 5) mode: 'templates' 字段级局部合并：只改 manual.title 时，不覆盖另一位管理员对 stock_low.title 与 enabled 的并发改动
   const afterTemplatesOnly = await saveGroupCardSettings(db, {
     mode: 'templates',
-    enabled: true,
-    templates: updatedTemplates,
+    templates: { manual: { title: '独立保存后的手动标题' } },
   });
-  assert.equal(afterTemplatesOnly.enabled, true);
+  assert.equal(afterTemplatesOnly.enabled, false, 'omitted enabled must preserve concurrent global switch');
   assert.equal(afterTemplatesOnly.templates.manual.title, '独立保存后的手动标题');
+  assert.equal(afterTemplatesOnly.templates.stock_low.title, '并发更新后的低库存标题', 'unedited template must preserve concurrent edit');
   assert.equal(afterTemplatesOnly.channel.openConversationId, 'cid_dd');
   assert.deepEqual(afterTemplatesOnly.channelPresets.map((p) => p.openConversationId), ['cid_dd', 'cid_ops']);
 
-  // 6) 数据库中 openConversationId 为空但环境变量提供激活预设时，删除该激活预设应自动切到剩余预设
+  // 私聊通知同样支持 mode: 'templates' 并发模板/开关隔离
+  const notifyDb = createMockSettingsDb();
+  await saveNotifySettings(notifyDb, {
+    enabled: false,
+    templates: { ...buildTemplatesPayload(NOTIFY_KEYS), deduct: { enabled: true, title: '并发减币标题', content: '正文_deduct' } },
+  });
+  const afterNotifyPatch = await saveNotifySettings(notifyDb, {
+    mode: 'templates',
+    templates: { grant: { content: '正文_grant{{amount}}' } },
+  });
+  assert.equal(afterNotifyPatch.enabled, false);
+  assert.equal(afterNotifyPatch.templates.deduct.title, '并发减币标题');
+  assert.equal(afterNotifyPatch.templates.grant.content, '正文_grant{{amount}}');
+  const persistedNotify = await getNotifySettings(notifyDb);
+  assert.equal(persistedNotify.templates.grant.content, '正文_grant{{amount}}');
+
+  // 6) 数据库中 openConversationId 为空但环境变量提供激活预设时：
+  //    a) 有剩余预设：删除该激活预设后经 buildEffectiveGroupCardSettings 验证实际生效目标群切到剩余预设
+  //    b) 仅剩最后一个预设且命中环境变量默认群：拒绝删除（400）避免静默继续向已删群发送
+  const envCfg = { dingtalk: { groupOpenConversationId: 'cid_env' } };
   const inheritedDb = createMockSettingsDb();
   await saveGroupCardSettings(inheritedDb, {
     enabled: true,
@@ -549,7 +569,50 @@ test('服务端群卡局部更新：channel 补丁与按 ID 删除预设均保�
     { fallbackOpenConversationId: 'cid_env' },
   );
   assert.deepEqual(afterDeleteInherited.channelPresets.map((p) => p.openConversationId), ['cid_backup']);
-  assert.equal(afterDeleteInherited.channel.openConversationId, 'cid_backup', 'deleting env-inherited active preset must switch stored target to remaining preset');
+  assert.equal(
+    buildEffectiveGroupCardSettings(envCfg, afterDeleteInherited).channel.openConversationId,
+    'cid_backup',
+    'effective target must switch to remaining preset when deleting env-inherited preset',
+  );
+
+  // 仅剩最后一个预设且环境变量有默认目标群时，拒绝删除并保持原预设完整
+  await assert.rejects(
+    () => saveGroupCardSettings(
+      inheritedDb,
+      { mode: 'delete_preset', openConversationId: 'cid_backup' },
+      { fallbackOpenConversationId: 'cid_env' },
+    ),
+    (err) => err?.statusCode === 400 && String(err?.message || '').includes('替代目标群'),
+    'deleting the last active preset when env fallback exists must be rejected with 400',
+  );
+  const stillHasBackup = await getGroupCardSettings(inheritedDb);
+  assert.deepEqual(stillHasBackup.channelPresets.map((p) => p.openConversationId), ['cid_backup']);
+  assert.equal(
+    buildEffectiveGroupCardSettings(envCfg, stillHasBackup).channel.openConversationId,
+    'cid_backup',
+  );
+
+  // 同理：数据库 openConversationId 为空、仅剩一个与环境变量相同的预设时，也必须拒绝删除
+  const lastEnvDb = createMockSettingsDb();
+  await saveGroupCardSettings(lastEnvDb, {
+    enabled: true,
+    channelPresets: [{ name: '环境变量默认群', openConversationId: 'cid_env' }],
+    channel: { openConversationId: null, broadcastAll: false },
+    templates: buildTemplatesPayload(GROUP_KEYS),
+  });
+  await assert.rejects(
+    () => saveGroupCardSettings(
+      lastEnvDb,
+      { mode: 'delete_preset', openConversationId: 'cid_env' },
+      { fallbackOpenConversationId: 'cid_env' },
+    ),
+    (err) => err?.statusCode === 400,
+    'deleting last env-inherited preset must be rejected instead of silently continuing delivery',
+  );
+  assert.equal(
+    buildEffectiveGroupCardSettings(envCfg, await getGroupCardSettings(lastEnvDb)).channel.openConversationId,
+    'cid_env',
+  );
   assert.ok(db.stats.txCount >= 5 && db.stats.forUpdateCount >= 5, 'partial updates must run inside locked transactions');
 
   const persisted = await getGroupCardSettings(db);
@@ -563,10 +626,17 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
 
   let notifyLoadMode = 'fail';
   let notifyTitlePrefix = '标题';
+  let failNextGroupGet = false;
+  let omitNextGroupPostData = false;
   const savedPayloads = [];
   const searchDeferreds = new Map();
   let presetResponseQueue = [];
   let dingtalkChatQueue = [];
+  const notifyDb = createMockSettingsDb();
+  await saveNotifySettings(notifyDb, {
+    enabled: true,
+    templates: buildTemplatesPayload(NOTIFY_KEYS),
+  });
   const groupDb = createMockSettingsDb();
   await saveGroupCardSettings(groupDb, {
     enabled: true,
@@ -603,25 +673,33 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     async api(url, opts = {}) {
       if (url === '/admin/settings/notify' && !opts.method) {
         if (notifyLoadMode === 'fail') throw new Error('notify load failed');
-        const tpls = buildTemplatesPayload(NOTIFY_KEYS);
-        for (const k of NOTIFY_KEYS) tpls[k].title = `${notifyTitlePrefix}_${k}`;
-        return {
-          data: {
-            enabled: true,
-            templates: tpls,
-          },
-        };
+        const cur = await getNotifySettings(notifyDb);
+        if (notifyTitlePrefix !== '标题') {
+          const nextTpls = { ...cur.templates };
+          for (const k of NOTIFY_KEYS) nextTpls[k] = { ...nextTpls[k], title: `${notifyTitlePrefix}_${k}` };
+          return { data: { ...cur, templates: nextTpls } };
+        }
+        return { data: cur };
       }
       if (url === '/admin/settings/notify' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
-        return { ok: true, data: opts.body };
+        const saved = await saveNotifySettings(notifyDb, opts.body);
+        return { ok: true, data: saved };
       }
       if (url === '/admin/settings/group-card' && !opts.method) {
+        if (failNextGroupGet) {
+          failNextGroupGet = false;
+          throw new Error('post-save reload failed');
+        }
         return { data: toFrontendGroupCard(await getGroupCardSettings(groupDb)) };
       }
       if (url === '/admin/settings/group-card' && opts.method === 'POST') {
         savedPayloads.push({ path: url, body: opts.body });
         const saved = await saveGroupCardSettings(groupDb, opts.body);
+        if (omitNextGroupPostData) {
+          omitNextGroupPostData = false;
+          return { ok: true };
+        }
         return { ok: true, data: toFrontendGroupCard(saved) };
       }
       if (url === '/admin/settings/group-card/preset' && opts.method === 'POST') {
@@ -713,8 +791,12 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     await clickNode(enabledSaveBtn);
     await waitFor(() => savedPayloads.length === 1, 'notify settings saved');
     assert.equal(savedPayloads[0].path, '/admin/settings/notify');
-    assert.equal(savedPayloads[0].body.templates.grant.title, '标题_grant', 'default variable insertion must not alter title');
+    assert.equal(savedPayloads[0].body.mode, 'templates', 'notify save must use delta templates mode');
+    assert.equal(savedPayloads[0].body.templates.grant.title, undefined, 'unedited title must be omitted from delta save');
     assert.equal(savedPayloads[0].body.templates.grant.content, '正文_grant{{amount}}', 'clicking {{amount}} pill must insert token into grant content');
+    const persistedNotifyAfterSave = await getNotifySettings(notifyDb);
+    assert.equal(persistedNotifyAfterSave.templates.grant.title, '标题_grant', 'default variable insertion must not alter title');
+    assert.equal(persistedNotifyAfterSave.templates.grant.content, '正文_grant{{amount}}');
 
     // 1b) 选中标题片段后点「刷新」重载配置：旧选区必须清空，再点变量胶囊应追加到正文而不删改新标题
     const grantTitleInput = findNodes(
@@ -748,7 +830,7 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       (n) => n.tagName === 'TEXTAREA',
     )[0];
     assert.equal(grantTitleAfterPill.value, '刷新新标题_grant', 'stale title selection must be cleared on reload');
-    assert.equal(grantContentAfterPill.value, '正文_grant{{amount}}', 'variable pill after reload must append to body');
+    assert.equal(grantContentAfterPill.value, '正文_grant{{amount}}{{amount}}', 'variable pill after reload must append to body');
 
     // 2) 私聊测试弹窗：较慢的旧搜索结果不得覆盖较新的搜索结果
     const testBtn = findNodes(container, (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
@@ -1087,21 +1169,36 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
     )[0];
     assert.equal(titleKeyAfterTabRollback.value, 'local_title_key', 'rollback after pick must discard unconfirmed drawer titleKey edit');
     assert.equal(recipientsAfterTabRollback.value, 'u_admin3', 'rollback after pick must restore latest server recipients');
-    // 模拟另一位管理员在此前并发通过抽屉改了目标群，当前主保存走 templates-only 不得覆盖该目标群
-    await saveGroupCardSettings(groupDb, { mode: 'channel', channel: { openConversationId: 'cid_concurrent_target' } });
+    // 模拟另一位管理员在此前并发通过抽屉改了目标群且保存后刷新 GET 失败：
+    // 1) 主保存仅提交本地编辑字段（manual.title 与 mall_open.content），不覆盖并发目标群、全局开关与未编辑模板
+    // 2) 保存响应在 follow-up GET 前即通过 applyLoadedConfig 应用到界面，即使后续刷新失败也准确显示服务端新目标群
+    await saveGroupCardSettings(groupDb, {
+      mode: 'channel',
+      channel: { openConversationId: 'cid_main' },
+    });
+    failNextGroupGet = true;
     const saveGroupAfterBack = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
     await clickNode(saveGroupAfterBack);
     await waitFor(() => savedPayloads.length === 5, 'group saved after switching back');
     assert.equal(savedPayloads[4].body.mode, 'templates');
-    assert.equal(savedPayloads[4].body.enabled, false, 'untouched global enabled must preserve newer server value after group selection');
-    assert.equal(savedPayloads[4].body.templates.mall_open.title, '其他管理员更新的开市标题', 'untouched template must preserve newer server value after group selection');
+    assert.equal(savedPayloads[4].body.enabled, undefined, 'untouched global enabled must be omitted from delta template save');
     assert.equal(savedPayloads[4].body.templates.manual.title, '未保存草稿标题', 'locally edited template draft must be submitted');
+    assert.equal(savedPayloads[4].body.templates.mall_open?.title, undefined, 'untouched mall_open.title must be omitted from delta save');
+    await waitFor(
+      () => getGroupPanel().textContent.includes('目标群：BOB大群'),
+      'saved POST response must update displayed target group even when post-save GET fails',
+    );
     const persistedAfterTemplateSave = await getGroupCardSettings(groupDb);
-    assert.equal(persistedAfterTemplateSave.channel.openConversationId, 'cid_concurrent_target', 'template save must not overwrite concurrent drawer target change');
+    assert.equal(persistedAfterTemplateSave.enabled, false, 'untouched global enabled must preserve newer server value');
+    assert.equal(persistedAfterTemplateSave.templates.mall_open.title, '其他管理员更新的开市标题', 'untouched template must preserve newer server value');
+    assert.equal(persistedAfterTemplateSave.templates.manual.title, '未保存草稿标题');
+    assert.equal(persistedAfterTemplateSave.channel.openConversationId, 'cid_main', 'template save must not overwrite concurrent drawer target change');
     assert.deepEqual(persistedAfterTemplateSave.channel.recipients, ['u_admin3']);
     assert.equal(persistedAfterTemplateSave.channel.titleKey, 'local_title_key');
 
-    // 5) 删除群预设走 mode: 'delete_preset'：另一位管理员并发新增预设时不得被覆盖
+    // 5) 删除群预设走 mode: 'delete_preset'：
+    //    a) 另一位管理员并发新增预设时不得被覆盖
+    //    b) 抽屉内选中的命名预设 B 若已被另一位管理员删除，在删除无关预设 A 后必须恢复为服务端生效目标并告警，不得降级为自定义 ID 误恢复已删群
     const beforeDeleteServer = await getGroupCardSettings(groupDb);
     beforeDeleteServer.channelPresets.push({ name: '并发新增群', openConversationId: 'cid_concurrent' });
     await saveGroupCardSettings(groupDb, beforeDeleteServer);
@@ -1114,12 +1211,21 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       () => findNodes(getGroupPanel(), (n) => n.getAttribute('data-testid') === 'drawer' && n.getAttribute('data-open') === 'true')[0],
       'drawer opened for preset delete mode check',
     );
+    // 在抽屉里选中命名预设 cid_picked_2（暂不保存），随后模拟另一位管理员删除 cid_picked_2
+    const presetSelect6 = findNodes(drawer6, (n) => n.getAttribute('data-testid') === 'select')[0];
+    await React.act(async () => {
+      clicks.get(presetSelect6.getAttribute('data-change-id'))('cid_picked_2');
+    });
+    assert.ok(getGroupPanel().textContent.includes('目标群：二号钉钉群'));
+    await saveGroupCardSettings(groupDb, { mode: 'delete_preset', openConversationId: 'cid_picked_2' });
+
     const managePresetBtn6 = findNodes(drawer6, (n) => n.tagName === 'BUTTON' && n.textContent === '管理群预设')[0];
     await clickNode(managePresetBtn6);
     const presetModal6 = await waitFor(
       () => findNodes(container, (n) => n.getAttribute('data-testid') === 'modal' && n.getAttribute('data-title') === '管理群预设')[0],
       'preset manager modal opened for delete confirm',
     );
+    // 删除无关预设 cid_main（列表中第一项）
     const deletePresetBtn6 = findNodes(presetModal6, (n) => n.tagName === 'BUTTON' && n.textContent === '删除')[0];
     let deletePresetPromise6;
     await React.act(async () => {
@@ -1138,6 +1244,28 @@ test('通知模板双栏工作台：未加载锁保存、变量插入与提交�
       persistedAfterDelete.channelPresets.some((p) => p.openConversationId === 'cid_concurrent'),
       'concurrently added preset must survive preset deletion',
     );
+    assert.ok(
+      getGroupPanel().textContent.includes('目标群：并发新增群'),
+      'disappeared named preset draft must revert to server effective target instead of becoming custom ID',
+    );
+    assert.ok(
+      globalThis.__MSG_TEST__.messages.some((m) => m.type === 'warning' && m.text.includes('已被其他管理员删除')),
+      'admin must be warned when selected preset disappeared concurrently',
+    );
+    // 关闭弹窗与抽屉后测试 POST 无 data 且 follow-up GET 失败：必须保持未加载锁定状态禁止发送测试与保存
+    const closePresetModalBtn = findNodes(presetModal6, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closePresetModalBtn);
+    const closeDrawer6Btn = findNodes(drawer6, (n) => n.tagName === 'BUTTON' && n.textContent === '关闭')[0];
+    await clickNode(closeDrawer6Btn);
+    omitNextGroupPostData = true;
+    failNextGroupGet = true;
+    const saveGroupIncompleteBtn = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存' && !n.disabled)[0];
+    await clickNode(saveGroupIncompleteBtn);
+    await waitFor(() => savedPayloads.length === 7, 'incomplete save posted');
+    const testBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '发送测试')[0];
+    const saveBtnAfterIncomplete = findNodes(getGroupPanel(), (n) => n.tagName === 'BUTTON' && n.textContent === '保存')[0];
+    assert.equal(testBtnAfterIncomplete.disabled, true, 'test button must stay disabled when POST omits data and reload fails');
+    assert.equal(saveBtnAfterIncomplete.disabled, true, 'save button must stay disabled when POST omits data and reload fails');
   } finally {
     try {
       await React.act(async () => {

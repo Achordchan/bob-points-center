@@ -318,8 +318,51 @@ export async function getNotifySettings(db) {
   }
 }
 
+function mergeTemplatePatch(currentTemplates, incomingTemplates) {
+  const merged = { ...(currentTemplates || {}) };
+  if (!incomingTemplates || typeof incomingTemplates !== 'object') return merged;
+  for (const [tplKey, patchTpl] of Object.entries(incomingTemplates)) {
+    if (!patchTpl || typeof patchTpl !== 'object') continue;
+    merged[tplKey] = {
+      ...(merged[tplKey] || {}),
+      ...patchTpl,
+    };
+  }
+  return merged;
+}
+
 export async function saveNotifySettings(db, input) {
   if (!db) return DEFAULT_NOTIFY_SETTINGS;
+  const mode = String(input?.mode || '').trim();
+  if (mode === 'templates') {
+    const run = async (tx, locked) => {
+      if (locked) {
+        await tx.exec(
+          'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO NOTHING',
+          ['notify_settings', JSON.stringify(DEFAULT_NOTIFY_SETTINGS)],
+        );
+      }
+      const sql = locked
+        ? 'SELECT value FROM system_settings WHERE key = ? LIMIT 1 FOR UPDATE'
+        : 'SELECT value FROM system_settings WHERE key = ? LIMIT 1';
+      const row = await tx.get(sql, ['notify_settings']);
+      let current = DEFAULT_NOTIFY_SETTINGS;
+      if (row?.value) {
+        try { current = normalizeNotifySettings(JSON.parse(String(row.value))); } catch { current = DEFAULT_NOTIFY_SETTINGS; }
+      }
+      const normalized = normalizeNotifySettings({
+        ...current,
+        enabled: input?.enabled !== undefined ? input.enabled : current.enabled,
+        templates: mergeTemplatePatch(current.templates, input?.templates),
+      });
+      await tx.exec(
+        'INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, unixepoch()) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()',
+        ['notify_settings', JSON.stringify(normalized)],
+      );
+      return normalized;
+    };
+    return typeof db.transaction === 'function' ? db.transaction((tx) => run(tx, true)) : run(db, false);
+  }
   const normalized = input?.reset === true
     ? DEFAULT_NOTIFY_SETTINGS
     : normalizeNotifySettings(input);
@@ -501,7 +544,7 @@ export async function saveGroupCardSettings(db, input, options = {}) {
     return updateGroupCardSettingsAtomically(db, (current) => ({
       ...current,
       enabled: input?.enabled !== undefined ? input.enabled : current.enabled,
-      templates: input?.templates && typeof input.templates === 'object' ? input.templates : current.templates,
+      templates: mergeTemplatePatch(current?.templates, input?.templates),
     }));
   }
   if (mode === 'channel') {
@@ -523,6 +566,11 @@ export async function saveGroupCardSettings(db, input, options = {}) {
       const nextPresets = oldPresets.filter((item) => String(item?.openConversationId || '').trim() !== targetId);
       const persistedChannelId = String(current?.channel?.openConversationId || '').trim();
       const effectiveChannelId = persistedChannelId || fallbackChannelId;
+      if (effectiveChannelId === targetId && !nextPresets[0]?.openConversationId && fallbackChannelId) {
+        const err = new Error('当前环境变量配置了默认目标群，请先添加或切换替代目标群后再删除最后一个预设');
+        err.statusCode = 400;
+        throw err;
+      }
       const nextChannelId = effectiveChannelId === targetId
         ? (nextPresets[0]?.openConversationId || null)
         : (current?.channel?.openConversationId ?? null);

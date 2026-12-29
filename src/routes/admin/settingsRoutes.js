@@ -188,7 +188,10 @@ export function registerAdminSettingsRoutes(router) {
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });
     } catch (err) {
-      return res.status(500).json({ error: String(err?.message || err) });
+      const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+      return res.status(status).json({ error: String(err?.message || err) });
     }
   });
 
@@ -225,7 +228,10 @@ export function registerAdminSettingsRoutes(router) {
       const data = buildEffectiveGroupCardSettings(cfg, saved);
       return res.json({ ok: true, data });
     } catch (err) {
-      return res.status(500).json({ error: String(err?.message || err) });
+      const status = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : 500;
+      return res.status(status).json({ error: String(err?.message || err) });
     }
   });
 

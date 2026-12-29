@@ -565,6 +565,32 @@ function reconcileTemplatesAndEnabled(form, savedData, prevBaseline) {
   return replacedFields;
 }
 
+function buildTemplatesPatch(rawPayload, prevBaseline) {
+  const patch = { mode: 'templates' };
+  if (!prevBaseline || !valuesEqual(rawPayload?.enabled, prevBaseline.enabled)) {
+    patch.enabled = rawPayload?.enabled;
+  }
+  const curTemplates = rawPayload?.templates && typeof rawPayload.templates === 'object' ? rawPayload.templates : {};
+  const prevTemplates = prevBaseline?.templates && typeof prevBaseline.templates === 'object' ? prevBaseline.templates : {};
+  const templatePatch = {};
+  for (const [tplKey, curTpl] of Object.entries(curTemplates)) {
+    if (!curTpl || typeof curTpl !== 'object') continue;
+    const prevTpl = prevTemplates[tplKey] && typeof prevTemplates[tplKey] === 'object' ? prevTemplates[tplKey] : {};
+    const fieldPatch = {};
+    const fieldKeys = new Set([...Object.keys(curTpl), ...Object.keys(prevTpl)]);
+    for (const field of fieldKeys) {
+      if (!prevBaseline || !valuesEqual(curTpl[field], prevTpl[field])) {
+        fieldPatch[field] = cloneFieldValue(curTpl[field]);
+      }
+    }
+    if (Object.keys(fieldPatch).length > 0) {
+      templatePatch[tplKey] = fieldPatch;
+    }
+  }
+  patch.templates = templatePatch;
+  return patch;
+}
+
 function reconcileChannelWithSaved(savedChannel, currentChannel, backupChannel, { keepLocalConversationId = false } = {}) {
   const next = { ...(savedChannel || {}) };
   if (!backupChannel) return next;
@@ -763,21 +789,15 @@ function SettingsEditor({
     setSaving(true);
     try {
       const rawPayload = form.getFieldsValue(true);
-      const payload = withChannel
-        ? {
-          mode: 'templates',
-          enabled: rawPayload.enabled,
-          templates: rawPayload.templates,
-        }
-        : rawPayload;
-      const prevBaseline = lastSavedDataRef.current;
+      const payload = buildTemplatesPatch(rawPayload, lastSavedDataRef.current);
       const saved = await api(savePath, { method: 'POST', body: payload });
-      const nextBaseline = (saved?.data && typeof saved.data === 'object')
-        ? saved.data
-        : (withChannel && prevBaseline
-          ? { ...prevBaseline, enabled: payload.enabled, templates: payload.templates }
-          : payload);
-      lastSavedDataRef.current = nextBaseline;
+      if (saved?.data && typeof saved.data === 'object') {
+        applyLoadedConfig(saved.data);
+        setLoaded(true);
+      } else {
+        lastSavedDataRef.current = null;
+        setLoaded(false);
+      }
       message.success(`${title}已保存`);
       channelBackupRef.current = null;
       await load({ allowDuringWrite: true });
@@ -943,13 +963,21 @@ function SettingsEditor({
     const currentChannel = form.getFieldValue('channel') || {};
     const draftChannelId = String(currentChannel.openConversationId || '').trim();
     const deletedDraftTarget = draftChannelId === deletedPresetId || selectedChannelPreset === deletedPresetId;
+    const isNamedPresetDraft = selectedChannelPreset !== CUSTOM_CHANNEL_PRESET;
+    const namedPresetStillExists = isNamedPresetDraft
+      && presets.some((item) => item.openConversationId === selectedChannelPreset);
+    const namedPresetDisappeared = isNamedPresetDraft && !deletedDraftTarget && !namedPresetStillExists;
+    const keepLocalConversationId = !deletedDraftTarget && (!isNamedPresetDraft || namedPresetStillExists);
     const nextChannel = reconcileChannelWithSaved(savedChannel, currentChannel, channelBackupRef.current?.channel || null, {
-      keepLocalConversationId: !deletedDraftTarget,
+      keepLocalConversationId,
     });
     form.setFieldValue('channel', nextChannel);
 
-    if (deletedDraftTarget) {
+    if (deletedDraftTarget || namedPresetDisappeared) {
       setSelectedChannelPreset(savedMatchedPreset);
+      if (namedPresetDisappeared) {
+        message.warning('当前选中的群预设已被其他管理员删除，已恢复为服务端当前目标群');
+      }
     } else if (selectedChannelPreset === CUSTOM_CHANNEL_PRESET) {
       setSelectedChannelPreset(CUSTOM_CHANNEL_PRESET);
     } else {
